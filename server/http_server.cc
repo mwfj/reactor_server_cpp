@@ -2,6 +2,8 @@
 #include "http/http_status.h"
 #include "http/push_helper.h"
 #include "config/config_loader.h"
+#include "grpc/grpc_status.h"
+#include "grpc/grpc_synthesis.h"
 #include "net/dns_resolver.h"            // IsValidHostOrIpLiteral grammar
 #include "upstream/upstream_manager.h"
 #include "upstream/proxy_handler.h"
@@ -333,6 +335,11 @@ MakeAsyncResumeCallback(
                     "Exception in resumed request handler: {}", e.what());
                 *resp = HttpResponse::InternalError();
             }
+            // gRPC final-emission wrap (async-resume path). Mirrors the
+            // sync H1 and the H2 dispatch sites — every middleware
+            // reject 4xx/5xx becomes Trailers-Only on a gRPC request.
+            // No-op for non-gRPC paths / 2xx responses.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(*req, *resp);
             tweak_response(*resp, threw);
             // Compute error_type but DO NOT finalize here — each
             // protocol's submit owns the finalize call (see the
@@ -2282,7 +2289,10 @@ void HttpServer::Proxy(const std::string& route_pattern,
                     handler->Handle(request, std::move(stream_sender),
                                     std::move(complete));
                 },
-                http::RouteOptions{found->request_mode});
+                http::RouteOptions{
+                    found->request_mode,
+                    GRPC_NAMESPACE::RouteProtocolFromConfigString(
+                        found->proxy.protocol)});
             // Mark the derived bare-prefix companion only for the
             // methods this proxy actually registers on it. A method
             // not in the proxy's method list should NOT yield — a
@@ -2697,7 +2707,10 @@ void HttpServer::RegisterProxyRoutes() {
                         handler->Handle(request, std::move(stream_sender),
                                         std::move(complete));
                     },
-                    http::RouteOptions{upstream.request_mode});
+                    http::RouteOptions{
+                        upstream.request_mode,
+                        GRPC_NAMESPACE::RouteProtocolFromConfigString(
+                            upstream.proxy.protocol)});
                 if (!derived_companion.empty() && pattern == derived_companion) {
                     router_.MarkProxyCompanion(mr.method, pattern);
                 }
@@ -4355,6 +4368,13 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
                 return;
             }
 
+            // gRPC classifier sentinel — invalid grpc-timeout / sub-ms /
+            // non-POST short-circuits middleware + handler with a
+            // Trailers-Only synthesis. Matches the H2 dispatch sites.
+            if (GRPC_NAMESPACE::HandleClassifierReject(request, response)) {
+                FinalizeIfSnapshot(request, response, "grpc_classifier_reject");
+                return;
+            }
             // Capture middleware-stamped X-Auth-* debug headers before
             // dispatch — restored after the handler returns to survive
             // any handler that wholesale-replaces the response object.
@@ -4363,6 +4383,10 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
                 response.Status(HttpStatus::NOT_FOUND).Text("Not Found");
             }
             RestoreDebugAuthHeaders(response, auth_hdrs);
+            // gRPC final-emission wrap: convert any 4xx/5xx middleware
+            // reject (or 404) into Trailers-Only on gRPC routes. No-op
+            // for non-gRPC requests / 2xx responses.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(request, response);
             // During shutdown, signal the client to close the connection.
             // Without this, a keep-alive response looks persistent but
             // the server closes the socket anyway (protocol violation).

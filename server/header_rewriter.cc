@@ -236,6 +236,16 @@ std::map<std::string, std::string> HeaderRewriter::RewriteRequest(
             || name == "expect") {
             continue;
         }
+        // Drop client-supplied gRPC status/message/details headers. These
+        // are protocol-level trailers that ONLY the upstream is allowed to
+        // emit; a client forging them on the request side could mislead a
+        // downstream consumer if the upstream relays request headers (e.g.
+        // metadata-style backends). The strip is unconditional — gRPC
+        // request semantics never carry these names on the request side.
+        if (name == "grpc-status" || name == "grpc-message"
+            || name == "grpc-status-details-bin") {
+            continue;
+        }
         output[name] = value;
     }
 

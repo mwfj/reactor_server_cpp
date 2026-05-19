@@ -129,6 +129,12 @@ MAIN_SRC = $(SERVER_DIR)/main.cc
 # TimeStamp Code
 UTIL_SRCS = $(UTIL_DIR)/timestamp.cc $(UTIL_DIR)/base64.cc
 
+# gRPC proxying (Tier-2) — Phase 1 leaf helpers; more files added by later
+# Phase 1 tasks (grpc_timeout.cc, grpc_synthesis.cc).
+GRPC_SRCS = $(SERVER_DIR)/grpc_status.cc \
+            $(SERVER_DIR)/grpc_timeout.cc \
+            $(SERVER_DIR)/grpc_synthesis.cc
+
 # llhttp C sources
 LLHTTP_SRC = $(THIRD_PARTY_DIR)/llhttp/llhttp.c $(THIRD_PARTY_DIR)/llhttp/api.c $(THIRD_PARTY_DIR)/llhttp/http.c
 LLHTTP_OBJ = $(LLHTTP_SRC:.c=.o)
@@ -163,7 +169,7 @@ NGHTTP2_SRC = $(THIRD_PARTY_DIR)/nghttp2/nghttp2_alpn.c \
 NGHTTP2_OBJ = $(NGHTTP2_SRC:.c=.o)
 
 # Server library sources (shared between test and production binaries)
-LIB_SRCS = $(REACTOR_SRCS) $(NETWORK_SRCS) $(SERVER_SRCS) $(THREAD_POOL_SRCS) $(FOUNDATION_SRCS) $(HTTP_SRCS) $(HTTP2_SRCS) $(WS_SRCS) $(TLS_SRCS) $(UPSTREAM_SRCS) $(RATE_LIMIT_SRCS) $(CIRCUIT_BREAKER_SRCS) $(AUTH_SRCS) $(OBSERVABILITY_SRCS) $(CLI_SRCS) $(UTIL_SRCS)
+LIB_SRCS = $(REACTOR_SRCS) $(NETWORK_SRCS) $(SERVER_SRCS) $(THREAD_POOL_SRCS) $(FOUNDATION_SRCS) $(HTTP_SRCS) $(HTTP2_SRCS) $(WS_SRCS) $(TLS_SRCS) $(UPSTREAM_SRCS) $(RATE_LIMIT_SRCS) $(CIRCUIT_BREAKER_SRCS) $(AUTH_SRCS) $(OBSERVABILITY_SRCS) $(CLI_SRCS) $(UTIL_SRCS) $(GRPC_SRCS)
 
 # Test binary sources
 TEST_SRCS = $(LIB_SRCS) $(TEST_DIR)/test_framework.cc $(TEST_DIR)/run_test.cc

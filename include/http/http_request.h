@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "auth/auth_context.h"
+#include "grpc/grpc_reject_kind.h"       // GRPC_NAMESPACE::MiddlewareRejectKind enum
 #include "http/route_match.h"
 #include "observability/common.h"        // forward decls for Span / ObservabilitySnapshot
 #include "observability/trace_context.h" // RequestTraceContext (complete type for std::optional<>)
@@ -179,6 +180,38 @@ struct HttpRequest {
     // Dispatcher-thread only. Left empty when no auth policy matches.
     mutable std::optional<AUTH_NAMESPACE::AuthContext> auth;
 
+    // ============== gRPC classification ==============
+    // Set by the inbound classifier at HEADERS-complete. Drives downstream
+    // trailer-forwarding, Trailers-Only synthesis, and grpc-timeout
+    // enforcement. Default false on non-gRPC requests.
+    bool is_grpc_ = false;
+
+    // Reserved for the gRPC-Web bridge — set when content-type starts
+    // with "application/grpc-web". Distinct from is_grpc_: the bridge
+    // rewrites the outbound side to application/grpc and converts
+    // trailers in/out. Currently unused.
+    bool is_grpc_web_ = false;
+
+    // Parsed inbound grpc-timeout in milliseconds. 0 → header absent.
+    // The proxy clamps against route.response_timeout_ms in Start().
+    int grpc_timeout_ms = 0;
+
+    // Set by the classifier when the request must be rejected before
+    // middleware runs (invalid grpc-timeout grammar, non-POST method,
+    // sub-ms timeout). Dispatch checks this BEFORE middleware and
+    // short-circuits to SynthesizeMiddlewareReject. Empty when valid.
+    std::optional<GRPC_NAMESPACE::MiddlewareRejectKind> grpc_reject_kind_;
+
+    // Parsed Service-Name from :path (between the first and second '/').
+    // Populated only when is_grpc_. Read by observability for rpc.service /
+    // rpc.method labels.
+    std::string grpc_service_;
+
+    // Parsed method-name from :path (after the second '/'). Populated only
+    // when is_grpc_.
+    std::string grpc_method_;
+    // ============================================================
+
     // Case-insensitive header lookup
     std::string GetHeader(const std::string& name) const {
         std::string lower = name;
@@ -251,5 +284,14 @@ struct HttpRequest {
         async_cancel_slot.reset();
         async_cap_sec_override = -1;
         auth.reset();
+        // gRPC classification — reset symmetrically with the other
+        // dispatch-time state. The classifier re-runs at HEADERS-complete
+        // on the next pipelined request.
+        is_grpc_ = false;
+        is_grpc_web_ = false;
+        grpc_timeout_ms = 0;
+        grpc_reject_kind_.reset();
+        grpc_service_.clear();
+        grpc_method_.clear();
     }
 };

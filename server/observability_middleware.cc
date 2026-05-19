@@ -134,6 +134,8 @@ HttpRouter::Middleware MakeObservabilityMiddleware(
         snap->manager                   = mgr_sp;
         snap->owning_dispatcher         = request.owning_dispatcher;
 
+        snap->SetGrpcIdentity(request);
+
         mgr_sp->RegisterLiveSnapshot(snap);
 
         // Bump http.server.active_requests on entry; the matching

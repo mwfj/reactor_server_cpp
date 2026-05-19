@@ -1,11 +1,14 @@
 #include "http2/http2_session.h"
 #include "http2/http2_connection_handler.h"
+#include "grpc/grpc_status.h"
+#include "grpc/grpc_synthesis.h"
 #include "http/http_response.h"
 #include "http/http_server.h"  // HttpServer::FinalizeIfSnapshot
 #include "http/http_status.h"
 #include "http/http2_trailer_sanitizer.h"
 #include "http/body_stream_impl.h"
 #include "log/logger.h"
+#include "observability/observability_snapshot.h"
 
 #include <nghttp2/nghttp2.h>
 
@@ -592,6 +595,12 @@ static int OnFrameRecvCallback(
                     !(frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
                     auto opts = self->Callbacks().resolve_route_options_callback(
                         req.method, req.path);
+                    // gRPC classifier runs AFTER route options are resolved
+                    // so it sees the per-route protocol intent. Sets is_grpc_,
+                    // grpc_timeout_ms, grpc_service_/grpc_method_, and the
+                    // grpc_reject_kind_ sentinel if classification flags an
+                    // invalid grammar / sub-ms timeout / non-POST method.
+                    GRPC_NAMESPACE::ClassifyRequest(stream->GetRequest(), opts);
                     if (opts.request_mode == http::RouteRequestMode::Streaming) {
                         // Construct a streaming body_stream, pre-abort it,
                         // and dispatch. Handler reads body_stream → ABORTED
@@ -786,6 +795,11 @@ static int OnFrameRecvCallback(
             if (self->Callbacks().resolve_route_options_callback) {
                 const auto& req = stream->GetRequest();
                 auto opts = self->Callbacks().resolve_route_options_callback(req.method, req.path);
+                // gRPC classifier — runs alongside route-options resolution
+                // for the streaming/buffered decision below. See the parallel
+                // call site in the content-length-exceeded branch above for
+                // the same contract.
+                GRPC_NAMESPACE::ClassifyRequest(stream->GetRequest(), opts);
                 if (opts.request_mode == http::RouteRequestMode::Streaming &&
                     !(frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
                     stream->set_route_mode(http::RouteRequestMode::Streaming);
@@ -2029,6 +2043,15 @@ void Http2Session::DispatchStreamRequestStreaming(
     // (body hasn't arrived yet). Skip the CL-mismatch gate entirely.
 
     HttpResponse response;
+    // gRPC classifier sentinel: malformed grpc-timeout / sub-ms timeout /
+    // non-POST method skip middleware + handler and synthesize
+    // Trailers-Only directly. Saves a round-trip through the auth /
+    // rate-limit chain when the request is structurally invalid.
+    if (GRPC_NAMESPACE::HandleClassifierReject(req, response)) {
+        HttpServer::FinalizeIfSnapshot(req, response, "grpc_classifier_reject");
+        SubmitResponse(stream_id, response);
+        return;
+    }
     bool handler_threw = false;
     try {
         callbacks_.request_callback(Owner(), stream_id, req, response);
@@ -2044,6 +2067,9 @@ void Http2Session::DispatchStreamRequestStreaming(
     if (response.IsDeferred()) {
         return;
     }
+    // gRPC final-emission wrap: map HTTP middleware-reject status to
+    // Trailers-Only. No-op on success / non-gRPC paths.
+    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
     SubmitResponse(stream_id, response);
 
     // Sync response on a streaming route while the client may still be
@@ -2149,6 +2175,12 @@ void Http2Session::DispatchStreamRequest(Http2Stream* stream, int32_t stream_id)
     }
 
     HttpResponse response;
+    // gRPC classifier sentinel: see DispatchStreamRequestStreaming.
+    if (GRPC_NAMESPACE::HandleClassifierReject(req, response)) {
+        HttpServer::FinalizeIfSnapshot(req, response, "grpc_classifier_reject");
+        SubmitResponse(stream_id, response);
+        return;
+    }
     bool handler_threw = false;
     try {
         callbacks_.request_callback(Owner(), stream_id, req, response);
@@ -2171,6 +2203,8 @@ void Http2Session::DispatchStreamRequest(Http2Stream* stream, int32_t stream_id)
     if (response.IsDeferred()) {
         return;
     }
+    // gRPC final-emission wrap (see streaming dispatch above).
+    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
     SubmitResponse(stream_id, response);
 }
 

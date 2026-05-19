@@ -157,6 +157,51 @@ struct ObservabilitySnapshot {
     // reactor.upstream.service label. Written under link_mtx for
     // publication ordering; read by kill loop / dtor under same mutex.
     std::string upstream_service_for_metrics;  // protected by link_mtx
+
+    // ---- gRPC identity — populated by ObservabilityMiddleware at
+    // snapshot construction by copying from the just-classified
+    // HttpRequest. The snapshot is the canonical owner because
+    // HttpRequest is invalidated by parser reset before async paths
+    // (OnHeaders / OnTrailers / OnFinalizeWinner) read these. ----
+    bool        is_grpc_ = false;
+    std::string grpc_service_;                  // Service-Name from :path.
+    std::string grpc_method_;                   // method-name from :path.
+    std::string grpc_fully_qualified_method_;   // grpc_service_ + "/" + grpc_method_.
+
+    bool is_grpc() const { return is_grpc_; }
+    const std::string& grpc_service() const { return grpc_service_; }
+    const std::string& grpc_method() const { return grpc_method_; }
+    const std::string& grpc_fully_qualified_method() const {
+        return grpc_fully_qualified_method_;
+    }
+
+    // Copy gRPC identity from the classified request. Single-call setter
+    // so writers don't have to know how the fully-qualified form is
+    // composed. No-op when request was not classified as gRPC.
+    template <typename ReqT>
+    void SetGrpcIdentity(const ReqT& req) {
+        if (!req.is_grpc_) return;
+        is_grpc_ = true;
+        grpc_service_ = req.grpc_service_;
+        grpc_method_ = req.grpc_method_;
+        grpc_fully_qualified_method_ =
+            req.grpc_service_.empty()
+                ? req.grpc_method_
+                : (req.grpc_service_ + "/" + req.grpc_method_);
+    }
+
+    // ---- gRPC response status. std::nullopt until a writer populates
+    // it. Written by every gRPC synthesis path BEFORE delivery
+    // (LocalAbortAndDeliver, SynthesizeMiddlewareReject, OnHeaders /
+    // OnTrailers / OnCheckoutError / OnError). Read by the observability
+    // finalize site to emit rpc.response.status_code (string) +
+    // rpc.grpc.status_code (numeric). Dispatcher-thread-only writes — no
+    // synchronization beyond the finalize-CAS gate. std::nullopt at
+    // finalize when is_grpc_ is true is a code bug; finalize logs at
+    // error level + emits `__missing__`. ----
+    std::optional<int> grpc_response_status_;
+    void set_grpc_response_status(int s) { grpc_response_status_ = s; }
+    std::optional<int> grpc_response_status() const { return grpc_response_status_; }
 };
 
 // Header-private inline helper. Returns true if it successfully

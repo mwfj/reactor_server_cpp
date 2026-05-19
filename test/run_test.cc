@@ -70,6 +70,7 @@
 #include "observability_pool_gauges_test.h"
 #include "streaming_request_test.h"
 #include "h2_trailer_test.h"
+#include "grpc_test.h"
 #include "test_framework.h"
 #include <algorithm>
 #include <sys/resource.h>
@@ -346,6 +347,10 @@ void RunAllTest(){
     // verifying trailing HEADERS frames reach a real H2 client.
     H2TrailerTests::RunAllH2TrailerTests();
 
+    // gRPC Phase 1 unit tests — status / timeout / synthesis / classifier
+    // pure-logic helpers. No I/O, no fixtures.
+    GrpcTests::RunAllTests();
+
     std::cout << "====================================\n" << std::endl;
 }
 
@@ -456,6 +461,8 @@ void PrintUsage(const char* program_name) {
     std::cout << "                         unit tests (Push/Read, watermarks, WaitForData, Abort)," << std::endl;
     std::cout << "                         RetryPolicy idempotency gate, and Streaming-mode" << std::endl;
     std::cout << "                         route handler integration tests (H1 client)" << std::endl;
+    std::cout << "  grpc                   gRPC Phase 1 unit tests — status mapping / timeout" << std::endl;
+    std::cout << "                         parser / synthesis helpers / classifier" << std::endl;
     std::cout << "  h2_trailer             H2 trailer sanitizer tests — IsForbiddenH2TrailerName," << std::endl;
     std::cout << "                         SanitizeHttp2TrailerField, outbound emit filtering," << std::endl;
     std::cout << "                         and trailing HEADERS integration (real H2 client)" << std::endl;
@@ -708,6 +715,9 @@ int main(int argc, char* argv[]) {
         // H2 trailer sanitizer — per-field classification + integration.
         }else if(mode == "h2_trailer"){
             H2TrailerTests::RunAllH2TrailerTests();
+        // gRPC Phase 1 unit tests.
+        }else if(mode == "grpc"){
+            GrpcTests::RunAllTests();
         // Show help
         }else if(mode == "help" || mode == "-h" || mode == "--help"){
             PrintUsage(argv[0]);

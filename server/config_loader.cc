@@ -847,6 +847,7 @@ ServerConfig ConfigLoader::LoadFromString(const std::string& json_str) {
                 upstream.proxy.strip_prefix = proxy.value("strip_prefix", false);
                 upstream.proxy.response_timeout_ms = ParseStrictInt(
                     proxy, "response_timeout_ms", 30000, up_ctx + ".proxy");
+                upstream.proxy.protocol = proxy.value("protocol", "auto");
 
                 if (proxy.contains("methods")) {
                     if (!proxy["methods"].is_array())
@@ -3090,6 +3091,13 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
                     idx + " ('" + u.name +
                     "'): proxy.buffering must be one of always|never|auto");
             }
+            if (u.proxy.protocol != "auto" &&
+                u.proxy.protocol != "grpc" &&
+                u.proxy.protocol != "rest") {
+                throw std::invalid_argument(
+                    idx + " ('" + u.name +
+                    "'): proxy.protocol must be one of auto|grpc|rest");
+            }
             if (u.proxy.h10_streaming != "close" &&
                 u.proxy.h10_streaming != "buffer") {
                 throw std::invalid_argument(
@@ -4269,6 +4277,7 @@ std::string ConfigLoader::ToJson(const ServerConfig& config) {
             pj["route_prefix"] = u.proxy.route_prefix;
             pj["strip_prefix"] = u.proxy.strip_prefix;
             pj["response_timeout_ms"] = u.proxy.response_timeout_ms;
+            pj["protocol"] = u.proxy.protocol;
             pj["methods"] = u.proxy.methods;
 
             nlohmann::json hrj;

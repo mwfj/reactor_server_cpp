@@ -97,6 +97,30 @@ public:
     // is captured before headers are assembled.
     std::optional<std::string> ComputeWireContentLength(int status_code) const;
 
+    // ============== gRPC Trailers-Only / trailer attachment ==============
+    // Caller-intent marker — set by grpc::MakeTrailersOnlyResponse. The
+    // actual Trailers-Only wire shape (single HEADERS frame with
+    // END_STREAM, no DATA / trailers) is produced by Http2Session::
+    // SubmitResponse when invoked with data_source=nullptr and no
+    // trailers vector (existing behavior). HTTP/1 paths ignore this flag —
+    // gRPC over H1 is not supported. Useful for diagnostics and for
+    // future-proofing if we later want to skip Content-Length emission.
+    HttpResponse& MarkTrailersOnly() { trailers_only_ = true; return *this; }
+    bool IsTrailersOnly() const { return trailers_only_; }
+
+    // Trailer headers attached to a non-Trailers-Only response (post-commit
+    // trailer emission). The proxy populates this via stream_sender_.End(
+    // trailers); we extend so the proxy can synthesize grpc-status when a
+    // local error fires AFTER headers have been committed downstream.
+    HttpResponse& Trailer(const std::string& key, const std::string& value) {
+        trailers_.emplace_back(key, value);
+        return *this;
+    }
+    const std::vector<std::pair<std::string, std::string>>& GetTrailers() const {
+        return trailers_;
+    }
+    // ===============================================================================
+
 private:
     int status_code_;
     std::string status_reason_;
@@ -106,6 +130,8 @@ private:
     std::string body_;
     bool deferred_ = false;
     bool preserve_content_length_ = false;
+    bool trailers_only_ = false;
+    std::vector<std::pair<std::string, std::string>> trailers_;
 
     static std::string DefaultReason(int code);
 };

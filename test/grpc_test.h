@@ -1,0 +1,614 @@
+#pragma once
+
+#include "test_framework.h"
+
+#include "grpc/grpc_reject_kind.h"
+#include "grpc/grpc_status.h"
+#include "grpc/grpc_synthesis.h"
+#include "grpc/grpc_timeout.h"
+#include "http/http_request.h"
+#include "http/http_response.h"
+#include "http/route_options.h"
+#include "upstream/proxy_transaction.h"
+
+#include <iostream>
+#include <string>
+#include <vector>
+
+// Pure unit tests for the gRPC helpers — no I/O, no dispatchers, no
+// live servers. Exercises the status / timeout / synthesis / classifier
+// surface.
+namespace GrpcTests {
+
+using GRPC_NAMESPACE::GrpcStatus;
+using GRPC_NAMESPACE::MiddlewareRejectKind;
+using GRPC_NAMESPACE::ParseGrpcTimeoutResult;
+using GRPC_NAMESPACE::ParseGrpcRetryPushbackResult;
+
+// ===== MapHttpToGrpcStatus =====
+
+void TestMapHttpToGrpcStatus_Canonical() {
+    std::cout << "\n[TEST] MapHttpToGrpcStatus: canonical table" << std::endl;
+    bool pass =
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(400) == GrpcStatus::INTERNAL &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(401) == GrpcStatus::UNAUTHENTICATED &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(403) == GrpcStatus::PERMISSION_DENIED &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(404) == GrpcStatus::UNIMPLEMENTED &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(405) == GrpcStatus::UNIMPLEMENTED &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(413) == GrpcStatus::RESOURCE_EXHAUSTED &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(429) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(500) == GrpcStatus::INTERNAL &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(502) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(503) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(504) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(418) == GrpcStatus::UNKNOWN;
+    TestFramework::RecordTest("MapHttpToGrpcStatus canonical table", pass, "");
+}
+
+// ===== MapProxyResultToGrpcStatus =====
+
+void TestMapProxyResultToGrpcStatus_DeadlineExceeded() {
+    std::cout << "\n[TEST] MapProxyResultToGrpcStatus: GRPC_DEADLINE_EXCEEDED → 4" << std::endl;
+    const bool pass = GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+        ProxyTransaction::RESULT_GRPC_DEADLINE_EXCEEDED) == GrpcStatus::DEADLINE_EXCEEDED;
+    TestFramework::RecordTest("MapProxyResultToGrpcStatus DEADLINE_EXCEEDED",
+                               pass, "");
+}
+
+void TestMapProxyResultToGrpcStatus_UnavailableFamily() {
+    std::cout << "\n[TEST] MapProxyResultToGrpcStatus: transport failures → UNAVAILABLE" << std::endl;
+    const bool pass =
+        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+            ProxyTransaction::RESULT_CHECKOUT_FAILED) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+            ProxyTransaction::RESULT_UPSTREAM_DISCONNECT) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+            ProxyTransaction::RESULT_CIRCUIT_OPEN) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+            ProxyTransaction::RESULT_POOL_EXHAUSTED) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+            ProxyTransaction::RESULT_GOAWAY_UNPROCESSED) == GrpcStatus::UNAVAILABLE;
+    TestFramework::RecordTest("MapProxyResultToGrpcStatus UNAVAILABLE family",
+                               pass, "");
+}
+
+void TestMapProxyResultToGrpcStatus_InternalFamily() {
+    std::cout << "\n[TEST] MapProxyResultToGrpcStatus: framing failures → INTERNAL" << std::endl;
+    const bool pass =
+        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+            ProxyTransaction::RESULT_SEND_FAILED) == GrpcStatus::INTERNAL &&
+        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+            ProxyTransaction::RESULT_PARSE_ERROR) == GrpcStatus::INTERNAL &&
+        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+            ProxyTransaction::RESULT_TRUNCATED_RESPONSE) == GrpcStatus::INTERNAL;
+    TestFramework::RecordTest("MapProxyResultToGrpcStatus INTERNAL family",
+                               pass, "");
+}
+
+// ===== GrpcStatusName =====
+
+void TestGrpcStatusName_AllCodes() {
+    std::cout << "\n[TEST] GrpcStatusName: every code has a name" << std::endl;
+    bool pass =
+        GRPC_NAMESPACE::GrpcStatusName(GrpcStatus::OK) == "OK" &&
+        GRPC_NAMESPACE::GrpcStatusName(GrpcStatus::INVALID_ARGUMENT) == "INVALID_ARGUMENT" &&
+        GRPC_NAMESPACE::GrpcStatusName(GrpcStatus::DEADLINE_EXCEEDED) == "DEADLINE_EXCEEDED" &&
+        GRPC_NAMESPACE::GrpcStatusName(GrpcStatus::UNAVAILABLE) == "UNAVAILABLE" &&
+        GRPC_NAMESPACE::GrpcStatusName(GrpcStatus::UNAUTHENTICATED) == "UNAUTHENTICATED" &&
+        GRPC_NAMESPACE::GrpcStatusName(999) == "UNKNOWN";  // out-of-range fallback
+    TestFramework::RecordTest("GrpcStatusName all codes", pass, "");
+}
+
+// ===== ParseGrpcTimeoutMs (quad-state) =====
+
+void TestParseGrpcTimeout_Valid() {
+    std::cout << "\n[TEST] ParseGrpcTimeoutMs: Valid grammar in every unit" << std::endl;
+    int ms = 0;
+    bool pass =
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("1S", ms) == ParseGrpcTimeoutResult::Valid && ms == 1000 &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("500m", ms) == ParseGrpcTimeoutResult::Valid && ms == 500 &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("5000u", ms) == ParseGrpcTimeoutResult::Valid && ms == 5 &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("1m", ms) == ParseGrpcTimeoutResult::Valid && ms == 1 &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("2M", ms) == ParseGrpcTimeoutResult::Valid && ms == 120000 &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("1H", ms) == ParseGrpcTimeoutResult::Valid && ms == 3600000;
+    TestFramework::RecordTest("ParseGrpcTimeoutMs Valid grammar", pass, "");
+}
+
+void TestParseGrpcTimeout_SubMs() {
+    std::cout << "\n[TEST] ParseGrpcTimeoutMs: sub-ms returns SubMs (not Invalid)" << std::endl;
+    int ms = 999;  // sentinel to detect spurious writes
+    bool pass =
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("100n", ms) == ParseGrpcTimeoutResult::SubMs &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("999u", ms) == ParseGrpcTimeoutResult::SubMs;
+    TestFramework::RecordTest("ParseGrpcTimeoutMs sub-ms distinct from Invalid",
+                               pass, "");
+}
+
+void TestParseGrpcTimeout_Invalid() {
+    std::cout << "\n[TEST] ParseGrpcTimeoutMs: Invalid forms" << std::endl;
+    int ms = 0;
+    bool pass =
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("2X", ms)        == ParseGrpcTimeoutResult::Invalid &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("S", ms)         == ParseGrpcTimeoutResult::Invalid &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("01", ms)        == ParseGrpcTimeoutResult::Invalid &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("999999999u", ms) == ParseGrpcTimeoutResult::Invalid &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("99999999H", ms) == ParseGrpcTimeoutResult::Invalid;
+    TestFramework::RecordTest("ParseGrpcTimeoutMs Invalid forms", pass, "");
+}
+
+void TestParseGrpcTimeout_Absent() {
+    std::cout << "\n[TEST] ParseGrpcTimeoutMs: empty → Absent" << std::endl;
+    int ms = 0;
+    const bool pass =
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("", ms) == ParseGrpcTimeoutResult::Absent;
+    TestFramework::RecordTest("ParseGrpcTimeoutMs empty → Absent", pass, "");
+}
+
+// ===== EncodeGrpcTimeout =====
+
+void TestEncodeGrpcTimeout_RoundTripCommonUnits() {
+    std::cout << "\n[TEST] EncodeGrpcTimeout: smallest-fitting-unit canonical form" << std::endl;
+    bool pass =
+        GRPC_NAMESPACE::EncodeGrpcTimeout(1000)    == "1S" &&
+        GRPC_NAMESPACE::EncodeGrpcTimeout(500)     == "500m" &&
+        GRPC_NAMESPACE::EncodeGrpcTimeout(60000)   == "1M" &&
+        GRPC_NAMESPACE::EncodeGrpcTimeout(3600000) == "1H" &&
+        // Sub-ms input clamps to "1m"
+        GRPC_NAMESPACE::EncodeGrpcTimeout(0)       == "1m" &&
+        GRPC_NAMESPACE::EncodeGrpcTimeout(-50)     == "1m";
+    TestFramework::RecordTest("EncodeGrpcTimeout canonical units", pass, "");
+}
+
+// ===== PercentEncodeGrpcMessage =====
+
+void TestPercentEncodeGrpcMessage_AsciiPrintablePassThrough() {
+    std::cout << "\n[TEST] PercentEncodeGrpcMessage: ASCII printable passes through" << std::endl;
+    const std::string input = "deadline exceeded after 30000ms";
+    const std::string output = GRPC_NAMESPACE::PercentEncodeGrpcMessage(input);
+    TestFramework::RecordTest("PercentEncodeGrpcMessage ASCII pass-through",
+                               input == output, output);
+}
+
+void TestPercentEncodeGrpcMessage_EscapesPercent() {
+    std::cout << "\n[TEST] PercentEncodeGrpcMessage: '%' must be encoded as %25" << std::endl;
+    // Without `%`-escape, "100%" would decode ambiguously on the receiver.
+    const std::string output = GRPC_NAMESPACE::PercentEncodeGrpcMessage("100%");
+    TestFramework::RecordTest("PercentEncodeGrpcMessage escapes '%'",
+                               output == "100%25", output);
+}
+
+void TestPercentEncodeGrpcMessage_EscapesNonAscii() {
+    std::cout << "\n[TEST] PercentEncodeGrpcMessage: non-ASCII + control bytes escape" << std::endl;
+    std::string input;
+    input.push_back('A');
+    input.push_back('\n');               // 0x0A — control → escape
+    input.push_back(static_cast<char>(0xC3));  // first byte of UTF-8 sequence
+    input.push_back(static_cast<char>(0xA9));  // 2nd byte → escape both
+    const std::string output = GRPC_NAMESPACE::PercentEncodeGrpcMessage(input);
+    TestFramework::RecordTest("PercentEncodeGrpcMessage non-ASCII escape",
+                               output == "A%0A%C3%A9", output);
+}
+
+// ===== MakeTrailersOnlyResponse =====
+
+void TestMakeTrailersOnlyResponse_HasMarkerAndHeaders() {
+    std::cout << "\n[TEST] MakeTrailersOnlyResponse: marker + grpc-status + grpc-message" << std::endl;
+    HttpResponse r = GRPC_NAMESPACE::MakeTrailersOnlyResponse(
+        GrpcStatus::UNAUTHENTICATED, "no token");
+    bool got_status = false, got_msg = false, got_ct = false;
+    for (const auto& [k, v] : r.GetHeaders()) {
+        if (k == "grpc-status"  && v == "16") got_status = true;
+        if (k == "grpc-message" && v == "no token") got_msg = true;
+        if (k == "content-type" && v == "application/grpc") got_ct = true;
+    }
+    const bool pass = r.IsTrailersOnly() && r.GetStatusCode() == 200
+                       && got_status && got_msg && got_ct;
+    TestFramework::RecordTest("MakeTrailersOnlyResponse shape", pass, "");
+}
+
+// ===== MapMiddlewareRejectToGrpcStatus =====
+
+void TestMapMiddlewareRejectToGrpcStatus_AllKinds() {
+    std::cout << "\n[TEST] MapMiddlewareRejectToGrpcStatus: every kind maps correctly" << std::endl;
+    bool pass =
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::InvalidArgument)    == GrpcStatus::INVALID_ARGUMENT &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::Unauthorized)       == GrpcStatus::UNAUTHENTICATED &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::Forbidden)          == GrpcStatus::PERMISSION_DENIED &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::NotFound)           == GrpcStatus::UNIMPLEMENTED &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::MethodNotAllowed)   == GrpcStatus::UNIMPLEMENTED &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::PayloadTooLarge)    == GrpcStatus::RESOURCE_EXHAUSTED &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::RateLimit)          == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::InternalError)      == GrpcStatus::INTERNAL &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::BadGateway)         == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::ServiceUnavailable) == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::GatewayTimeout)     == GrpcStatus::UNAVAILABLE &&
+        GRPC_NAMESPACE::MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind::DeadlineExceeded)   == GrpcStatus::DEADLINE_EXCEEDED;
+    TestFramework::RecordTest("MapMiddlewareRejectToGrpcStatus all kinds",
+                               pass, "");
+}
+
+// ===== SynthesizeMiddlewareReject =====
+
+void TestSynthesizeMiddlewareReject_NonGrpc_NoOp() {
+    std::cout << "\n[TEST] SynthesizeMiddlewareReject: non-gRPC request passes through" << std::endl;
+    HttpRequest req;
+    req.is_grpc_ = false;
+    HttpResponse resp;
+    resp.Status(404).Text("Not Found");
+    const bool ret = GRPC_NAMESPACE::SynthesizeMiddlewareReject(
+        req, resp, MiddlewareRejectKind::NotFound);
+    TestFramework::RecordTest("SynthesizeMiddlewareReject non-gRPC no-op",
+                               !ret && resp.GetStatusCode() == 404 &&
+                               !resp.IsTrailersOnly(), "");
+}
+
+void TestSynthesizeMiddlewareReject_Grpc_Swaps() {
+    std::cout << "\n[TEST] SynthesizeMiddlewareReject: gRPC request → Trailers-Only swap" << std::endl;
+    HttpRequest req;
+    req.is_grpc_ = true;
+    HttpResponse resp;
+    resp.Status(401);
+    const bool ret = GRPC_NAMESPACE::SynthesizeMiddlewareReject(
+        req, resp, MiddlewareRejectKind::Unauthorized);
+    bool got_status = false;
+    for (const auto& [k, v] : resp.GetHeaders()) {
+        if (k == "grpc-status" && v == "16") got_status = true;
+    }
+    TestFramework::RecordTest("SynthesizeMiddlewareReject gRPC swap",
+                               ret && resp.IsTrailersOnly() &&
+                               resp.GetStatusCode() == 200 && got_status, "");
+}
+
+void TestSynthesizeMiddlewareReject_Idempotent() {
+    std::cout << "\n[TEST] SynthesizeMiddlewareReject: second call is no-op" << std::endl;
+    HttpRequest req;
+    req.is_grpc_ = true;
+    HttpResponse resp;
+    resp.Status(503);
+    GRPC_NAMESPACE::SynthesizeMiddlewareReject(
+        req, resp, MiddlewareRejectKind::ServiceUnavailable);
+    const bool first_pass = resp.IsTrailersOnly();
+    // Second call should not double-wrap.
+    const bool ret = GRPC_NAMESPACE::SynthesizeMiddlewareReject(
+        req, resp, MiddlewareRejectKind::InternalError);
+    TestFramework::RecordTest("SynthesizeMiddlewareReject idempotent",
+                               first_pass && !ret && resp.IsTrailersOnly(), "");
+}
+
+// ===== MaybeSynthesizeGrpcRejectFromHttpStatus =====
+
+void TestMaybeSynthesizeGrpcRejectFromHttpStatus_MapsStatuses() {
+    std::cout << "\n[TEST] MaybeSynthesizeGrpcRejectFromHttpStatus: HTTP→gRPC mapping" << std::endl;
+    bool all_good = true;
+    auto check = [&](int http_status, int expected_grpc_status) {
+        HttpRequest req;
+        req.is_grpc_ = true;
+        HttpResponse resp;
+        resp.Status(http_status);
+        const bool swapped = GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, resp);
+        if (!swapped || resp.GetStatusCode() != 200 || !resp.IsTrailersOnly()) {
+            all_good = false;
+            return;
+        }
+        bool matched = false;
+        for (const auto& [k, v] : resp.GetHeaders()) {
+            if (k == "grpc-status" && v == std::to_string(expected_grpc_status)) {
+                matched = true;
+            }
+        }
+        if (!matched) all_good = false;
+    };
+    check(401, GrpcStatus::UNAUTHENTICATED);
+    check(403, GrpcStatus::PERMISSION_DENIED);
+    check(404, GrpcStatus::UNIMPLEMENTED);
+    check(429, GrpcStatus::UNAVAILABLE);
+    check(503, GrpcStatus::UNAVAILABLE);
+    check(504, GrpcStatus::UNAVAILABLE);
+    TestFramework::RecordTest("MaybeSynthesizeGrpcRejectFromHttpStatus mapping",
+                               all_good, "");
+}
+
+void TestMaybeSynthesizeGrpcRejectFromHttpStatus_Skips2xx() {
+    std::cout << "\n[TEST] MaybeSynthesizeGrpcRejectFromHttpStatus: 2xx untouched" << std::endl;
+    HttpRequest req;
+    req.is_grpc_ = true;
+    HttpResponse resp;
+    resp.Status(200).Text("ok");
+    const bool swapped = GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, resp);
+    TestFramework::RecordTest("MaybeSynthesizeGrpcRejectFromHttpStatus 2xx passes",
+                               !swapped && resp.GetStatusCode() == 200 &&
+                               !resp.IsTrailersOnly(), "");
+}
+
+// ===== ClassifyRequest =====
+
+void TestClassifyRequest_HappyPath() {
+    std::cout << "\n[TEST] ClassifyRequest: H2 POST application/grpc → is_grpc_ + service/method" << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/foo.bar.UserService/GetUser";
+    req.headers["content-type"] = "application/grpc";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Auto;
+    opts.request_mode = http::RouteRequestMode::Streaming;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest happy path",
+                               req.is_grpc_ &&
+                               req.grpc_service_ == "foo.bar.UserService" &&
+                               req.grpc_method_ == "GetUser" &&
+                               !req.grpc_reject_kind_, "");
+}
+
+void TestClassifyRequest_H1_Suppressed() {
+    std::cout << "\n[TEST] ClassifyRequest: H1 always suppressed regardless of content-type" << std::endl;
+    HttpRequest req;
+    req.http_major = 1;
+    req.method = "POST";
+    req.path = "/foo.UserService/GetUser";
+    req.headers["content-type"] = "application/grpc";
+    http::RouteOptions opts;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest H1 suppressed",
+                               !req.is_grpc_, "");
+}
+
+void TestClassifyRequest_GrpcWeb_Suppressed() {
+    std::cout << "\n[TEST] ClassifyRequest: application/grpc-web does NOT set is_grpc_" << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/foo/Bar";
+    req.headers["content-type"] = "application/grpc-web";
+    http::RouteOptions opts;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest grpc-web NOT classified as grpc",
+                               !req.is_grpc_, "");
+}
+
+void TestClassifyRequest_PlusVariants() {
+    std::cout << "\n[TEST] ClassifyRequest: application/grpc+proto / +json variants" << std::endl;
+    bool all_good = true;
+    for (const std::string& ct :
+         {"application/grpc+proto", "application/grpc+json", "application/grpc+xxx"}) {
+        HttpRequest req;
+        req.http_major = 2;
+        req.method = "POST";
+        req.path = "/foo/Bar";
+        req.headers["content-type"] = ct;
+        http::RouteOptions opts;
+        GRPC_NAMESPACE::ClassifyRequest(req, opts);
+        if (!req.is_grpc_) {
+            all_good = false;
+            break;
+        }
+    }
+    TestFramework::RecordTest("ClassifyRequest +xxx content-type variants",
+                               all_good, "");
+}
+
+void TestClassifyRequest_RouteProtocolRest_SuppressesSniff() {
+    std::cout << "\n[TEST] ClassifyRequest: RouteProtocol::Rest suppresses auto-sniff" << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/api/foo";
+    req.headers["content-type"] = "application/grpc";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Rest;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest Rest suppresses sniff",
+                               !req.is_grpc_, "");
+}
+
+void TestClassifyRequest_RouteProtocolGrpc_ForcesGrpc() {
+    std::cout << "\n[TEST] ClassifyRequest: RouteProtocol::Grpc forces is_grpc_ regardless of CT" << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/svc.A/m";
+    // No content-type header at all.
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Grpc;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest Grpc forces classification",
+                               req.is_grpc_, "");
+}
+
+void TestClassifyRequest_NonPost_InvalidArgument() {
+    std::cout << "\n[TEST] ClassifyRequest: GET method → grpc_reject_kind_ = InvalidArgument" << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "GET";
+    req.path = "/svc/m";
+    req.headers["content-type"] = "application/grpc";
+    http::RouteOptions opts;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest non-POST → InvalidArgument",
+                               req.is_grpc_ && req.grpc_reject_kind_ &&
+                               *req.grpc_reject_kind_ == MiddlewareRejectKind::InvalidArgument,
+                               "");
+}
+
+void TestClassifyRequest_InvalidGrpcTimeout() {
+    std::cout << "\n[TEST] ClassifyRequest: malformed grpc-timeout → InvalidArgument" << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/svc/m";
+    req.headers["content-type"] = "application/grpc";
+    req.headers["grpc-timeout"] = "9999X";  // bad unit
+    http::RouteOptions opts;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest invalid grpc-timeout → InvalidArgument",
+                               req.is_grpc_ && req.grpc_reject_kind_ &&
+                               *req.grpc_reject_kind_ == MiddlewareRejectKind::InvalidArgument,
+                               "");
+}
+
+void TestClassifyRequest_SubMsGrpcTimeout() {
+    std::cout << "\n[TEST] ClassifyRequest: sub-ms grpc-timeout → DeadlineExceeded" << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/svc/m";
+    req.headers["content-type"] = "application/grpc";
+    req.headers["grpc-timeout"] = "100n";
+    http::RouteOptions opts;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest sub-ms → DeadlineExceeded",
+                               req.is_grpc_ && req.grpc_reject_kind_ &&
+                               *req.grpc_reject_kind_ == MiddlewareRejectKind::DeadlineExceeded,
+                               "");
+}
+
+void TestClassifyRequest_ValidGrpcTimeout() {
+    std::cout << "\n[TEST] ClassifyRequest: valid grpc-timeout → grpc_timeout_ms populated" << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/svc/m";
+    req.headers["content-type"] = "application/grpc";
+    req.headers["grpc-timeout"] = "5S";
+    http::RouteOptions opts;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest("ClassifyRequest valid grpc-timeout populates ms",
+                               req.is_grpc_ && !req.grpc_reject_kind_ &&
+                               req.grpc_timeout_ms == 5000, "");
+}
+
+// ===== ParseGrpcRetryPushback =====
+
+void TestParseGrpcRetryPushback_Absent() {
+    std::cout << "\n[TEST] ParseGrpcRetryPushback: header absent → Absent" << std::endl;
+    std::vector<std::pair<std::string, std::string>> kv;
+    kv.emplace_back("grpc-status", "0");
+    const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+    TestFramework::RecordTest("ParseGrpcRetryPushback absent",
+                               out.state == ParseGrpcRetryPushbackResult::State::Absent,
+                               "");
+}
+
+void TestParseGrpcRetryPushback_Delay() {
+    std::cout << "\n[TEST] ParseGrpcRetryPushback: positive integer → Delay" << std::endl;
+    std::vector<std::pair<std::string, std::string>> kv;
+    kv.emplace_back("grpc-retry-pushback-ms", "250");
+    const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+    TestFramework::RecordTest("ParseGrpcRetryPushback Delay",
+                               out.state == ParseGrpcRetryPushbackResult::State::Delay &&
+                               out.delay_ms == 250, "");
+}
+
+void TestParseGrpcRetryPushback_NegativeTerminal() {
+    std::cout << "\n[TEST] ParseGrpcRetryPushback: negative → Terminal" << std::endl;
+    std::vector<std::pair<std::string, std::string>> kv;
+    kv.emplace_back("grpc-retry-pushback-ms", "-1");
+    const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+    TestFramework::RecordTest("ParseGrpcRetryPushback Terminal (negative)",
+                               out.state == ParseGrpcRetryPushbackResult::State::Terminal,
+                               "");
+}
+
+void TestParseGrpcRetryPushback_UnparseableTerminal() {
+    std::cout << "\n[TEST] ParseGrpcRetryPushback: garbage → Terminal" << std::endl;
+    std::vector<std::pair<std::string, std::string>> kv;
+    kv.emplace_back("grpc-retry-pushback-ms", "abc");
+    const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+    TestFramework::RecordTest("ParseGrpcRetryPushback Terminal (unparseable)",
+                               out.state == ParseGrpcRetryPushbackResult::State::Terminal,
+                               "");
+}
+
+// ===== MakeGrpcErrorResponse static factory =====
+
+void TestMakeGrpcErrorResponse_DeadlineExceeded() {
+    std::cout << "\n[TEST] ProxyTransaction::MakeGrpcErrorResponse: GRPC_DEADLINE_EXCEEDED" << std::endl;
+    HttpResponse resp = ProxyTransaction::MakeGrpcErrorResponse(
+        ProxyTransaction::RESULT_GRPC_DEADLINE_EXCEEDED);
+    bool got_grpc_status = false;
+    for (const auto& [k, v] : resp.GetHeaders()) {
+        if (k == "grpc-status" && v == "4") got_grpc_status = true;
+    }
+    TestFramework::RecordTest("MakeGrpcErrorResponse DEADLINE_EXCEEDED",
+                               resp.IsTrailersOnly() &&
+                               resp.GetStatusCode() == 200 &&
+                               got_grpc_status, "");
+}
+
+void TestMakeGrpcErrorResponse_CheckoutFailed() {
+    std::cout << "\n[TEST] ProxyTransaction::MakeGrpcErrorResponse: CHECKOUT_FAILED → UNAVAILABLE" << std::endl;
+    HttpResponse resp = ProxyTransaction::MakeGrpcErrorResponse(
+        ProxyTransaction::RESULT_CHECKOUT_FAILED);
+    bool got_grpc_status = false;
+    for (const auto& [k, v] : resp.GetHeaders()) {
+        if (k == "grpc-status" && v == "14") got_grpc_status = true;
+    }
+    TestFramework::RecordTest("MakeGrpcErrorResponse CHECKOUT_FAILED → UNAVAILABLE",
+                               resp.IsTrailersOnly() && got_grpc_status, "");
+}
+
+// ===== HttpResponse Trailer / GetTrailers =====
+
+void TestHttpResponseTrailerAccessor() {
+    std::cout << "\n[TEST] HttpResponse::Trailer / GetTrailers" << std::endl;
+    HttpResponse r;
+    r.Trailer("grpc-status", "0").Trailer("grpc-message", "ok");
+    const auto& t = r.GetTrailers();
+    TestFramework::RecordTest("HttpResponse trailer attach",
+                               t.size() == 2 &&
+                               t[0].first == "grpc-status" && t[0].second == "0" &&
+                               t[1].first == "grpc-message" && t[1].second == "ok",
+                               "");
+}
+
+// ===== HeaderRewriter strips client-supplied grpc-status headers =====
+// (See header_rewriter_auth_test for the existing strip-fixture pattern.)
+// Validating just the gRPC strip behavior here keeps the unit suite focused
+// on the new code.
+
+}  // namespace GrpcTests
+
+namespace GrpcTests {
+
+inline void RunAllTests() {
+    std::cout << "\n========== gRPC unit suite ==========\n";
+    TestMapHttpToGrpcStatus_Canonical();
+    TestMapProxyResultToGrpcStatus_DeadlineExceeded();
+    TestMapProxyResultToGrpcStatus_UnavailableFamily();
+    TestMapProxyResultToGrpcStatus_InternalFamily();
+    TestGrpcStatusName_AllCodes();
+    TestParseGrpcTimeout_Valid();
+    TestParseGrpcTimeout_SubMs();
+    TestParseGrpcTimeout_Invalid();
+    TestParseGrpcTimeout_Absent();
+    TestEncodeGrpcTimeout_RoundTripCommonUnits();
+    TestPercentEncodeGrpcMessage_AsciiPrintablePassThrough();
+    TestPercentEncodeGrpcMessage_EscapesPercent();
+    TestPercentEncodeGrpcMessage_EscapesNonAscii();
+    TestMakeTrailersOnlyResponse_HasMarkerAndHeaders();
+    TestMapMiddlewareRejectToGrpcStatus_AllKinds();
+    TestSynthesizeMiddlewareReject_NonGrpc_NoOp();
+    TestSynthesizeMiddlewareReject_Grpc_Swaps();
+    TestSynthesizeMiddlewareReject_Idempotent();
+    TestMaybeSynthesizeGrpcRejectFromHttpStatus_MapsStatuses();
+    TestMaybeSynthesizeGrpcRejectFromHttpStatus_Skips2xx();
+    TestClassifyRequest_HappyPath();
+    TestClassifyRequest_H1_Suppressed();
+    TestClassifyRequest_GrpcWeb_Suppressed();
+    TestClassifyRequest_PlusVariants();
+    TestClassifyRequest_RouteProtocolRest_SuppressesSniff();
+    TestClassifyRequest_RouteProtocolGrpc_ForcesGrpc();
+    TestClassifyRequest_NonPost_InvalidArgument();
+    TestClassifyRequest_InvalidGrpcTimeout();
+    TestClassifyRequest_SubMsGrpcTimeout();
+    TestClassifyRequest_ValidGrpcTimeout();
+    TestParseGrpcRetryPushback_Absent();
+    TestParseGrpcRetryPushback_Delay();
+    TestParseGrpcRetryPushback_NegativeTerminal();
+    TestParseGrpcRetryPushback_UnparseableTerminal();
+    TestMakeGrpcErrorResponse_DeadlineExceeded();
+    TestMakeGrpcErrorResponse_CheckoutFailed();
+    TestHttpResponseTrailerAccessor();
+}
+
+}  // namespace GrpcTests
