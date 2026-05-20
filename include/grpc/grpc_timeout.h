@@ -9,11 +9,14 @@ namespace GRPC_NAMESPACE {
 // precision" so the classifier can map each outcome to a single
 // MiddlewareRejectKind without inferring intent:
 //
-//   Absent  — header not present (no client deadline; use route default).
-//   Invalid — header present but does not match the spec grammar
-//             (bad unit, too many digits, no digits, > 24h cap).
+//   Absent  — reserved sentinel; callers signal absence by NOT invoking
+//             the parser. With the present-but-empty fix the parser
+//             never returns this value, so the classifier's Absent
+//             switch arm is defensive-only.
+//   Invalid — value does not match the spec grammar (bad unit, too
+//             many digits, no digits, > 24h cap, or empty value).
 //             Classifier maps to MiddlewareRejectKind::InvalidArgument.
-//   SubMs   — header present, grammar-valid, but truncates to <1ms.
+//   SubMs   — grammar-valid value that truncates to <1ms.
 //             Classifier maps to MiddlewareRejectKind::DeadlineExceeded.
 //   Valid   — out_ms populated (>= 1ms).
 //

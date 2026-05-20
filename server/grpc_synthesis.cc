@@ -90,7 +90,14 @@ bool MaybeSynthesizeGrpcRejectFromHttpStatus(const HttpRequest& req,
     const int status = resp.GetStatusCode();
     MiddlewareRejectKind kind;
     switch (status) {
-        case HttpStatus::BAD_REQUEST:           kind = MiddlewareRejectKind::InvalidArgument;    break;
+        // 400 → INTERNAL per the canonical http-grpc-status-mapping
+        // table (not InvalidArgument). The
+        // MiddlewareRejectKind::InvalidArgument variant is reserved
+        // for classifier-driven rejects with explicit gRPC-semantic
+        // intent (non-POST method, malformed grpc-timeout). Generic
+        // HTTP 400s from other middleware / async body-abort paths
+        // follow the table: INTERNAL.
+        case HttpStatus::BAD_REQUEST:           kind = MiddlewareRejectKind::InternalError;      break;
         case HttpStatus::UNAUTHORIZED:          kind = MiddlewareRejectKind::Unauthorized;       break;
         case HttpStatus::FORBIDDEN:             kind = MiddlewareRejectKind::Forbidden;          break;
         case HttpStatus::NOT_FOUND:             kind = MiddlewareRejectKind::NotFound;           break;

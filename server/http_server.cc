@@ -5595,6 +5595,17 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
             // `state` is null on empty-chain implicit PASS.
             if (state && state->sync_result() ==
                     HttpRouter::AsyncMiddlewareResult::DENY) {
+                // gRPC final-emission wrap BEFORE finalize. The wrap
+                // writes grpc_response_status_ to the snapshot AND
+                // swaps the response to Trailers-Only (:status 200 +
+                // grpc-status header). Finalize-on-snapshot at the
+                // HttpServer layer otherwise locks the pre-synthesis
+                // HTTP status (e.g. 401 / 403 from auth) onto a wire
+                // response that goes out as Trailers-Only — Phase 2
+                // observability would record the wrong status code
+                // and miss grpc_response_status_.
+                GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                    request, response);
                 FinalizeIfSnapshot(request, response,
                                     /*error_type=*/"rejected_by_async_middleware");
                 return;
@@ -5610,6 +5621,16 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                 response.Status(HttpStatus::NOT_FOUND).Text("Not Found");
             }
             RestoreDebugAuthHeaders(response, auth_hdrs);
+            // gRPC final-emission wrap MUST run BEFORE the
+            // observability snapshot captures the response status. The
+            // Http2Session-side wrap (DispatchStreamRequest /
+            // DispatchStreamRequestStreaming) runs AFTER this callback
+            // returns and is idempotent (SynthesizeMiddlewareReject's
+            // IsTrailersOnly early-return). Running the wrap here
+            // ensures observability sees the synthesized Trailers-Only
+            // wire shape rather than the pre-synthesis HTTP status.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                request, response);
             // H2 sync-path observability finalize MUST defer until
             // AFTER OnRawData's post-receive flush. This callback runs
             // INSIDE Http2Session::DispatchStreamRequest, BEFORE that

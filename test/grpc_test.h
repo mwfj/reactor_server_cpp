@@ -136,12 +136,13 @@ void TestParseGrpcTimeout_Invalid() {
     TestFramework::RecordTest("ParseGrpcTimeoutMs Invalid forms", pass, "");
 }
 
-void TestParseGrpcTimeout_Absent() {
-    std::cout << "\n[TEST] ParseGrpcTimeoutMs: empty → Absent" << std::endl;
+void TestParseGrpcTimeout_EmptyIsInvalid() {
+    std::cout << "\n[TEST] ParseGrpcTimeoutMs: empty value → Invalid (was Absent)"
+              << std::endl;
     int ms = 0;
     const bool pass =
-        GRPC_NAMESPACE::ParseGrpcTimeoutMs("", ms) == ParseGrpcTimeoutResult::Absent;
-    TestFramework::RecordTest("ParseGrpcTimeoutMs empty → Absent", pass, "");
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("", ms) == ParseGrpcTimeoutResult::Invalid;
+    TestFramework::RecordTest("ParseGrpcTimeoutMs empty → Invalid", pass, "");
 }
 
 // ===== EncodeGrpcTimeout =====
@@ -298,10 +299,16 @@ void TestMaybeSynthesizeGrpcRejectFromHttpStatus_MapsStatuses() {
         }
         if (!matched) all_good = false;
     };
+    // 400 → INTERNAL per the canonical table (matches MapHttpToGrpcStatus's
+    // 400 → INTERNAL). MiddlewareRejectKind::InvalidArgument is reserved
+    // for classifier-driven rejects; generic HTTP 400s from
+    // middleware / body-abort paths follow the table.
+    check(400, GrpcStatus::INTERNAL);
     check(401, GrpcStatus::UNAUTHENTICATED);
     check(403, GrpcStatus::PERMISSION_DENIED);
     check(404, GrpcStatus::UNIMPLEMENTED);
     check(429, GrpcStatus::UNAVAILABLE);
+    check(500, GrpcStatus::INTERNAL);
     check(503, GrpcStatus::UNAVAILABLE);
     check(504, GrpcStatus::UNAVAILABLE);
     TestFramework::RecordTest("MaybeSynthesizeGrpcRejectFromHttpStatus mapping",
@@ -428,6 +435,24 @@ void TestClassifyRequest_NonPost_InvalidArgument() {
                                req.is_grpc_ && req.grpc_reject_kind_ &&
                                *req.grpc_reject_kind_ == MiddlewareRejectKind::InvalidArgument,
                                "");
+}
+
+void TestClassifyRequest_PresentButEmptyGrpcTimeout() {
+    std::cout << "\n[TEST] ClassifyRequest: present-but-empty grpc-timeout → InvalidArgument"
+              << std::endl;
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/svc/m";
+    req.headers["content-type"] = "application/grpc";
+    req.headers["grpc-timeout"] = "";  // present, but value empty — malformed
+    http::RouteOptions opts;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest(
+        "ClassifyRequest present-but-empty grpc-timeout → InvalidArgument",
+        req.is_grpc_ && req.grpc_reject_kind_ &&
+        *req.grpc_reject_kind_ == MiddlewareRejectKind::InvalidArgument,
+        "");
 }
 
 void TestClassifyRequest_InvalidGrpcTimeout() {
@@ -615,7 +640,7 @@ inline void RunAllTests() {
     TestParseGrpcTimeout_Valid();
     TestParseGrpcTimeout_SubMs();
     TestParseGrpcTimeout_Invalid();
-    TestParseGrpcTimeout_Absent();
+    TestParseGrpcTimeout_EmptyIsInvalid();
     TestEncodeGrpcTimeout_RoundTripCommonUnits();
     TestPercentEncodeGrpcMessage_AsciiPrintablePassThrough();
     TestPercentEncodeGrpcMessage_EscapesPercent();
@@ -634,6 +659,7 @@ inline void RunAllTests() {
     TestClassifyRequest_RouteProtocolRest_SuppressesSniff();
     TestClassifyRequest_RouteProtocolGrpc_ForcesGrpc();
     TestClassifyRequest_NonPost_InvalidArgument();
+    TestClassifyRequest_PresentButEmptyGrpcTimeout();
     TestClassifyRequest_InvalidGrpcTimeout();
     TestClassifyRequest_SubMsGrpcTimeout();
     TestClassifyRequest_ValidGrpcTimeout();

@@ -122,6 +122,18 @@ private:
     // protocol-confirmed gauge is wired by MarkApplicationProtocolConfirmed
     // once the L7 handler determines whether the peer is speaking
     // HTTP/1.1, HTTP/2, or has handed off to WebSocket.
+    //
+    // Cross-thread publication: AttachTransportObservability runs on the
+    // accept dispatcher AFTER NetServer::HandleNewConnection has already
+    // EnQueue'd the AddConnection task onto a socket worker. The pointer
+    // writes therefore happen AFTER the EnQueue's cross-thread fence —
+    // the natural happens-before edge runs the wrong way. A separate
+    // atomic flag closes the gap: writers publish via release-store at
+    // the end of AttachTransportObservability; cross-thread readers
+    // (MarkApplicationProtocolConfirmed, HandOffToWebSocket on the
+    // socket worker; tls_handshakes_counter_ reads in the TLS-handshake
+    // completion path) acquire-load before touching the pointers.
+    std::atomic<bool> obs_attached_{false};
     bool net_active_incremented_ = false;
     OBSERVABILITY_NAMESPACE::UpDownCounter* net_active_counter_   = nullptr;
     OBSERVABILITY_NAMESPACE::Counter*       net_accepted_counter_ = nullptr;

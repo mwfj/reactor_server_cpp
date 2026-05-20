@@ -28,7 +28,18 @@ int64_t NanosPerUnit(char unit) noexcept {
 ParseGrpcTimeoutResult ParseGrpcTimeoutMs(std::string_view value,
                                           int& out_ms) noexcept {
     if (value.empty()) {
-        return ParseGrpcTimeoutResult::Absent;
+        // Per the gRPC grammar `TimeoutValue = 1*8DIGIT`, the value
+        // must contain at least one digit. An empty value is a grammar
+        // violation, NOT "header absent" — callers establish presence
+        // BEFORE invoking this parser (the classifier checks
+        // `headers.find("grpc-timeout") != end()` first). Returning
+        // Invalid here makes a present-but-empty header surface as
+        // INVALID_ARGUMENT, matching the canonical malformed-grpc-timeout
+        // handling. The Absent return is reserved for callers that
+        // signal absence via a dedicated path (e.g. a default-constructed
+        // string_view from a caller that hasn't bothered with presence
+        // checks); the classifier never reaches that code path today.
+        return ParseGrpcTimeoutResult::Invalid;
     }
 
     size_t i = 0;
