@@ -60,8 +60,15 @@ static uint64_t ObsWireBodySize(const HttpResponse& response,
 
 // static
 void HttpServer::FinalizeIfSnapshot(HttpRequest& request,
-                                      const HttpResponse& response,
+                                      HttpResponse& response,
                                       std::string error_type) {
+    // gRPC wrap MUST run BEFORE the snapshot captures the status.
+    // Idempotent (IsTrailersOnly short-circuit) so call sites that
+    // wrap manually before invoking this method observe a no-op.
+    // No-op for non-gRPC requests (the wrapper's `!req.is_grpc_`
+    // early-return).
+    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(request, response);
+
     if (!request.obs_snapshot) return;
     auto& snap = *request.obs_snapshot;
     auto mgr = snap.manager.lock();

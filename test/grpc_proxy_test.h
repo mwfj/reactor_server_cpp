@@ -37,6 +37,12 @@
 #include "config/server_config.h"
 #include "grpc/grpc_status.h"
 #include "grpc/grpc_synthesis.h"
+#include "observability/observability_config.h"
+#include "observability/observability_manager.h"
+#include "observability/resource.h"
+#include "observability/span_processor.h"
+#include "observability/sampler.h"
+#include "observability/trace_id.h"  // RandomSource
 
 #include "h2_trailer_test.h"  // reuse TrailerAwareHttp2Client + FindTrailer
 
@@ -989,6 +995,149 @@ void TestG9_AsyncBodyAbort413IsTrailersOnly() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// G10: Real middleware-deny on an H2 gRPC route — observability snapshot
+//      records the SYNTHESIZED gRPC wire status (200), not the
+//      pre-synthesis HTTP middleware-reject status (401).
+//
+//      This is the regression guard for the H2 middleware-reject
+//      finalize-ordering bug: the HttpServer's H2 dispatch sites at
+//      http_server.cc:5081/5121/5128/5498 used to call
+//      FinalizeIfSnapshot while the response was still the raw HTTP
+//      reject. The lower Http2Session wrapper would correct the wire
+//      but observability had already locked the wrong status via the
+//      first-winner CAS. The fix centralizes
+//      MaybeSynthesizeGrpcRejectFromHttpStatus inside
+//      FinalizeIfSnapshot so the snapshot capture and the wire shape
+//      can never diverge.
+//
+//      Asserts both ends: WIRE = Trailers-Only :status 200 +
+//      grpc-status: 16 (UNAUTHENTICATED), AND the
+//      InMemorySpanProcessor records http.response.status_code = 200
+//      (synthesized) on the SERVER span — proving the snapshot
+//      captured the post-synthesis status.
+// ---------------------------------------------------------------------------
+void TestG10_MiddlewareDenyObservabilityRecordsSynthesizedStatus() {
+    std::cout << "\n[TEST] G10: middleware-deny gRPC route — observability sees synthesized status..."
+              << std::endl;
+    using OBSERVABILITY_NAMESPACE::InMemorySpanProcessor;
+    using OBSERVABILITY_NAMESPACE::ObservabilityConfig;
+    using OBSERVABILITY_NAMESPACE::ObservabilityManager;
+    using OBSERVABILITY_NAMESPACE::RandomSource;
+    using OBSERVABILITY_NAMESPACE::Resource;
+    using OBSERVABILITY_NAMESPACE::SamplerType;
+    using OBSERVABILITY_NAMESPACE::SpanKind;
+    try {
+        auto processor = std::make_shared<InMemorySpanProcessor>();
+        ObservabilityConfig obs_cfg;
+        obs_cfg.enabled = true;
+        obs_cfg.traces.enabled = true;
+        obs_cfg.metrics.enabled = true;
+        obs_cfg.traces.sampler.type = SamplerType::AlwaysOn;
+        obs_cfg.resource.service_name = "grpc-deny-test";
+        auto obs_mgr = ObservabilityManager::Create(
+            std::move(obs_cfg),
+            std::make_shared<Resource>(),
+            processor,
+            std::make_shared<RandomSource>(0xABCD1234ULL));
+
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+        HttpServer server(gw_cfg);
+        server.SetObservabilityManager(obs_mgr);
+
+        // Real middleware that DENIES — the SAME shape an auth gate
+        // would take on an unauthenticated request. Returning false
+        // routes through HttpServer's
+        // "rejected_by_middleware" early-return path (the
+        // http_server.cc:5498 site for H2 sync dispatch). Without the
+        // centralization, observability would see :status 401 and the
+        // wire would emit :status 200 + grpc-status: 16.
+        server.Use([](HttpRequest& /*req*/, HttpResponse& resp) -> bool {
+            resp.Status(HttpStatus::UNAUTHORIZED).Text("missing auth");
+            return false;
+        });
+
+        // Register a route so the request reaches the middleware
+        // chain rather than the 404 fallback (which exercises a
+        // different code path).
+        server.Post("/svc.Test/Authed",
+                    [](const HttpRequest&, HttpResponse& r) {
+                        r.Status(HttpStatus::OK).Text("should-not-run");
+                    });
+
+        TestServerRunner<HttpServer> runner(server);
+        const int port = runner.GetPort();
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", port)) {
+            pass = false;
+            err = "connect failed";
+        } else {
+            auto resp = client.SendRequest(
+                "POST", "/svc.Test/Authed", "x",
+                {{"content-type", "application/grpc"}});
+
+            // ---- WIRE assertions: Trailers-Only :status 200 +
+            //                       grpc-status: 16 (UNAUTHENTICATED) ----
+            if (resp.error) { pass = false; err += "client error; "; }
+            if (resp.status != 200) {
+                pass = false;
+                err += "wire status=" + std::to_string(resp.status) +
+                       " (expected 200 Trailers-Only); ";
+            }
+            auto* gs = FindKV(resp.headers, "grpc-status");
+            if (!gs || *gs != std::to_string(GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED)) {
+                pass = false;
+                err += "wire grpc-status ";
+                err += (gs ? std::string("='") + *gs + "'" : std::string("missing"));
+                err += " (expected " +
+                       std::to_string(GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED) + "); ";
+            }
+        }
+        client.Disconnect();
+
+        // ---- OBSERVABILITY assertions: drain spans, find the SERVER
+        //      span for this request, assert http.response.status_code = 200.
+        // Give the dispatcher a moment to flush the post-receive finalize task.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto spans = processor->Drain();
+        bool span_found = false;
+        int recorded_status = -1;
+        for (const auto& s : spans) {
+            if (s.kind != SpanKind::SERVER) continue;
+            for (const auto& a : s.attributes) {
+                if (a.key == "http.response.status_code") {
+                    recorded_status = static_cast<int>(
+                        std::get<int64_t>(a.value.value));
+                    span_found = true;
+                    break;
+                }
+            }
+            if (span_found) break;
+        }
+        if (!span_found) {
+            pass = false;
+            err += "no SERVER span with http.response.status_code found; ";
+        } else if (recorded_status != 200) {
+            pass = false;
+            err += "observability status=" + std::to_string(recorded_status) +
+                   " (expected 200; pre-synthesis status would have been " +
+                   std::to_string(HttpStatus::UNAUTHORIZED) + "); ";
+        }
+
+        TestFramework::RecordTest(
+            "gRPC middleware-deny — observability records synthesized status",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "gRPC middleware-deny — observability records synthesized status",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
@@ -1000,6 +1149,7 @@ inline void RunAllTests() {
     TestG7_CircuitOpenIsTrailersOnlyUnavailable();
     TestG8_HandlerReturned404OnGrpcRouteEmitsTrailersOnly();
     TestG9_AsyncBodyAbort413IsTrailersOnly();
+    TestG10_MiddlewareDenyObservabilityRecordsSynthesizedStatus();
 }
 
 }  // namespace GrpcProxyTests

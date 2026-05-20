@@ -305,8 +305,20 @@ public:
     // Idempotent: multiple calls per request are CAS-gated by the
     // snapshot itself; only the first call wins. Safe to call even
     // when `request.obs_snapshot` is null (no-op).
+    //
+    // gRPC wrap is BAKED IN at this boundary. Every gRPC-routed
+    // response gets MaybeSynthesizeGrpcRejectFromHttpStatus applied
+    // BEFORE the snapshot captures the status code. Without this
+    // centralization, every middleware-reject early-return site has
+    // to remember to invoke the wrap manually — exactly the drift
+    // surface that produced bugs in prior review rounds. The wrap is
+    // idempotent (SynthesizeMiddlewareReject's IsTrailersOnly gate),
+    // so call sites that already wrap before invoking this method
+    // observe a no-op on the second pass. The response parameter is
+    // non-const because the wrap mutates it (swaps the body /
+    // headers / status for the Trailers-Only form on gRPC routes).
     static void FinalizeIfSnapshot(HttpRequest& request,
-                                     const HttpResponse& response,
+                                     HttpResponse& response,
                                      std::string error_type);
 
 private:
