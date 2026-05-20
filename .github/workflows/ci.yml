@@ -218,7 +218,8 @@ jobs:
             obs_middleware_metrics \
             streaming_request \
             h2_trailer \
-            grpc ; do
+            grpc \
+            grpc_proxy ; do
             echo "::group::test_runner $suite"
             ./test_runner "$suite"
             echo "::endgroup::"

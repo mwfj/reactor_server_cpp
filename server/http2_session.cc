@@ -1360,12 +1360,19 @@ int Http2Session::SubmitResponse(int32_t stream_id, const HttpResponse& response
     // not through this method. If an app handler returns <200, it's treated
     // as a normal final response (which is likely a bug in the handler, but
     // sending it with END_STREAM is safer than leaving the stream open).
+    //
     // Buffered response trailers (e.g. gRPC `grpc-status` on the
     // headers+body+trailers shape) — when present, we MUST NOT close the
-    // stream on the response HEADERS or final DATA frame; nghttp2 emits
-    // the trailer HEADERS frame with END_STREAM separately via
-    // SubmitTrailers below. The streaming path uses a different code
-    // route (stream_sender_.End) and is unaffected.
+    // stream on the response HEADERS or final DATA frame. The data
+    // source carries the trailers via SetPendingTrailers and invokes
+    // nghttp2_submit_trailer FROM INSIDE ReadChunk on EOF — that's the
+    // only nghttp2 phase at which submit_trailer queues a frame the
+    // stream state machine accepts. Submitting trailers eagerly here
+    // (before the data source has yielded the last DATA frame) queues a
+    // trailer HEADERS frame against a stream nghttp2 hasn't transitioned
+    // to the trailers phase, and the trailer frame is rejected at send
+    // time. The streaming sender uses the same EOF-callback pattern (see
+    // StreamingH2DataSource::EmitEofFlags_ in http2_connection_handler.cc).
     const bool has_trailers = !response.GetTrailers().empty();
     int rv;
     if (!has_body && !has_trailers) {
@@ -1376,13 +1383,32 @@ int Http2Session::SubmitResponse(int32_t stream_id, const HttpResponse& response
     } else {
         // Body present OR trailers follow — either case needs a data
         // provider. For trailers-without-body, the provider yields zero
-        // bytes and signals NO_END_STREAM at EOF; SubmitTrailers below
-        // emits the trailer HEADERS frame that actually closes the
-        // stream.
+        // bytes; ReadChunk's EOF branch fires submit_trailer when the
+        // first read drains the empty body.
         auto src_owned = std::make_shared<BufferedResponseDataSource>(
-            has_body ? raw_body : std::string{}, has_trailers);
-        ResponseDataSource* src = src_owned.get();
+            has_body ? raw_body : std::string{});
 
+        if (has_trailers) {
+            // Capture session pointer by raw — the data source lives in
+            // Http2Stream::data_source_, which is owned (transitively)
+            // by `this` (Http2Session). The callback can ONLY fire from
+            // inside nghttp2_session_mem_send2 via SendPendingFrames, so
+            // `this` is guaranteed alive on every invocation. stream_id
+            // is captured by value so a torn-down + re-created stream
+            // can't accidentally inherit the trailers.
+            auto trailers_copy = response.GetTrailers();
+            Http2Session* self = this;
+            const int32_t sid = stream_id;
+            src_owned->SetPendingTrailers(
+                std::move(trailers_copy),
+                [self, sid](
+                    const std::vector<std::pair<std::string, std::string>>& tr)
+                    -> int {
+                    return static_cast<int>(self->SubmitTrailers(sid, tr));
+                });
+        }
+
+        ResponseDataSource* src = src_owned.get();
         nghttp2_data_provider2 data_prd;
         data_prd.source.ptr = src;
         data_prd.read_callback = DataSourceReadCallback;
@@ -1398,19 +1424,6 @@ int Http2Session::SubmitResponse(int32_t stream_id, const HttpResponse& response
         logging::Get()->error("Failed to submit response for stream {}: {}",
                               stream_id, nghttp2_strerror(rv));
         return rv;
-    }
-
-    if (has_trailers) {
-        auto trv = SubmitTrailers(stream_id, response.GetTrailers());
-        // SubmitFailed / InvalidTrailer is the only branch worth a log;
-        // NoSuchStream / NoTrailersSubmitted are no-ops by contract.
-        if (trv == SubmitTrailersResult::SubmitFailed ||
-            trv == SubmitTrailersResult::InvalidTrailer) {
-            logging::Get()->warn(
-                "H2 SubmitResponse: SubmitTrailers post-response failed "
-                "stream={} status={}; client may see stream reset without "
-                "trailers", stream_id, status_code);
-        }
     }
 
     stream->MarkResponseHeadersSent();

@@ -71,6 +71,7 @@
 #include "streaming_request_test.h"
 #include "h2_trailer_test.h"
 #include "grpc_test.h"
+#include "grpc_proxy_test.h"
 #include "test_framework.h"
 #include <algorithm>
 #include <sys/resource.h>
@@ -351,6 +352,11 @@ void RunAllTest(){
     // pure-logic helpers. No I/O, no fixtures.
     GrpcTests::RunAllTests();
 
+    // gRPC proxy wire-level tests — buffered-trailer emit, Trailers-Only
+    // synthesis, classifier sentinel short-circuit, grpc-web non-
+    // classification. Real H2 sockets via TrailerAwareHttp2Client.
+    GrpcProxyTests::RunAllTests();
+
     std::cout << "====================================\n" << std::endl;
 }
 
@@ -463,6 +469,9 @@ void PrintUsage(const char* program_name) {
     std::cout << "                         route handler integration tests (H1 client)" << std::endl;
     std::cout << "  grpc                   gRPC Phase 1 unit tests — status mapping / timeout" << std::endl;
     std::cout << "                         parser / synthesis helpers / classifier" << std::endl;
+    std::cout << "  grpc_proxy             gRPC wire-level tests — buffered-trailer emit," << std::endl;
+    std::cout << "                         Trailers-Only synthesis, classifier sentinel," << std::endl;
+    std::cout << "                         grpc-web non-classification" << std::endl;
     std::cout << "  h2_trailer             H2 trailer sanitizer tests — IsForbiddenH2TrailerName," << std::endl;
     std::cout << "                         SanitizeHttp2TrailerField, outbound emit filtering," << std::endl;
     std::cout << "                         and trailing HEADERS integration (real H2 client)" << std::endl;
@@ -718,6 +727,9 @@ int main(int argc, char* argv[]) {
         // gRPC Phase 1 unit tests.
         }else if(mode == "grpc"){
             GrpcTests::RunAllTests();
+        // gRPC wire-level integration tests.
+        }else if(mode == "grpc_proxy"){
+            GrpcProxyTests::RunAllTests();
         // Show help
         }else if(mode == "help" || mode == "-h" || mode == "--help"){
             PrintUsage(argv[0]);

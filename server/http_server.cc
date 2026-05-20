@@ -753,6 +753,20 @@ static HttpResponse MergeAsyncResponseHeaders(
     if (final_resp.IsContentLengthPreserved()) {
         merged.PreserveContentLength();
     }
+    // Preserve the Trailers-Only marker AND any attached trailer block
+    // through the async-completion merge. Trailers + the marker were
+    // previously dropped because this function pre-dated their
+    // introduction (the static factory landed for the inbound HTTP /
+    // headers path only). The buffered gRPC path attaches grpc-status
+    // / grpc-message via HttpResponse::Trailer() and synthesized
+    // Trailers-Only responses set the marker — both must survive the
+    // merge or downstream H2 emission has nothing to forward.
+    if (final_resp.IsTrailersOnly()) {
+        merged.MarkTrailersOnly();
+    }
+    for (const auto& [k, v] : final_resp.GetTrailers()) {
+        merged.Trailer(k, v);
+    }
 
     std::unordered_set<std::string> final_non_repeatable;
     std::vector<const std::pair<std::string, std::string>*> final_headers_to_append;

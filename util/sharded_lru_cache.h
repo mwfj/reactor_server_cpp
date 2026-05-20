@@ -40,6 +40,16 @@ template <typename Key,
           typename Hash = std::hash<Key>,
           typename MapHash = std::hash<Key>>
 class ShardedLruCache {
+    // Insert's existing-key path does `it->second->value = std::move(value)`
+    // and only then calls Promote. A throwing move-assign would leave the
+    // entry stranded at its old LRU position with a partially-moved value
+    // — there is no rollback path. Pin the constraint at the type
+    // boundary so a future Value type that violates it surfaces at
+    // compile time rather than at the next over-cap eviction.
+    static_assert(std::is_nothrow_move_assignable_v<Value>,
+                  "ShardedLruCache requires Value to be nothrow-move-assignable "
+                  "(Insert's promote step assumes the move cannot throw)");
+
  private:
     // Forward-declared so Handle (public section, below) can hold Node*
     // and Shard*. Full definitions live at the bottom of the class.
@@ -153,6 +163,12 @@ class ShardedLruCache {
 
     void Touch(Handle& handle) noexcept {
         if (!handle) return;
+        // Debug-only guard: passing a Handle from cache A into cache B's
+        // Touch is silent UAF the moment A is destroyed. The check is
+        // O(1) (pointer-range comparison) and elides in release builds.
+        assert(handle.shard_ >= &shards_.front() &&
+               handle.shard_ <= &shards_.back() &&
+               "Touch(): Handle does not belong to this cache");
         handle.shard_->Promote(handle.node_);
     }
 
@@ -200,6 +216,14 @@ class ShardedLruCache {
 
     // Upsert. On existing key: replace value, promote. On miss: evict-while-
     // over-cap, then insert at MRU.
+    //
+    // Exception semantics (mirrors FindOrCreate):
+    //   - On the miss path, `EvictWhileOverCap` may evict tail entries
+    //     BEFORE `index.emplace` / `make_unique<Node>`. If those subsequent
+    //     allocations throw bad_alloc, the already-evicted entries are
+    //     NOT rolled back. The cache's invariants (size, LRU order,
+    //     index ↔ list correspondence) remain consistent; the caller
+    //     sees fewer entries than before.
     void Insert(const Key& key, Value value) {
         Shard& s = shards_[ShardIndexFor(key)];
         std::lock_guard<std::mutex> lk(s.mu);
