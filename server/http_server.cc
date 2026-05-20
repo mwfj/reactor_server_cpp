@@ -291,6 +291,14 @@ MakeAsyncResumeCallback(
                     err = HttpResponse::BadRequest();
                     outcome_tag = "streaming_body_aborted_during_async";
                 }
+                // gRPC final-emission wrap on the body-abort branch.
+                // Mirrors the post-handler wrap at the bottom of this
+                // closure — body-size-exceeded / body-aborted on a
+                // gRPC route must become Trailers-Only RESOURCE_EXHAUSTED
+                // / INTERNAL rather than a plain HTTP 413 / 400. No-op
+                // for non-gRPC requests (the wrapper short-circuits on
+                // `!req.is_grpc_`).
+                GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(*req, err);
                 const int err_status = err.GetStatusCode();
                 tweak_response(err, /*threw=*/true);
                 err.ClearDeferred();

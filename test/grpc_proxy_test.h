@@ -391,12 +391,193 @@ void TestG4_GrpcWebNotClassifiedAsGrpc() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Helpers for gateway→upstream proxy integration tests (G5+).
+//
+// Pattern (mirrors h2_upstream_test.h / proxy_test.h):
+//   * Spin up a backend HttpServer with HTTP/2 enabled. The backend's
+//     route handler emits a response with grpc-status trailers attached.
+//   * Spin up a gateway HttpServer with a ProxyConfig pointing at the
+//     backend; `proxy.protocol = "grpc"` so the inbound classifier always
+//     flips is_grpc_ on requests reaching that prefix.
+//   * Hit the gateway with a TrailerAwareHttp2Client. The gateway's
+//     ProxyTransaction picks up upstream trailers via OnTrailers and
+//     forwards them through the buffered-completion path
+//     (MergeAsyncResponseHeaders + Http2Session::SubmitResponse with
+//     BufferedResponseDataSource::SetPendingTrailers).
+// ---------------------------------------------------------------------------
+
+// H1 outbound to backend (the codebase rejects http2.enabled=true without
+// TLS at config-load time; provisioning a test cert/key for this single
+// integration test would dwarf the test itself). The proxy still uses
+// HTTP/2 inbound — that's what matters for gRPC semantic — and the
+// upstream-side trailer flow is identical between H1 (chunked-encoding
+// trailers per RFC 7230) and H2 (trailer HEADERS frame) at the
+// ProxyTransaction::OnTrailers seam.
+static UpstreamConfig MakeGrpcProxyUpstreamConfig(
+    const std::string& host, int port, const std::string& route_prefix) {
+    UpstreamConfig cfg;
+    cfg.name                       = "grpc-backend";
+    cfg.host                       = host;
+    cfg.port                       = port;
+    cfg.pool.max_connections       = 4;
+    cfg.pool.max_idle_connections  = 2;
+    cfg.pool.connect_timeout_ms    = 2000;
+    cfg.pool.idle_timeout_sec      = 30;
+    cfg.pool.max_lifetime_sec      = 3600;
+    cfg.proxy.route_prefix         = route_prefix;
+    cfg.proxy.response_timeout_ms  = 5000;
+    cfg.proxy.protocol             = "grpc";   // force is_grpc_=true via classifier
+    cfg.proxy.forward_trailers     = false;    // gRPC override must force-forward
+    return cfg;
+}
+
+// ---------------------------------------------------------------------------
+// G5: End-to-end gateway → H1 backend with chunked-encoded trailers.
+//     The backend's streaming handler ends the response with
+//     `stream_sender.End({{"grpc-status","0"},{"grpc-message","OK"}})`,
+//     which over H1 serializes as chunked-encoding trailers per RFC 7230
+//     §4.4. The gateway's ProxyTransaction reads them via OnTrailers and
+//     forwards them to the H2 client as a trailing HEADERS frame.
+//
+//     This exercises the full proxy chain (with H1 outbound to avoid
+//     the TLS requirement; the OnTrailers seam is protocol-symmetric):
+//       * Inbound classifier sets is_grpc_=true (proxy.protocol="grpc").
+//       * ProxyTransaction::OnTrailers overrides forward_trailers=false
+//         on gRPC routes (the design contract).
+//       * MergeAsyncResponseHeaders preserves trailers through the
+//         async-completion merge.
+//       * BufferedResponseDataSource emits the trailer HEADERS frame
+//         from inside the EOF callback (regression guard for the
+//         trailer-timing fix).
+// ---------------------------------------------------------------------------
+void TestG5_ProxyForwardsUpstreamGrpcTrailers() {
+    std::cout << "\n[TEST] G5: gateway proxies gRPC trailers from H1 backend..."
+              << std::endl;
+    try {
+        // ---- Backend: HTTP/1.1 server emitting chunked trailers ----
+        ServerConfig backend_cfg = MakeGrpcProxyTestConfig();
+        // Backend serves H1 — outbound H2 requires TLS in this codebase,
+        // and the OnTrailers seam is identical between H1 chunked
+        // trailers and H2 trailer HEADERS frames.
+        backend_cfg.http2.enabled = false;
+        HttpServer backend(backend_cfg);
+
+        std::atomic<int> backend_hits{0};
+        backend.PostAsync(
+            "/svc.Test/Echo",
+            [&backend_hits](
+                const HttpRequest& /*req*/,
+                HttpRouter::InterimResponseSender /*interim*/,
+                HttpRouter::ResourcePusher /*push*/,
+                HttpRouter::StreamingResponseSender stream_sender,
+                HttpRouter::AsyncCompletionCallback /*complete*/) {
+                ++backend_hits;
+                // H1 chunked-encoded streaming response with trailers.
+                // The Trailer declaration in the headers is required by
+                // RFC 7230 §4.4 for the trailer block to be parsed by
+                // the upstream H1 client (ProxyTransaction's H1 codec).
+                HttpResponse head;
+                head.Status(200)
+                    .Header("content-type", "application/grpc")
+                    .Header("Trailer", "grpc-status, grpc-message");
+                if (stream_sender.SendHeaders(head) < 0) return;
+                auto sr = stream_sender.SendData(
+                    std::string(16, 'x').data(), 16);
+                if (sr == HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult::CLOSED)
+                    return;
+                (void)stream_sender.End({
+                    {"grpc-status",  "0"},
+                    {"grpc-message", "OK"},
+                });
+            });
+
+        TestServerRunner<HttpServer> backend_runner(backend);
+        const int backend_port = backend_runner.GetPort();
+
+        // ---- Gateway: ProxyConfig pointing at the backend, with
+        //      `proxy.protocol = "grpc"` so every inbound request
+        //      classifies as gRPC regardless of content-type. The
+        //      backend's path is `/svc.Test/Echo` and the route prefix
+        //      is the same; strip_prefix=false → identical upstream path.
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+        gw_cfg.upstreams.push_back(MakeGrpcProxyUpstreamConfig(
+            "127.0.0.1", backend_port, "/svc.Test/Echo"));
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+        const int gw_port = gw_runner.GetPort();
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", gw_port)) {
+            pass = false;
+            err = "connect failed";
+        } else {
+            // POST application/grpc — classifier flips is_grpc_=true
+            // even without the per-route override (defense in depth).
+            auto resp = client.SendRequest(
+                "POST", "/svc.Test/Echo", std::string(8, 'q'),
+                {{"content-type", "application/grpc"},
+                 {"te",           "trailers"}});
+            if (resp.error) {
+                pass = false; err += "client error; ";
+            }
+            if (resp.status != 200) {
+                pass = false;
+                err += "client status=" + std::to_string(resp.status) +
+                       " (expected 200); ";
+            }
+            if (resp.body.size() != 16) {
+                pass = false;
+                err += "client body_size=" + std::to_string(resp.body.size()) +
+                       " (expected 16); ";
+            }
+            auto* gs = FindKV(resp.trailers, "grpc-status");
+            if (!gs || *gs != "0") {
+                pass = false;
+                err += "grpc-status trailer ";
+                err += (gs ? std::string("='") + *gs + "'" : std::string("missing"));
+                err += "; ";
+            }
+            auto* gm = FindKV(resp.trailers, "grpc-message");
+            if (!gm || *gm != "OK") {
+                pass = false;
+                err += "grpc-message trailer ";
+                err += (gm ? std::string("='") + *gm + "'" : std::string("missing"));
+                err += "; ";
+            }
+            if (backend_hits.load() != 1) {
+                pass = false;
+                err += "backend_hits=" + std::to_string(backend_hits.load()) +
+                       " (expected 1); ";
+            }
+            // (Outbound TE check skipped — RFC 7230 makes `te` hop-by-hop,
+            // so the gateway's H1 outbound rewriter strips it before
+            // serializing. The H2 outbound `te: trailers` synthesis is
+            // covered by the H2 codec's te-re-emit unit tests; G5 is
+            // about the end-to-end trailer-forwarding contract.)
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "gRPC proxy: gateway forwards upstream grpc-status trailers",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "gRPC proxy: gateway forwards upstream grpc-status trailers",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
     TestG2_NotFoundOnGrpcRouteIsTrailersOnly();
     TestG3_NonPostGrpcSentinelInvalidArgument();
     TestG4_GrpcWebNotClassifiedAsGrpc();
+    TestG5_ProxyForwardsUpstreamGrpcTrailers();
 }
 
 }  // namespace GrpcProxyTests

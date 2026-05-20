@@ -480,6 +480,8 @@ const char* ErrorTypeForResult(int result_code) {
             return "retry_denied_non_idempotent_headers_queued";
         case ProxyTransaction::RESULT_REQUEST_BODY_LIMIT_EXCEEDED:
             return "request_body_limit_exceeded";
+        case ProxyTransaction::RESULT_GRPC_DEADLINE_EXCEEDED:
+            return "grpc_deadline_exceeded";
         default:                                              return "upstream_error";
     }
 }
@@ -853,7 +855,21 @@ bool ProxyTransaction::PrepareAttemptAdmission() {
                 return false;
             }
             state_ = State::FAILED;
-            DeliverResponse(MakeRetryBudgetResponse());
+            // gRPC routes: synthesize Trailers-Only on the pre-commit
+            // path so the client sees `grpc-status: UNAVAILABLE` rather
+            // than a bare HTTP 503 + X-Retry-Budget-Exhausted header
+            // (which the client wouldn't understand). Snapshot write
+            // happens BEFORE delivery per the synthesis contract.
+            if (is_grpc_ && !response_committed_) {
+                if (obs_snapshot_) {
+                    obs_snapshot_->set_grpc_response_status(
+                        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+                            RESULT_RETRY_BUDGET_EXHAUSTED));
+                }
+                DeliverResponse(MakeGrpcErrorResponse(RESULT_RETRY_BUDGET_EXHAUSTED));
+            } else {
+                DeliverResponse(MakeRetryBudgetResponse());
+            }
             return false;
         }
     }
@@ -1892,7 +1908,19 @@ void ProxyTransaction::OnCheckoutError(int error_code) {
         if (DeliverPendingRetryable5xxResponse("checkout_circuit_open")) {
             return;
         }
-        DeliverResponse(MakeCircuitOpenResponse());
+        // gRPC routes: route through Trailers-Only synthesis. The
+        // operator-visible Retry-After / X-Circuit-Breaker headers
+        // are not interpretable by a gRPC client; the client needs
+        // `grpc-status: UNAVAILABLE` to back off correctly.
+        if (is_grpc_ && !response_committed_) {
+            if (obs_snapshot_) {
+                obs_snapshot_->set_grpc_response_status(
+                    GRPC_NAMESPACE::MapProxyResultToGrpcStatus(RESULT_CIRCUIT_OPEN));
+            }
+            DeliverResponse(MakeGrpcErrorResponse(RESULT_CIRCUIT_OPEN));
+        } else {
+            DeliverResponse(MakeCircuitOpenResponse());
+        }
         return;
     }
 
@@ -4379,7 +4407,19 @@ bool ProxyTransaction::ConsultBreaker() {
             "ProxyTransaction circuit-open reject client_fd={} service={} "
             "attempt={}",
             client_fd_, service_name_, attempt_);
-        DeliverResponse(MakeCircuitOpenResponse());
+        // gRPC routes: synthesize Trailers-Only — see ConsultBreaker's
+        // sibling code path for the same rationale (HTTP 503 + Retry-
+        // After / X-Circuit-Breaker headers are operator-facing; gRPC
+        // clients need `grpc-status: UNAVAILABLE` to back off).
+        if (is_grpc_ && !response_committed_) {
+            if (obs_snapshot_) {
+                obs_snapshot_->set_grpc_response_status(
+                    GRPC_NAMESPACE::MapProxyResultToGrpcStatus(RESULT_CIRCUIT_OPEN));
+            }
+            DeliverResponse(MakeGrpcErrorResponse(RESULT_CIRCUIT_OPEN));
+        } else {
+            DeliverResponse(MakeCircuitOpenResponse());
+        }
         // Clear admission_generation_ — there's nothing to Report.
         admission_generation_ = 0;
         return false;
@@ -4580,6 +4620,18 @@ void ProxyTransaction::ReportBreakerOutcome(int result_code) {
             slice_->ReportNeutral(probe, gen);
             return;
 
+        case RESULT_GRPC_DEADLINE_EXCEEDED:
+            // Client-supplied gRPC deadline expired locally before /
+            // during the attempt. Treat identically to RESULT_RESPONSE_TIMEOUT:
+            // it's a real upstream-slowness signal (the response didn't
+            // arrive in time), so it must feed back into the breaker's
+            // timeout bucket. Without this case the result code fell
+            // through to the unclassified-default branch — a slice
+            // stuck in HALF_OPEN forever waiting for a success/failure
+            // signal that never arrives.
+            slice_->ReportFailure(FailureKind::RESPONSE_TIMEOUT, probe, gen);
+            return;
+
         default:
             // Unknown result code — log and neutral-release to keep the
             // probe bookkeeping consistent. A runtime log here is
@@ -4732,6 +4784,15 @@ void ProxyTransaction::LocalAbortAndDeliver(int result_code,
     if (obs_snapshot_) {
         obs_snapshot_->set_grpc_response_status(grpc_status);
     }
+
+    // Finalize the per-attempt CLIENT span explicitly. Without this,
+    // the Cleanup backstop runs FinalizeAttemptSpan(0, "abandoned") —
+    // mislabeling a deadline-driven local abort as a runtime abandon.
+    // ErrorTypeForResult maps RESULT_GRPC_DEADLINE_EXCEEDED to a
+    // distinct error_type string so traces show the cancellation
+    // reason; status_code stays 0 because no upstream :status was
+    // observed.
+    FinalizeAttemptSpan(/*status_code=*/0, ErrorTypeForResult(result_code));
 
     AbortUpstreamForLocalReason();
 

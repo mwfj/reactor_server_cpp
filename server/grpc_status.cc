@@ -38,6 +38,11 @@ int MapProxyResultToGrpcStatus(int result_code) noexcept {
         case PT::RESULT_H2_ALPN_NOT_NEGOTIATED:
         case PT::RESULT_POOL_EXHAUSTED:
         case PT::RESULT_CIRCUIT_OPEN:
+        // RESULT_RETRY_BUDGET_EXHAUSTED surfaces as HTTP 503 (a "we're
+        // temporarily out of capacity to retry" signal) — by the HTTP→gRPC
+        // mapping table that's UNAVAILABLE, not INTERNAL. The client is
+        // free to retry with backoff at its own discretion.
+        case PT::RESULT_RETRY_BUDGET_EXHAUSTED:
             return GrpcStatus::UNAVAILABLE;
         case PT::RESULT_REQUEST_BODY_LIMIT_EXCEEDED:
             return GrpcStatus::RESOURCE_EXHAUSTED;
@@ -47,7 +52,6 @@ int MapProxyResultToGrpcStatus(int result_code) noexcept {
         case PT::RESULT_PARSE_ERROR:
         case PT::RESULT_RESPONSE_TOO_LARGE:
         case PT::RESULT_TRUNCATED_RESPONSE:
-        case PT::RESULT_RETRY_BUDGET_EXHAUSTED:
         case PT::RESULT_RETRY_DENIED_STREAMING_SOURCE_CONSUMED:
         case PT::RESULT_RETRY_DENIED_STREAMING_BODY_ON_WIRE:
         case PT::RESULT_RETRY_DENIED_NON_IDEMPOTENT_HEADERS_QUEUED:

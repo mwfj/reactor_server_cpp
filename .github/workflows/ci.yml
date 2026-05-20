@@ -300,6 +300,14 @@ jobs:
         # and the END_STREAM-on-HEADERS framing classifier interacts with
         # platform-specific I/O readiness boundaries.
         run: ./test_runner h2_trailer
+      - name: Test - grpc_proxy (gRPC wire-level proxy integration)
+        # Boots a real HttpServer + backend; exercises the H2-inbound
+        # trailer-frame emission via BufferedResponseDataSource's
+        # submit-from-EOF callback path. Trailer-phase timing is
+        # nghttp2-state-machine-sensitive and the test is socket-bound,
+        # so kqueue vs epoll readiness differences can surface here
+        # even though the gRPC helpers themselves are pure logic.
+        run: ./test_runner grpc_proxy
       - name: Test - obs_e2e (real-socket observability end-to-end)
         # Boots a real HttpServer and verifies SERVER spans / finalize
         # counters / 404 finalize. Socket-bound; the rest of the obs_*
