@@ -571,6 +571,260 @@ void TestG5_ProxyForwardsUpstreamGrpcTrailers() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// G6: gRPC deadline expiry via inbound `grpc-timeout` short-circuits to
+//     Trailers-Only DEADLINE_EXCEEDED.
+//
+//     This is the regression guard for the response-wait deadline
+//     ownership fix: prior to gating ArmResponseTimeout on `is_grpc_`,
+//     the generic response-wait timeout could fire FIRST on a gRPC
+//     route — surfacing as RESULT_RESPONSE_TIMEOUT → UNAVAILABLE
+//     instead of the contractually-required DEADLINE_EXCEEDED. With
+//     the fix, ArmGrpcDeadline owns the response-wait window on gRPC
+//     routes and the closure fires LocalAbortAndDeliver
+//     (RESULT_GRPC_DEADLINE_EXCEEDED, GrpcStatus::DEADLINE_EXCEEDED).
+//
+//     The handler intentionally never completes — the request is
+//     terminated by the deadline closure, not the handler.
+// ---------------------------------------------------------------------------
+void TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded() {
+    std::cout << "\n[TEST] G6: gRPC deadline expiry → Trailers-Only DEADLINE_EXCEEDED..."
+              << std::endl;
+    try {
+        // Backend that NEVER completes — the gateway's ProxyTransaction
+        // arms ArmGrpcDeadline from the client's `grpc-timeout` header,
+        // and the deadline closure must fire LocalAbortAndDeliver(
+        // RESULT_GRPC_DEADLINE_EXCEEDED, DEADLINE_EXCEEDED). The
+        // generic ArmResponseTimeout has been gated off on gRPC
+        // routes, so the gRPC deadline closure owns the response-wait
+        // window exclusively.
+        ServerConfig backend_cfg = MakeGrpcProxyTestConfig();
+        backend_cfg.http2.enabled = false;
+        HttpServer backend(backend_cfg);
+
+        std::atomic<int> backend_hits{0};
+        backend.PostAsync(
+            "/svc.Test/HangsForever",
+            [&backend_hits](
+                const HttpRequest& /*req*/,
+                HttpRouter::InterimResponseSender /*interim*/,
+                HttpRouter::ResourcePusher /*push*/,
+                HttpRouter::StreamingResponseSender /*stream_sender*/,
+                HttpRouter::AsyncCompletionCallback /*complete*/) {
+                ++backend_hits;
+                // Deliberately do nothing — never invoke complete().
+                // The gateway's gRPC deadline closure is supposed to
+                // fire first, terminate the proxy transaction, and
+                // emit Trailers-Only DEADLINE_EXCEEDED to the client.
+            });
+
+        TestServerRunner<HttpServer> backend_runner(backend);
+        const int backend_port = backend_runner.GetPort();
+
+        // Gateway with proxy → backend; proxy.protocol="grpc" so the
+        // inbound classifier flips is_grpc_=true.
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+        gw_cfg.upstreams.push_back(MakeGrpcProxyUpstreamConfig(
+            "127.0.0.1", backend_port, "/svc.Test/HangsForever"));
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+        const int gw_port = gw_runner.GetPort();
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", gw_port)) {
+            pass = false;
+            err = "connect failed";
+        } else {
+            // 250ms inbound deadline via grpc-timeout — small enough to
+            // make the test fast, large enough that any setup latency
+            // on a CI runner doesn't cause a false-positive expiry
+            // mid-flight.
+            const auto t0 = std::chrono::steady_clock::now();
+            auto resp = client.SendRequest(
+                "POST", "/svc.Test/HangsForever", "x",
+                {{"content-type",  "application/grpc"},
+                 {"grpc-timeout",  "250m"},
+                 {"te",            "trailers"}});
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+
+            if (resp.error) {
+                pass = false; err += "client error; ";
+            }
+            if (resp.status != 200) {
+                pass = false;
+                err += "client status=" + std::to_string(resp.status) +
+                       " (expected 200 Trailers-Only); ";
+            }
+            // Trailers-Only carries grpc-status in the initial HEADERS
+            // frame.
+            auto* gs = FindKV(resp.headers, "grpc-status");
+            if (!gs || *gs != std::to_string(GRPC_NAMESPACE::GrpcStatus::DEADLINE_EXCEEDED)) {
+                pass = false;
+                err += "grpc-status header ";
+                err += (gs ? std::string("='") + *gs + "'" : std::string("missing"));
+                err += " (expected " +
+                       std::to_string(GRPC_NAMESPACE::GrpcStatus::DEADLINE_EXCEEDED) + "); ";
+            }
+            // Backend MUST have been reached at least once (sanity
+            // check: the deadline did NOT fire pre-dispatch).
+            if (backend_hits.load() < 1) {
+                pass = false;
+                err += "backend never reached (deadline fired pre-dispatch); ";
+            }
+            // Upper bound generous (250ms deadline + dispatcher slop +
+            // CI noise). Below the bound: definitely not a hang —
+            // the deadline closure fired in the expected window.
+            if (elapsed_ms > 3000) {
+                pass = false;
+                err += "elapsed_ms=" + std::to_string(elapsed_ms) +
+                       " (expected <3000); ";
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "gRPC deadline expiry → Trailers-Only DEADLINE_EXCEEDED",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "gRPC deadline expiry → Trailers-Only DEADLINE_EXCEEDED",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G7: Circuit-open local reject on a gRPC route emits Trailers-Only
+//     UNAVAILABLE (NOT the raw HTTP 503 + Retry-After / X-Circuit-Breaker
+//     headers which a gRPC client cannot interpret).
+//
+//     Setup: configure the upstream with consecutive_failure_threshold=1
+//     and base_open_duration_ms larger than the test's runtime so the
+//     breaker stays open between attempts. Hit a non-existent backend
+//     (the connect-failure trips the breaker on the first attempt);
+//     the second request observes the open breaker and the proxy
+//     synthesizes Trailers-Only UNAVAILABLE.
+//
+//     This is the regression guard for the circuit-open routing fix —
+//     OnCheckoutError / ConsultBreaker / PrepareAttemptAdmission all
+//     branch on `is_grpc_ && !response_committed_` to route through
+//     MakeGrpcErrorResponse.
+// ---------------------------------------------------------------------------
+void TestG7_CircuitOpenIsTrailersOnlyUnavailable() {
+    std::cout << "\n[TEST] G7: circuit-open on gRPC route → Trailers-Only UNAVAILABLE..."
+              << std::endl;
+    try {
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+
+        // Point at an unreachable port (one that's been bound + closed
+        // is the most reliable way to get CONNREFUSED across platforms;
+        // a high random port works too on Linux/macOS).
+        constexpr int kUnreachablePort = 1;  // privileged, will refuse
+
+        UpstreamConfig u = MakeGrpcProxyUpstreamConfig(
+            "127.0.0.1", kUnreachablePort, "/svc.Test/CB");
+        // Trip on the very first failure; keep the breaker open for the
+        // test's lifetime so the second request observes OPEN state.
+        u.circuit_breaker.enabled                       = true;
+        u.circuit_breaker.consecutive_failure_threshold = 1;
+        u.circuit_breaker.failure_rate_threshold        = 100;
+        u.circuit_breaker.minimum_volume                = 1;
+        u.circuit_breaker.window_seconds                = 60;
+        u.circuit_breaker.permitted_half_open_calls     = 1;
+        u.circuit_breaker.base_open_duration_ms         = 60000;   // 60s
+        u.circuit_breaker.max_open_duration_ms          = 60000;
+        u.circuit_breaker.retry_budget_percent          = 100;
+        u.circuit_breaker.retry_budget_min_concurrency  = 1;
+        gw_cfg.upstreams.push_back(u);
+
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> runner(gateway);
+        const int port = runner.GetPort();
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", port)) {
+            pass = false;
+            err = "connect failed";
+        } else {
+            // First request: connect fails → breaker trips → response
+            // is Trailers-Only UNAVAILABLE (the connect-failure RESULT_*
+            // also maps to UNAVAILABLE under the gRPC table). Could
+            // also be UNAVAILABLE-from-circuit-open if the slice trips
+            // synchronously before this attempt's response is built;
+            // either way the gRPC client sees UNAVAILABLE.
+            auto resp1 = client.SendRequest(
+                "POST", "/svc.Test/CB", "",
+                {{"content-type", "application/grpc"},
+                 {"te",           "trailers"}});
+
+            // Second request: the breaker should now be open. The
+            // proxy's PrepareAttemptAdmission rejects with RESULT_
+            // CIRCUIT_OPEN → MakeGrpcErrorResponse → Trailers-Only
+            // UNAVAILABLE. (Pre-fix: raw HTTP 503 + X-Circuit-Breaker
+            // header instead.)
+            auto resp2 = client.SendRequest(
+                "POST", "/svc.Test/CB", "",
+                {{"content-type", "application/grpc"},
+                 {"te",           "trailers"}});
+
+            if (resp1.error || resp2.error) {
+                pass = false; err += "client error; ";
+            }
+            // Both responses are gRPC Trailers-Only with status
+            // UNAVAILABLE. Status code 200 (Trailers-Only) + grpc-status
+            // header = 14 (UNAVAILABLE).
+            auto check_unavailable = [&](const TrailerAwareHttp2Client::Response& r,
+                                          const char* tag) {
+                if (r.status != 200) {
+                    pass = false;
+                    err += std::string(tag) + " status=" +
+                           std::to_string(r.status) + "; ";
+                    return;
+                }
+                auto* gs = FindKV(r.headers, "grpc-status");
+                if (!gs) {
+                    pass = false;
+                    err += std::string(tag) + " grpc-status missing; ";
+                    return;
+                }
+                const std::string expected =
+                    std::to_string(GRPC_NAMESPACE::GrpcStatus::UNAVAILABLE);
+                if (*gs != expected) {
+                    pass = false;
+                    err += std::string(tag) + " grpc-status='" + *gs +
+                           "' (expected " + expected + "); ";
+                }
+            };
+            check_unavailable(resp1, "resp1");
+            check_unavailable(resp2, "resp2");
+
+            // Crucially: the body must be empty (Trailers-Only), and
+            // the gRPC client must NOT receive the raw HTTP 503 wire
+            // shape. The presence of Retry-After in HEADERS on the
+            // wire is the smoking gun for a "raw 503" leak.
+            if (!resp2.body.empty()) {
+                pass = false;
+                err += "resp2 body non-empty (expected Trailers-Only); ";
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "gRPC circuit-open → Trailers-Only UNAVAILABLE",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "gRPC circuit-open → Trailers-Only UNAVAILABLE",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
@@ -578,6 +832,8 @@ inline void RunAllTests() {
     TestG3_NonPostGrpcSentinelInvalidArgument();
     TestG4_GrpcWebNotClassifiedAsGrpc();
     TestG5_ProxyForwardsUpstreamGrpcTrailers();
+    TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded();
+    TestG7_CircuitOpenIsTrailersOnlyUnavailable();
 }
 
 }  // namespace GrpcProxyTests

@@ -2100,15 +2100,24 @@ void Http2Session::DispatchStreamRequestStreaming(
         response = HttpResponse::InternalError();
         handler_threw = true;
     }
+    if (response.IsDeferred()) {
+        // Handler dispatched async; the resume path owns finalization
+        // and gRPC synthesis (HttpServer::MakeAsyncResumeCallback).
+        return;
+    }
+    // gRPC final-emission wrap MUST run BEFORE FinalizeIfSnapshot —
+    // MaybeSynthesizeGrpcRejectFromHttpStatus writes
+    // grpc_response_status_ to the snapshot, and the observability
+    // finalize site reads that field at emit time. Inverting the order
+    // (the prior arrangement) caused the finalize CAS to win first;
+    // the synthesis write then landed on a finalized snapshot and was
+    // silently ignored, surfacing `__missing__` for
+    // rpc.response.status_code on every handler-threw gRPC request.
+    // No-op on success / non-gRPC paths.
+    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
     if (handler_threw) {
         HttpServer::FinalizeIfSnapshot(req, response, "handler_threw");
     }
-    if (response.IsDeferred()) {
-        return;
-    }
-    // gRPC final-emission wrap: map HTTP middleware-reject status to
-    // Trailers-Only. No-op on success / non-gRPC paths.
-    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
     SubmitResponse(stream_id, response);
 
     // Sync response on a streaming route while the client may still be
@@ -2228,11 +2237,6 @@ void Http2Session::DispatchStreamRequest(Http2Stream* stream, int32_t stream_id)
         response = HttpResponse::InternalError();
         handler_threw = true;
     }
-    // Mirror H1: a sync handler exception bypasses FinalizeIfSnapshot
-    // in the normal return paths, so the snapshot stays registered.
-    if (handler_threw) {
-        HttpServer::FinalizeIfSnapshot(req, response, "handler_threw");
-    }
     // Async handler path: the framework has dispatched an async route and
     // will submit the real response on this stream later via
     // Http2ConnectionHandler::SubmitStreamResponse. Skipping here leaves the
@@ -2242,8 +2246,16 @@ void Http2Session::DispatchStreamRequest(Http2Stream* stream, int32_t stream_id)
     if (response.IsDeferred()) {
         return;
     }
-    // gRPC final-emission wrap (see streaming dispatch above).
+    // gRPC final-emission wrap MUST run BEFORE FinalizeIfSnapshot — see
+    // DispatchStreamRequestStreaming for the snapshot-ordering rationale.
+    // The wrap writes grpc_response_status_ to the snapshot; reading
+    // happens at finalize time, so any reorder loses the status.
     GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
+    // Mirror H1: a sync handler exception bypasses FinalizeIfSnapshot
+    // in the normal return paths, so the snapshot stays registered.
+    if (handler_threw) {
+        HttpServer::FinalizeIfSnapshot(req, response, "handler_threw");
+    }
     SubmitResponse(stream_id, response);
 }
 

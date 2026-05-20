@@ -2448,7 +2448,16 @@ void ProxyTransaction::OnUpstreamWriteComplete(
     // the fallback stall deadline explicitly — otherwise a slow but
     // legitimate response would be capped at SEND_STALL_FALLBACK_MS
     // (30s), contradicting the documented "disabled" semantic.
-    if (config_.response_timeout_ms > 0) {
+    //
+    // gRPC routes: the response-wait deadline is owned by ArmGrpcDeadline
+    // (armed in Start() with min(client grpc-timeout, route timeout)).
+    // The generic ArmResponseTimeout would surface as
+    // RESULT_RESPONSE_TIMEOUT → grpc-status UNAVAILABLE, not
+    // DEADLINE_EXCEEDED. Clear the send-phase stall deadline and let
+    // the gRPC deadline closure own the timeout.
+    if (is_grpc_) {
+        ClearResponseTimeout();
+    } else if (config_.response_timeout_ms > 0) {
         ArmResponseTimeout();
     } else {
         ClearResponseTimeout();
@@ -2572,7 +2581,15 @@ void ProxyTransaction::OnRequestSubmitted() {
         // under the deferred-drain dispatch semantic (sink virtuals
         // fire from real wire-drain callbacks; a stuck transport
         // keeps the send-stall closure armed).
-        if (config_.response_timeout_ms > 0) {
+        //
+        // gRPC routes: see OnUpstreamWriteComplete for the rationale —
+        // ArmGrpcDeadline owns the response-wait deadline; the generic
+        // timeout would mis-classify as UNAVAILABLE instead of
+        // DEADLINE_EXCEEDED.
+        if (is_grpc_) {
+            ClearResponseTimeout();
+            h2_response_timeout_armed_ = false;
+        } else if (config_.response_timeout_ms > 0) {
             ArmResponseTimeout();
             h2_response_timeout_armed_ = true;
         } else {
