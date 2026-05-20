@@ -160,6 +160,42 @@ void TestEncodeGrpcTimeout_RoundTripCommonUnits() {
     TestFramework::RecordTest("EncodeGrpcTimeout canonical units", pass, "");
 }
 
+void TestEncodeGrpcTimeout_ClampsAt24hCeiling() {
+    std::cout << "\n[TEST] EncodeGrpcTimeout: > 24h clamps to spec ceiling, never exceeds 8 digits"
+              << std::endl;
+    // Inputs that would have produced > 8 digits before the clamp:
+    //   100_000_001 ms (~28h)  → would emit "100000001m" (9 digits)
+    //   86_400_001 ms (24h +1) → just over the 24h spec cap
+    //   INT_MAX (~24.8 days)   → 10-digit ms fallback
+    auto digits_ok = [](const std::string& s) {
+        // Strip the trailing unit letter; the remainder must be 1..8 digits.
+        if (s.empty()) return false;
+        const std::string num = s.substr(0, s.size() - 1);
+        return !num.empty() && num.size() <= 8;
+    };
+    const std::string out_28h = GRPC_NAMESPACE::EncodeGrpcTimeout(100000001);
+    const std::string out_24h_plus = GRPC_NAMESPACE::EncodeGrpcTimeout(86400001);
+    const std::string out_maxint = GRPC_NAMESPACE::EncodeGrpcTimeout(
+        std::numeric_limits<int>::max());
+
+    const bool pass =
+        digits_ok(out_28h)      &&
+        digits_ok(out_24h_plus) &&
+        digits_ok(out_maxint)   &&
+        // 24h exact-fits to "24H" — the encoder should pick the coarsest
+        // exact-fitting unit after the clamp.
+        out_28h == "24H" &&
+        out_24h_plus == "24H" &&
+        out_maxint == "24H";
+    TestFramework::RecordTest(
+        "EncodeGrpcTimeout clamps > 24h to spec ceiling (1*8DIGIT)",
+        pass,
+        pass ? std::string{} :
+            std::string("28h='") + out_28h +
+            "' 24h+1='" + out_24h_plus +
+            "' INTMAX='" + out_maxint + "'");
+}
+
 // ===== PercentEncodeGrpcMessage =====
 
 void TestPercentEncodeGrpcMessage_AsciiPrintablePassThrough() {
@@ -642,6 +678,7 @@ inline void RunAllTests() {
     TestParseGrpcTimeout_Invalid();
     TestParseGrpcTimeout_EmptyIsInvalid();
     TestEncodeGrpcTimeout_RoundTripCommonUnits();
+    TestEncodeGrpcTimeout_ClampsAt24hCeiling();
     TestPercentEncodeGrpcMessage_AsciiPrintablePassThrough();
     TestPercentEncodeGrpcMessage_EscapesPercent();
     TestPercentEncodeGrpcMessage_EscapesNonAscii();

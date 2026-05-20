@@ -104,6 +104,24 @@ std::string EncodeGrpcTimeout(int ms) {
         return "1m";
     }
 
+    // Clamp to the 24h spec ceiling. The parser side already enforces
+    // this on inbound `grpc-timeout`, but on the outbound side
+    // RefreshOutboundGrpcTimeout passes `grpc_deadline_ms_` which can
+    // be derived from `proxy.response_timeout_ms` — that's a generic
+    // route timeout with no 24h cap at ConfigLoader (validation enforces
+    // 0 || >= 1000). Without this clamp, large route values fall
+    // through to the `<ms>m` fallback and emit > 8 digits, violating
+    // the gRPC HTTP/2 grammar `TimeoutValue = 1*8DIGIT` and breaking
+    // any spec-conformant upstream that rejects the request as
+    // malformed. Clamping rather than rejecting keeps the gateway
+    // robust: the local-side ArmGrpcDeadline still enforces the
+    // operator's full configured budget; the upstream just sees the
+    // legal-maximum value.
+    int64_t ms64 = ms;
+    if (ms64 > kMaxGrpcTimeoutMs) {
+        ms64 = kMaxGrpcTimeoutMs;
+    }
+
     // Try the largest unit that fits in 8 digits without losing precision.
     // Order: H (3,600,000 ms), M (60,000 ms), S (1,000 ms), m (1 ms).
     struct UnitChoice {
@@ -118,17 +136,17 @@ std::string EncodeGrpcTimeout(int ms) {
     };
 
     for (const auto& u : units) {
-        if (ms % u.ms_per_unit == 0) {
-            const int64_t count = ms / u.ms_per_unit;
+        if (ms64 % u.ms_per_unit == 0) {
+            const int64_t count = ms64 / u.ms_per_unit;
             if (count >= 1 && count <= 99999999) {
                 return std::to_string(count) + u.unit;
             }
         }
     }
 
-    // No exact fit — fall back to milliseconds. ms <= 86_400_000 (24h cap)
-    // fits in 8 digits.
-    return std::to_string(ms) + "m";
+    // No exact fit — fall back to milliseconds. ms64 is now <= 86_400_000
+    // after the clamp above, which fits in 8 digits.
+    return std::to_string(ms64) + "m";
 }
 
 }  // namespace GRPC_NAMESPACE
