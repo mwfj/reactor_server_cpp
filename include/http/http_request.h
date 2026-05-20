@@ -186,12 +186,6 @@ struct HttpRequest {
     // enforcement. Default false on non-gRPC requests.
     bool is_grpc_ = false;
 
-    // Reserved for the gRPC-Web bridge — set when content-type starts
-    // with "application/grpc-web". Distinct from is_grpc_: the bridge
-    // rewrites the outbound side to application/grpc and converts
-    // trailers in/out. Currently unused.
-    bool is_grpc_web_ = false;
-
     // Parsed inbound grpc-timeout in milliseconds. 0 → header absent.
     // The proxy clamps against route.response_timeout_ms in Start().
     int grpc_timeout_ms = 0;
@@ -288,7 +282,6 @@ struct HttpRequest {
         // dispatch-time state. The classifier re-runs at HEADERS-complete
         // on the next pipelined request.
         is_grpc_ = false;
-        is_grpc_web_ = false;
         grpc_timeout_ms = 0;
         grpc_reject_kind_.reset();
         grpc_service_.clear();

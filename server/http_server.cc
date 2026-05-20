@@ -4371,6 +4371,13 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
             // gRPC classifier sentinel — invalid grpc-timeout / sub-ms /
             // non-POST short-circuits middleware + handler with a
             // Trailers-Only synthesis. Matches the H2 dispatch sites.
+            //
+            // No-op on H1 today: ClassifyRequest only runs in the H2
+            // session (gRPC requires HTTP/2; H1 classification is
+            // reserved for the gRPC-Web bridge). HandleClassifierReject's
+            // own `!grpc_reject_kind_` early-return makes this safe to
+            // call defensively, and the inline branch matches the H2
+            // sites so future maintainers don't see asymmetry.
             if (GRPC_NAMESPACE::HandleClassifierReject(request, response)) {
                 FinalizeIfSnapshot(request, response, "grpc_classifier_reject");
                 return;

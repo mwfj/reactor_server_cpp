@@ -100,6 +100,12 @@ ssize_t BufferedResponseDataSource::ReadChunk(
 
     if (offset_ >= body_.size()) {
         *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+        if (with_trailers_) {
+            // Tell nghttp2 NOT to set END_STREAM on the final DATA frame —
+            // the caller will follow up with nghttp2_submit_trailer for
+            // the trailer HEADERS frame that closes the stream.
+            *data_flags |= NGHTTP2_DATA_FLAG_NO_END_STREAM;
+        }
     }
     return static_cast<ssize_t>(to_copy);
 }

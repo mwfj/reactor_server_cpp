@@ -566,6 +566,41 @@ void TestHttpResponseTrailerAccessor() {
 // Validating just the gRPC strip behavior here keeps the unit suite focused
 // on the new code.
 
+// ===== EncodeGrpcTimeout — sanity round-trip =====
+
+void TestEncodeGrpcTimeoutChoosesSmallestUnitMs() {
+    std::cout << "\n[TEST] EncodeGrpcTimeout: 250ms → \"250m\" (smallest fitting unit)" << std::endl;
+    const std::string out = GRPC_NAMESPACE::EncodeGrpcTimeout(250);
+    TestFramework::RecordTest("EncodeGrpcTimeout 250ms",
+                               out == "250m", out);
+}
+
+void TestEncodeGrpcTimeoutPicksWholeSecondsWhenExact() {
+    std::cout << "\n[TEST] EncodeGrpcTimeout: 3000ms → \"3S\" (exact second)" << std::endl;
+    const std::string out = GRPC_NAMESPACE::EncodeGrpcTimeout(3000);
+    TestFramework::RecordTest("EncodeGrpcTimeout 3000ms→3S",
+                               out == "3S", out);
+}
+
+// ===== HttpResponse with trailers — sanity =====
+
+void TestHttpResponseTrailersDoNotMoveToHeaders() {
+    std::cout << "\n[TEST] HttpResponse: Trailer() does not mix into GetHeaders()" << std::endl;
+    HttpResponse r;
+    r.Status(200).Header("content-type", "application/grpc");
+    r.Trailer("grpc-status", "0");
+    bool grpc_status_in_headers = false;
+    for (const auto& [k, _] : r.GetHeaders()) {
+        if (k == "grpc-status") grpc_status_in_headers = true;
+    }
+    const auto& t = r.GetTrailers();
+    TestFramework::RecordTest(
+        "HttpResponse trailers segregated from headers",
+        !grpc_status_in_headers && t.size() == 1 &&
+        t[0].first == "grpc-status" && t[0].second == "0",
+        "");
+}
+
 }  // namespace GrpcTests
 
 namespace GrpcTests {
@@ -609,6 +644,9 @@ inline void RunAllTests() {
     TestMakeGrpcErrorResponse_DeadlineExceeded();
     TestMakeGrpcErrorResponse_CheckoutFailed();
     TestHttpResponseTrailerAccessor();
+    TestEncodeGrpcTimeoutChoosesSmallestUnitMs();
+    TestEncodeGrpcTimeoutPicksWholeSecondsWhenExact();
+    TestHttpResponseTrailersDoNotMoveToHeaders();
 }
 
 }  // namespace GrpcTests

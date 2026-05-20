@@ -28,6 +28,8 @@
 #include "observability/tracer.h"
 #include "grpc/grpc_status.h"
 #include "grpc/grpc_synthesis.h"
+#include "grpc/grpc_timeout.h"
+#include <charconv>
 #include <unordered_set>
 
 namespace {
@@ -37,17 +39,38 @@ namespace {
 // emits grpc-status in the initial HEADERS frame on Trailers-Only
 // responses) and OnTrailers (the common DATA-then-trailers shape). Both
 // sites are dispatcher-thread-only; the snapshot setter is a single
-// store.
+// store. When BOTH fire on the same response (a Trailers-Only-style
+// header AND a trailing grpc-status — anomalous but observed on some
+// upstreams), OnTrailers wins by call order, matching how normal gRPC
+// clients parse the response.
 void ExtractGrpcStatusToSnapshot(
     const std::vector<std::pair<std::string, std::string>>& headers,
     OBSERVABILITY_NAMESPACE::ObservabilitySnapshot& snap) {
     for (const auto& [k, v] : headers) {
         if (k != "grpc-status") continue;
-        char* end = nullptr;
-        const long parsed = std::strtol(v.c_str(), &end, 10);
-        if (end != v.c_str() && parsed >= 0 && parsed <= 16) {
-            snap.set_grpc_response_status(static_cast<int>(parsed));
+        // from_chars rejects trailing junk and signed-overflow without
+        // touching locale. strtol's "stop at first non-digit and return
+        // what we have" semantics would silently accept "16abc" as 16.
+        int parsed = 0;
+        const char* first = v.data();
+        const char* last = v.data() + v.size();
+        const auto fc = std::from_chars(first, last, parsed);
+        if (fc.ec != std::errc{} || fc.ptr != last) {
+            logging::Get()->warn(
+                "ExtractGrpcStatusToSnapshot: malformed grpc-status value '{}' "
+                "— dropping (snapshot unchanged)", v);
+            return;
         }
+        if (parsed < GRPC_NAMESPACE::GrpcStatus::OK ||
+            parsed > GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED) {
+            logging::Get()->warn(
+                "ExtractGrpcStatusToSnapshot: out-of-range grpc-status {} "
+                "(allowed range {}..{}) — dropping", parsed,
+                GRPC_NAMESPACE::GrpcStatus::OK,
+                GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED);
+            return;
+        }
+        snap.set_grpc_response_status(parsed);
         return;
     }
 }
@@ -1567,6 +1590,12 @@ void ProxyTransaction::DispatchH2() {
     // though successful H2 attempts record "2".
     SetProtocolVersionOnAttemptSpan("2");
 
+    // gRPC deadline decrement BEFORE building the outbound HEADERS.
+    // RefreshOutboundGrpcTimeout returns false when the remaining
+    // budget has expired; LocalAbortAndDeliver fires inside that
+    // helper and we must skip the rest of dispatch.
+    if (!RefreshOutboundGrpcTimeout()) return;
+
     // Primary CONNECT-rejection gate. RFC 9113 §8.5 forbids :scheme and
     // :path on CONNECT pseudo-headers, but our H2 codec always emits
     // both — serving CONNECT through this path would emit a malformed
@@ -1904,6 +1933,13 @@ void ProxyTransaction::SendUpstreamRequest() {
         OnError(RESULT_SEND_FAILED, "Upstream connection lost before send");
         return;
     }
+
+    // gRPC deadline decrement BEFORE serializing the H1 request. Mirrors
+    // the H2 DispatchH2 call site; the helper invalidates
+    // serialized_request_ on the gRPC path so the rebuild below picks
+    // up the fresh budget. Returns false → LocalAbortAndDeliver fired
+    // inside; skip the rest of the send.
+    if (!RefreshOutboundGrpcTimeout()) return;
 
     auto transport = upstream_conn->GetTransport();
     if (!transport || transport->IsClosing()) {
@@ -2283,7 +2319,14 @@ void ProxyTransaction::OnTrailers(
         ExtractGrpcStatusToSnapshot(trailers, *obs_snapshot_);
     }
 
-    if (!config_.forward_trailers) return;
+    // gRPC requires the upstream's trailers (`grpc-status` + `grpc-message`
+    // + optional `*-bin` Custom-Metadata) to reach the downstream client
+    // verbatim — without them the client cannot tell OK from error. The
+    // forward_trailers config knob governs HTTP-trailer pass-through and
+    // is operator-controlled; gRPC routes override it because the gRPC
+    // protocol mandates trailer-bound status. Honor the knob on non-gRPC
+    // requests.
+    if (!is_grpc_ && !config_.forward_trailers) return;
     if (client_http_major_ == 2) {
         // H2 downstream: sanitize pseudo-headers, hop-by-hop, and framing
         // headers; no Trailer declaration enforcement (H2 doesn't use it).
@@ -2291,6 +2334,9 @@ void ProxyTransaction::OnTrailers(
     } else {
         // H1 downstream: only forward trailers the upstream declared in the
         // Trailer header; undefined trailers are dropped per RFC 7230.
+        // gRPC routes inject the gRPC trailer set as if the upstream had
+        // declared them (gRPC-over-H1 is rejected by the classifier, so
+        // this branch fires only for the non-gRPC operator-opt-in path).
         auto allowed = CollectDeclaredTrailerNames(response_head_.headers);
         response_trailers_.clear();
         if (allowed.empty()) {
@@ -3620,7 +3666,21 @@ void ProxyTransaction::BeginRetryAttemptFromHeld5xx() {
 }
 
 HttpResponse ProxyTransaction::BuildClientResponse() {
-    return BuildResponseFromHead(response_head_, true, &response_body_);
+    HttpResponse response = BuildResponseFromHead(response_head_, true, &response_body_);
+    // Attach upstream trailers to the buffered response. The H2 wire
+    // emitter (Http2Session::SubmitResponse) consumes GetTrailers() and
+    // emits a separate trailer HEADERS frame with END_STREAM. For gRPC
+    // routes this carries the canonical `grpc-status` + `grpc-message`
+    // pair that the client needs to interpret the response — without
+    // it the client sees a stream that closed without status. The H1
+    // serialize path ignores GetTrailers() (H1 trailers flow through a
+    // different chunked-encoding path); gRPC over H1 is rejected by
+    // the classifier so the H1 buffered path is non-gRPC traffic where
+    // dropping trailers is the documented H1 behavior anyway.
+    for (const auto& [k, v] : response_trailers_) {
+        response.Trailer(k, v);
+    }
+    return response;
 }
 
 HttpResponse ProxyTransaction::BuildResponseFromHead(
@@ -4566,6 +4626,41 @@ void ProxyTransaction::ClearGrpcDeadline() {
     ++grpc_deadline_generation_;
 }
 
+bool ProxyTransaction::RefreshOutboundGrpcTimeout() {
+    if (!is_grpc_ || grpc_deadline_ms_ <= 0) return true;
+
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start_time_).count();
+    const int64_t remaining = static_cast<int64_t>(grpc_deadline_ms_) - elapsed_ms;
+
+    if (remaining <= 0) {
+        // Client's deadline expired before this attempt could reach the
+        // upstream (typical for a retry whose backoff ate the remaining
+        // budget). Synthesize DEADLINE_EXCEEDED locally and skip
+        // dispatch — the gateway is the authoritative deadline owner
+        // for the per-request budget.
+        LocalAbortAndDeliver(
+            RESULT_GRPC_DEADLINE_EXCEEDED,
+            GRPC_NAMESPACE::GrpcStatus::DEADLINE_EXCEEDED,
+            "deadline exceeded before attempt " + std::to_string(attempt_));
+        return false;
+    }
+
+    // Overwrite on the rewritten-headers map (case-insensitive key parity
+    // with the rest of the rewriter output). HeaderRewriter copies the
+    // inbound `grpc-timeout` through verbatim unless explicitly stripped;
+    // overwriting here is the canonical decrement point.
+    rewritten_headers_["grpc-timeout"] =
+        GRPC_NAMESPACE::EncodeGrpcTimeout(static_cast<int>(remaining));
+    // Invalidate the cached H1 serialized request so the rebuild on the
+    // next H1 send picks up the fresh grpc-timeout. H2 builds nv-arrays
+    // from rewritten_headers_ directly so this clear is a no-op for the
+    // H2 path.
+    serialized_request_.clear();
+    return true;
+}
+
 void ProxyTransaction::OnGrpcTimeoutExpired() {
     if (state_ == State::COMPLETE || state_ == State::FAILED) return;
     if (complete_cb_invoked_.load(std::memory_order_acquire)) return;
@@ -4678,4 +4773,3 @@ bool ProxyTransaction::IsTrailersOnlyResponseShape() const {
 }
 
 // ====================================================
-

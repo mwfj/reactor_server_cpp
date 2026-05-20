@@ -1360,14 +1360,27 @@ int Http2Session::SubmitResponse(int32_t stream_id, const HttpResponse& response
     // not through this method. If an app handler returns <200, it's treated
     // as a normal final response (which is likely a bug in the handler, but
     // sending it with END_STREAM is safer than leaving the stream open).
+    // Buffered response trailers (e.g. gRPC `grpc-status` on the
+    // headers+body+trailers shape) — when present, we MUST NOT close the
+    // stream on the response HEADERS or final DATA frame; nghttp2 emits
+    // the trailer HEADERS frame with END_STREAM separately via
+    // SubmitTrailers below. The streaming path uses a different code
+    // route (stream_sender_.End) and is unaffected.
+    const bool has_trailers = !response.GetTrailers().empty();
     int rv;
-    if (!has_body) {
-        // No body (or body suppressed for HEAD/204/304) — submit headers with END_STREAM
+    if (!has_body && !has_trailers) {
+        // No body (or body suppressed for HEAD/204/304) and no trailers —
+        // submit headers with END_STREAM.
         rv = nghttp2_submit_response2(impl_->session, stream_id,
                                       nva.data(), nva.size(), nullptr);
     } else {
-        auto src_owned =
-            std::make_shared<BufferedResponseDataSource>(raw_body);
+        // Body present OR trailers follow — either case needs a data
+        // provider. For trailers-without-body, the provider yields zero
+        // bytes and signals NO_END_STREAM at EOF; SubmitTrailers below
+        // emits the trailer HEADERS frame that actually closes the
+        // stream.
+        auto src_owned = std::make_shared<BufferedResponseDataSource>(
+            has_body ? raw_body : std::string{}, has_trailers);
         ResponseDataSource* src = src_owned.get();
 
         nghttp2_data_provider2 data_prd;
@@ -1385,6 +1398,19 @@ int Http2Session::SubmitResponse(int32_t stream_id, const HttpResponse& response
         logging::Get()->error("Failed to submit response for stream {}: {}",
                               stream_id, nghttp2_strerror(rv));
         return rv;
+    }
+
+    if (has_trailers) {
+        auto trv = SubmitTrailers(stream_id, response.GetTrailers());
+        // SubmitFailed / InvalidTrailer is the only branch worth a log;
+        // NoSuchStream / NoTrailersSubmitted are no-ops by contract.
+        if (trv == SubmitTrailersResult::SubmitFailed ||
+            trv == SubmitTrailersResult::InvalidTrailer) {
+            logging::Get()->warn(
+                "H2 SubmitResponse: SubmitTrailers post-response failed "
+                "stream={} status={}; client may see stream reset without "
+                "trailers", stream_id, status_code);
+        }
     }
 
     stream->MarkResponseHeadersSent();

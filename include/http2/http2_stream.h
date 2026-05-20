@@ -14,8 +14,9 @@ public:
 
 class BufferedResponseDataSource final : public ResponseDataSource {
 public:
-    explicit BufferedResponseDataSource(std::string body)
-        : body_(std::move(body)) {}
+    explicit BufferedResponseDataSource(std::string body,
+                                        bool with_trailers = false)
+        : body_(std::move(body)), with_trailers_(with_trailers) {}
 
     ssize_t ReadChunk(uint8_t* buf, size_t length,
                       uint32_t* data_flags) override;
@@ -23,6 +24,12 @@ public:
 private:
     std::string body_;
     size_t offset_ = 0;
+    // When true, EOF also sets NGHTTP2_DATA_FLAG_NO_END_STREAM so the
+    // session can emit a separate trailer HEADERS frame with END_STREAM
+    // after the body. Required for the gRPC-over-HTTP/2 contract on the
+    // buffered-completion path (the headers + body + grpc-status trailers
+    // shape).
+    bool with_trailers_ = false;
 };
 
 class Http2Stream {

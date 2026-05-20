@@ -251,6 +251,15 @@ public:
     //   resp = (is_grpc_ && !response_committed_)
     //          ? MakeGrpcErrorResponse(result_code)
     //          : MakeErrorResponse(result_code);
+    //
+    // CALLER OBLIGATION: the static factory cannot reach the per-request
+    // ObservabilitySnapshot. Every caller MUST write the mapped grpc-status
+    // to `obs_snapshot_->set_grpc_response_status(...)` BEFORE invoking
+    // this function (the observability finalize site reads that field at
+    // emit time, and a missed write surfaces as `__missing__` in
+    // `rpc.response.status_code`). The instance method DeliverTerminalError
+    // is the canonical wrapper that handles the snapshot write — prefer
+    // it over hand-calling this factory.
     static HttpResponse MakeGrpcErrorResponse(int result_code);
 
 private:
@@ -908,6 +917,17 @@ private:
     // synthesized DEADLINE_EXCEEDED). Routes through
     // LocalAbortAndDeliver.
     void OnGrpcTimeoutExpired();
+
+    // Recompute `grpc-timeout` for this attempt and write it to
+    // rewritten_headers_ (invalidates any cached H1 serialized request
+    // so the next serialize picks up the fresh value). Fires per
+    // attempt so backoff'd retries don't forward a stale (too-large)
+    // budget. When `grpc_deadline_ms_ - elapsed <= 0`, short-circuits
+    // via LocalAbortAndDeliver(RESULT_GRPC_DEADLINE_EXCEEDED) and
+    // returns false (caller must abort the dispatch). Returns true on
+    // the no-deadline path (non-gRPC OR grpc_deadline_ms_ <= 0) and on
+    // the happy-path "budget remaining" branch.
+    bool RefreshOutboundGrpcTimeout();
 
     // Arm / clear the grpc-timeout dispatcher closure. ArmGrpcDeadline
     // is a no-op when grpc_deadline_ms_ <= 0.
