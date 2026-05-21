@@ -30,7 +30,7 @@ enum class RouteProtocol {
 // per-route knobs (timeouts, body-size caps, etc.) extend this struct.
 struct RouteOptions {
     RouteRequestMode request_mode = RouteRequestMode::Buffered;
-    RouteProtocol protocol = RouteProtocol::Auto;
+    RouteProtocol    protocol     = RouteProtocol::Auto;
 };
 
 }  // namespace http

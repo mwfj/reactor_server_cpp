@@ -108,16 +108,16 @@ ssize_t BufferedResponseDataSource::ReadChunk(
     // Submitting trailers eagerly from outside this callback — before
     // the final DATA frame is sent — leaves the trailer HEADERS frame
     // queued against a stream not yet ready for trailers, which nghttp2
-    // rejects at send time. Mirrors the streaming sender's
-    // EmitEofFlags_ pattern.
+    // rejects at send time.
     if (pending_trailers_.empty() || !trailer_submit_) {
         *data_flags |= NGHTTP2_DATA_FLAG_EOF;
         return static_cast<ssize_t>(to_copy);
     }
 
-    // 0 == Http2Session::SubmitTrailersResult::OK; 1 ==
-    // NoTrailersSubmitted. Both are non-failure paths but only OK
-    // produces a trailer HEADERS frame, so only OK sets NO_END_STREAM.
+    // 0 == Http2Session::SubmitTrailersResult::OK; 
+    // 1 == NoTrailersSubmitted. 
+    // Both are non-failure paths but only OK produces a trailer HEADERS frame, 
+    // so only OK sets NO_END_STREAM.
     // Any other code is a hard submit failure — emit plain EOF so the
     // stream still closes cleanly and the client sees a stream-end
     // without trailers rather than an indefinitely-open stream.

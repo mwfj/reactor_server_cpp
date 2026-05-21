@@ -595,9 +595,7 @@ static int OnFrameRecvCallback(
                     !(frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
                     auto opts = self->Callbacks().resolve_route_options_callback(
                         req.method, req.path);
-                    // gRPC classifier runs AFTER route options are resolved
-                    // so it sees the per-route protocol intent. Sets is_grpc_,
-                    // grpc_timeout_ms, grpc_service_/grpc_method_, and the
+                    // Sets is_grpc_, grpc_timeout_ms, grpc_service_/grpc_method_, and the
                     // grpc_reject_kind_ sentinel if classification flags an
                     // invalid grammar / sub-ms timeout / non-POST method.
                     GRPC_NAMESPACE::ClassifyRequest(stream->GetRequest(), opts);
@@ -795,10 +793,7 @@ static int OnFrameRecvCallback(
             if (self->Callbacks().resolve_route_options_callback) {
                 const auto& req = stream->GetRequest();
                 auto opts = self->Callbacks().resolve_route_options_callback(req.method, req.path);
-                // gRPC classifier — runs alongside route-options resolution
-                // for the streaming/buffered decision below. See the parallel
-                // call site in the content-length-exceeded branch above for
-                // the same contract.
+
                 GRPC_NAMESPACE::ClassifyRequest(stream->GetRequest(), opts);
                 if (opts.request_mode == http::RouteRequestMode::Streaming &&
                     !(frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
@@ -1361,9 +1356,8 @@ int Http2Session::SubmitResponse(int32_t stream_id, const HttpResponse& response
     // as a normal final response (which is likely a bug in the handler, but
     // sending it with END_STREAM is safer than leaving the stream open).
     //
-    // Buffered response trailers (e.g. gRPC `grpc-status` on the
-    // headers+body+trailers shape) — when present, we MUST NOT close the
-    // stream on the response HEADERS or final DATA frame. The data
+    // Buffered response trailers, we MUST NOT close the stream 
+    // on the response HEADERS or final DATA frame. The data
     // source carries the trailers via SetPendingTrailers and invokes
     // nghttp2_submit_trailer FROM INSIDE ReadChunk on EOF — that's the
     // only nghttp2 phase at which submit_trailer queues a frame the
