@@ -3696,8 +3696,8 @@ HttpResponse ProxyTransaction::BuildClientResponse() {
     HttpResponse response = BuildResponseFromHead(response_head_, true, &response_body_);
     // Attach upstream trailers to the buffered response. The H2 wire
     // emitter (Http2Session::SubmitResponse) consumes GetTrailers() and
-    // emits a separate trailer HEADERS frame with END_STREAM. For gRPC
-    // routes this carries the canonical `grpc-status` + `grpc-message`
+    // emits a separate trailer HEADERS frame with END_STREAM. 
+    // For gRPC routes this carries the canonical `grpc-status` + `grpc-message`
     // pair that the client needs to interpret the response — without
     // it the client sees a stream that closed without status. The H1
     // serialize path ignores GetTrailers() (H1 trailers flow through a
@@ -4179,10 +4179,9 @@ void ProxyTransaction::ClearResponseTimeout() {
 }
 
 HttpResponse ProxyTransaction::MakeErrorResponse(int result_code) {
-    if (result_code == RESULT_GRPC_DEADLINE_EXCEEDED) {
-        return HttpResponse::GatewayTimeout();
-    }
-    if (result_code == RESULT_RESPONSE_TIMEOUT) {
+
+    if (result_code == RESULT_RESPONSE_TIMEOUT ||
+        result_code == RESULT_GRPC_DEADLINE_EXCEEDED) {
         return HttpResponse::GatewayTimeout();
     }
     if (result_code == RESULT_POOL_EXHAUSTED) {
