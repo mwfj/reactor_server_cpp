@@ -5,6 +5,7 @@
 #include "http/http_status.h"
 #include "log/logger.h"
 #include "observability/observability_snapshot.h"
+#include <charconv>
 
 namespace GRPC_NAMESPACE {
 
@@ -209,11 +210,6 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
             case ParseGrpcTimeoutResult::Invalid:
                 req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
                 break;
-            case ParseGrpcTimeoutResult::Absent:
-                // Should be unreachable when the header is present + non-
-                // empty, but treat as no-deadline defensively.
-                req.grpc_timeout_ms = 0;
-                break;
         }
     }
 
@@ -242,43 +238,21 @@ ParseGrpcRetryPushbackResult ParseGrpcRetryPushback(
         // Trailer keys are HPACK-lowercased on the wire.
         if (k != "grpc-retry-pushback-ms") continue;
 
-        // Empty value is a Terminal signal per gRFC A6 ("unparseable").
-        if (v.empty()) {
-            out.state = ParseGrpcRetryPushbackResult::State::Terminal;
-            return out;
-        }
-
-        size_t i = 0;
-        bool negative = false;
-        if (v[0] == '-') {
-            negative = true;
-            i = 1;
-        }
-        if (i >= v.size()) {
-            out.state = ParseGrpcRetryPushbackResult::State::Terminal;
-            return out;
-        }
-        int64_t n = 0;
-        for (; i < v.size(); ++i) {
-            const char c = v[i];
-            if (c < '0' || c > '9') {
-                out.state = ParseGrpcRetryPushbackResult::State::Terminal;
-                return out;
-            }
-            n = n * 10 + (c - '0');
-            // Anything that overflows int → also Terminal (gRFC A6 doesn't
-            // define a saturating semantic; treat as malformed).
-            if (n > std::numeric_limits<int>::max()) {
-                out.state = ParseGrpcRetryPushbackResult::State::Terminal;
-                return out;
-            }
-        }
-        if (negative) {
+        // from_chars rejects trailing junk, signed overflow, and empty
+        // input without touching locale — matches the contract used by
+        // ExtractGrpcStatusToSnapshot in proxy_transaction.cc. Per
+        // gRFC A6: empty / negative / unparseable / overflow all map
+        // to Terminal ("do not retry").
+        int parsed = 0;
+        const char* first = v.data();
+        const char* last = v.data() + v.size();
+        const auto fc = std::from_chars(first, last, parsed);
+        if (fc.ec != std::errc{} || fc.ptr != last || parsed < 0) {
             out.state = ParseGrpcRetryPushbackResult::State::Terminal;
             return out;
         }
         out.state = ParseGrpcRetryPushbackResult::State::Delay;
-        out.delay_ms = static_cast<int>(n);
+        out.delay_ms = parsed;
         return out;
     }
     return out;  // Absent

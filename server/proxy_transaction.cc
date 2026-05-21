@@ -2297,11 +2297,6 @@ bool ProxyTransaction::OnHeaders(
 bool ProxyTransaction::OnBodyChunk(const char* data, size_t len) {
     if (cancelled_ || IsKilledForShutdown()) return false;
     last_body_progress_at_ = std::chrono::steady_clock::now();
-    // Track cumulative response body bytes BEFORE the relay-mode branch
-    // so the counter is monotone across BUFFERED + STREAMING modes. Used
-    // by IsTrailersOnlyResponseShape() to gate the gRPC trailer-status
-    // retry path.
-    body_bytes_seen_ += static_cast<int64_t>(len);
     if (state_ == State::AWAITING_RESPONSE) {
         state_ = State::RECEIVING_BODY;
     }
@@ -2744,14 +2739,7 @@ void ProxyTransaction::DeliverTerminalError(int result_code,
             const std::string msg = log_message.empty()
                 ? std::string(GRPC_NAMESPACE::GrpcStatusName(grpc_status))
                 : log_message;
-            using SendResult = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult;
-            const auto rv = stream_sender_.End({
-                {"grpc-status",  std::to_string(grpc_status)},
-                {"grpc-message", GRPC_NAMESPACE::PercentEncodeGrpcMessage(msg)},
-            });
-            if (rv == SendResult::CLOSED) {
-                stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);
-            }
+            EmitGrpcTrailersOrAbort(grpc_status, msg);
         } else {
             AbortReason reason = AbortReason::UPSTREAM_ERROR;
             if (result_code == RESULT_UPSTREAM_DISCONNECT ||
@@ -4740,6 +4728,19 @@ void ProxyTransaction::OnGrpcTimeoutExpired() {
         "deadline exceeded after " + std::to_string(grpc_deadline_ms_) + "ms");
 }
 
+void ProxyTransaction::EmitGrpcTrailersOrAbort(int grpc_status,
+                                                const std::string& grpc_message) {
+    using SendResult = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult;
+    using AbortReason = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::AbortReason;
+    const auto rv = stream_sender_.End({
+        {"grpc-status",  std::to_string(grpc_status)},
+        {"grpc-message", GRPC_NAMESPACE::PercentEncodeGrpcMessage(grpc_message)},
+    });
+    if (rv == SendResult::CLOSED) {
+        stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);
+    }
+}
+
 void ProxyTransaction::AbortUpstreamForLocalReason() {
     // Stop in-flight per-attempt closures from firing on the teardown
     // path. Same generation-bump pattern as Cleanup uses for the H2
@@ -4819,14 +4820,7 @@ void ProxyTransaction::LocalAbortAndDeliver(int result_code,
         // complete_cb_ is NEVER fired on this branch; the streaming
         // relay finishes via stream_sender_.End, not via the
         // "deliver a final HttpResponse" path.
-        auto result = stream_sender_.End({
-            {"grpc-status",  std::to_string(grpc_status)},
-            {"grpc-message", GRPC_NAMESPACE::PercentEncodeGrpcMessage(grpc_message)},
-        });
-        if (result == HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult::CLOSED) {
-            stream_sender_.Abort(
-                HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::AbortReason::CLIENT_DISCONNECT);
-        }
+        EmitGrpcTrailersOrAbort(grpc_status, grpc_message);
         complete_cb_invoked_.store(true, std::memory_order_release);
         complete_cb_ = nullptr;
         Cleanup();
@@ -4838,16 +4832,6 @@ void ProxyTransaction::LocalAbortAndDeliver(int result_code,
             grpc_status, grpc_message);
         DeliverResponse(std::move(resp));
     }
-}
-
-bool ProxyTransaction::IsTrailersOnlyResponseShape() const {
-    if (!is_grpc_) return false;
-    if (body_bytes_seen_ != 0) return false;
-    // Trailers-Only carries `grpc-status` in the initial HEADERS frame.
-    for (const auto& [k, _] : response_head_.headers) {
-        if (k == "grpc-status") return true;
-    }
-    return false;
 }
 
 // ====================================================

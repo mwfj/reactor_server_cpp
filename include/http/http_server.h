@@ -308,15 +308,15 @@ public:
     //
     // gRPC wrap is BAKED IN at this boundary. Every gRPC-routed
     // response gets MaybeSynthesizeGrpcRejectFromHttpStatus applied
-    // BEFORE the snapshot captures the status code. Without this
-    // centralization, every middleware-reject early-return site has
-    // to remember to invoke the wrap manually — exactly the drift
-    // surface that produced bugs in prior review rounds. The wrap is
-    // idempotent (SynthesizeMiddlewareReject's IsTrailersOnly gate),
-    // so call sites that already wrap before invoking this method
-    // observe a no-op on the second pass. The response parameter is
-    // non-const because the wrap mutates it (swaps the body /
-    // headers / status for the Trailers-Only form on gRPC routes).
+    // BEFORE the snapshot captures the status code. Centralizing the
+    // wrap here means every middleware-reject early-return site shares
+    // the same ordering invariant without per-site discipline. The
+    // wrap is idempotent (SynthesizeMiddlewareReject's IsTrailersOnly
+    // gate), so call sites that already wrap before invoking this
+    // method observe a no-op on the second pass. The response
+    // parameter is non-const because the wrap mutates it (swaps the
+    // body / headers / status for the Trailers-Only form on gRPC
+    // routes).
     static void FinalizeIfSnapshot(HttpRequest& request,
                                      HttpResponse& response,
                                      std::string error_type);

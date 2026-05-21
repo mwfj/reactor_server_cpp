@@ -904,13 +904,6 @@ private:
     // h2_response_timeout_generation_.
     uint64_t grpc_deadline_generation_ = 0;
 
-    // Cumulative response body bytes seen on this transaction across
-    // BUFFERED + STREAMING relay modes. Incremented in OnBodyChunk BEFORE
-    // the relay-mode branch so the counter is monotone regardless of how
-    // the body is delivered. Read by IsTrailersOnlyResponseShape() to
-    // gate the gRPC trailer-status retry path.
-    int64_t body_bytes_seen_ = 0;
-
     // gRPC deadline closure entrypoint. Fires when the grpc-timeout
     // budget expires; never consumes the downstream completion callback
     // (Cancel() nulls complete_cb_ which would silently drop the
@@ -957,9 +950,14 @@ private:
     // (pre-commit) or runs it directly (post-commit).
     void AbortUpstreamForLocalReason();
 
-    // True when the upstream response shape is "Trailers-Only" (headers
-    // carry `grpc-status` AND no body bytes were observed). The gRPC
-    // trailer-status retry path gates on this AND `!response_committed_`.
-    bool IsTrailersOnlyResponseShape() const;
+    // Emit `grpc-status` + `grpc-message` trailers via the streaming
+    // sender, falling back to Abort(CLIENT_DISCONNECT) when the
+    // downstream stream is already CLOSED. Shared between the
+    // post-commit `OnError` branch and `LocalAbortAndDeliver`'s
+    // post-commit branch — both produce identical trailer blocks. The
+    // helper does NOT touch `complete_cb_`, breaker state, or
+    // `obs_snapshot_`; callers own those side effects.
+    void EmitGrpcTrailersOrAbort(int grpc_status,
+                                 const std::string& grpc_message);
     // ===================================================
 };

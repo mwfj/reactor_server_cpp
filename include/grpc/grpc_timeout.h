@@ -4,15 +4,10 @@
 
 namespace GRPC_NAMESPACE {
 
-// Four-state parse result. Distinguishes "header absent" from "header
-// present but malformed" from "header valid grammar but sub-millisecond
-// precision" so the classifier can map each outcome to a single
-// MiddlewareRejectKind without inferring intent:
+// Three-state parse result. Callers establish header presence before
+// invoking this parser (the classifier checks `headers.find(...)` first),
+// so absence is not a parser-visible outcome.
 //
-//   Absent  — reserved sentinel; callers signal absence by NOT invoking
-//             the parser. With the present-but-empty fix the parser
-//             never returns this value, so the classifier's Absent
-//             switch arm is defensive-only.
 //   Invalid — value does not match the spec grammar (bad unit, too
 //             many digits, no digits, missing unit, trailing junk,
 //             or empty value).
@@ -29,7 +24,6 @@ namespace GRPC_NAMESPACE {
 //
 // `out_ms` is populated only when the result == Valid.
 enum class ParseGrpcTimeoutResult {
-    Absent,
     Invalid,
     SubMs,
     Valid,
@@ -38,20 +32,27 @@ enum class ParseGrpcTimeoutResult {
 // Parse a `grpc-timeout` header value per the gRPC HTTP/2 protocol:
 //   TimeoutValue = 1*8DIGIT
 //   TimeoutUnit  = "H" | "M" | "S" | "m" | "u" | "n"
-// 24h cap (86_400_000 ms) per spec.
+// Grammar is the ONLY parser-enforced constraint — the gRPC wire format
+// imposes no upper ceiling on the resulting duration. Values that
+// overflow `int` ms clamp to INT_MAX and still return Valid; project
+// safety caps live downstream in `ProxyTransaction::Start()`.
 ParseGrpcTimeoutResult ParseGrpcTimeoutMs(std::string_view value,
                                           int& out_ms) noexcept;
 
 // Serialize a millisecond duration back to grpc-timeout canonical form.
-// Uses the smallest unit that fits in 8 digits: milliseconds for
-// sub-second budgets, seconds for sub-minute, etc. NEVER emits a
-// nanosecond/microsecond unit on the outbound side (we don't preserve
-// sub-ms precision and rounding down would expire the budget at the
-// upstream). When `ms < 1`, encodes "1m" so the upstream sees a non-zero
-// deadline (the local pre-dispatch short-circuit catches this case anyway).
+// Picks the FINEST unit whose count fits in the grammar's 8-digit cap
+// — coarsest-first exact-fit walk to preserve precision when divisible
+// by H/M/S, then finest-first floor-divide fallback when m's count
+// exceeds 8 digits. NEVER emits a nanosecond/microsecond unit on the
+// outbound side (sub-ms precision isn't preserved and rounding down
+// would expire the budget at the upstream). When `ms < 1`, encodes
+// "1m" so the upstream sees a non-zero deadline.
 //
-// Reserved — the outbound grpc-timeout decrement at HEADERS-build time
-// will adopt this when wired. Currently exercised by the unit suite only.
+// Called per-attempt from `ProxyTransaction::RefreshOutboundGrpcTimeout`
+// to decrement the inbound budget by elapsed time before forwarding;
+// also exercised by the gRPC unit suite. Floor-divide on the fallback
+// path ensures the outbound budget never overstates the gateway's
+// actual remaining deadline.
 std::string EncodeGrpcTimeout(int ms);
 
 }  // namespace GRPC_NAMESPACE

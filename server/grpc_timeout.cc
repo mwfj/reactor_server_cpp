@@ -80,13 +80,10 @@ ParseGrpcTimeoutResult ParseGrpcTimeoutMs(std::string_view value,
 
     // Compute the resulting duration in ms. Any spec-grammatical input
     // (1..8 digits × valid unit) is Valid; values beyond the int
-    // representation clamp to INT_MAX. The previous code returned Invalid
-    // for any value > 24h, conflating grammar with project policy —
-    // gRPC HTTP/2 doesn't define a wire-format ceiling, so clients
-    // sending `25H` or `99999999H` are spec-compliant and must not get
-    // INVALID_ARGUMENT. Local safety caps (e.g. `min(client_timeout,
-    // route_timeout)`) are applied AFTER parsing by `ProxyTransaction::
-    // Start()`.
+    // representation clamp to INT_MAX. The gRPC HTTP/2 grammar imposes
+    // no upper ceiling on the duration, so `25H` / `99999999H` are
+    // spec-compliant. Local safety caps (min with route timeout) are
+    // applied AFTER parsing by `ProxyTransaction::Start()`.
     const int64_t ms_per_unit = nanos_per_unit / 1000000;
     if (ms_per_unit > 0) {
         // Whole-millisecond unit (m, S, M, H).

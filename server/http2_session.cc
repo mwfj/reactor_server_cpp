@@ -2105,15 +2105,10 @@ void Http2Session::DispatchStreamRequestStreaming(
         // and gRPC synthesis (HttpServer::MakeAsyncResumeCallback).
         return;
     }
-    // gRPC final-emission wrap MUST run BEFORE FinalizeIfSnapshot —
-    // MaybeSynthesizeGrpcRejectFromHttpStatus writes
-    // grpc_response_status_ to the snapshot, and the observability
-    // finalize site reads that field at emit time. Inverting the order
-    // (the prior arrangement) caused the finalize CAS to win first;
-    // the synthesis write then landed on a finalized snapshot and was
-    // silently ignored, surfacing `__missing__` for
-    // rpc.response.status_code on every handler-threw gRPC request.
-    // No-op on success / non-gRPC paths.
+    // gRPC final-emission wrap MUST precede FinalizeIfSnapshot — the
+    // finalize CAS locks the snapshot's status, and a later synthesis
+    // write would land on an already-finalized snapshot. No-op on
+    // success / non-gRPC paths.
     GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
     if (handler_threw) {
         HttpServer::FinalizeIfSnapshot(req, response, "handler_threw");

@@ -5605,14 +5605,9 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                 // gRPC final-emission wrap BEFORE finalize. The wrap
                 // writes grpc_response_status_ to the snapshot AND
                 // swaps the response to Trailers-Only (:status 200 +
-                // grpc-status header). Finalize-on-snapshot at the
-                // HttpServer layer otherwise locks the pre-synthesis
-                // HTTP status (e.g. 401 / 403 from auth) onto a wire
-                // response that goes out as Trailers-Only — Phase 2
-                // observability would record the wrong status code
-                // and miss grpc_response_status_.
-                GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
-                    request, response);
+                // FinalizeIfSnapshot internalizes the gRPC wrap so the
+                // snapshot captures the synthesized Trailers-Only status
+                // rather than the pre-synthesis HTTP code.
                 FinalizeIfSnapshot(request, response,
                                     /*error_type=*/"rejected_by_async_middleware");
                 return;
