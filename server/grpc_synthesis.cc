@@ -152,8 +152,8 @@ bool SynthesizeMiddlewareReject(const HttpRequest& req,
 void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
     // gRPC requires HTTP/2 (RFC PROTOCOL-HTTP2). Suppress classification on
     // H1 regardless of content-type — H1 with `application/grpc` is a
-    // protocol violation. The separate is_grpc_web_ flag carries any
-    // future bridge-protocol classification without entangling this gate.
+    // protocol violation. gRPC-Web bridging for HTTP/1.x clients is a
+    // separate future surface (Phase 3) outside this gate.
     if (req.http_major != 2) {
         return;
     }
