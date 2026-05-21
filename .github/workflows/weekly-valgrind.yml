@@ -101,7 +101,9 @@ jobs:
             obs_pool_gauges \
             obs_middleware_metrics \
             streaming_request \
-            h2_trailer ; do
+            h2_trailer \
+            grpc \
+            grpc_proxy ; do
             echo "::group::valgrind test_runner $suite"
             valgrind \
               --error-exitcode=1 \

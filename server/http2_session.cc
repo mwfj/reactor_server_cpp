@@ -1,11 +1,14 @@
 #include "http2/http2_session.h"
 #include "http2/http2_connection_handler.h"
+#include "grpc/grpc_status.h"
+#include "grpc/grpc_synthesis.h"
 #include "http/http_response.h"
 #include "http/http_server.h"  // HttpServer::FinalizeIfSnapshot
 #include "http/http_status.h"
 #include "http/http2_trailer_sanitizer.h"
 #include "http/body_stream_impl.h"
 #include "log/logger.h"
+#include "observability/observability_snapshot.h"
 
 #include <nghttp2/nghttp2.h>
 
@@ -592,6 +595,10 @@ static int OnFrameRecvCallback(
                     !(frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
                     auto opts = self->Callbacks().resolve_route_options_callback(
                         req.method, req.path);
+                    // Sets is_grpc_, grpc_timeout_ms, grpc_service_/grpc_method_, and the
+                    // grpc_reject_kind_ sentinel if classification flags an
+                    // invalid grammar / sub-ms timeout / non-POST method.
+                    GRPC_NAMESPACE::ClassifyRequest(stream->GetRequest(), opts);
                     if (opts.request_mode == http::RouteRequestMode::Streaming) {
                         // Construct a streaming body_stream, pre-abort it,
                         // and dispatch. Handler reads body_stream → ABORTED
@@ -786,6 +793,8 @@ static int OnFrameRecvCallback(
             if (self->Callbacks().resolve_route_options_callback) {
                 const auto& req = stream->GetRequest();
                 auto opts = self->Callbacks().resolve_route_options_callback(req.method, req.path);
+
+                GRPC_NAMESPACE::ClassifyRequest(stream->GetRequest(), opts);
                 if (opts.request_mode == http::RouteRequestMode::Streaming &&
                     !(frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
                     stream->set_route_mode(http::RouteRequestMode::Streaming);
@@ -1346,16 +1355,54 @@ int Http2Session::SubmitResponse(int32_t stream_id, const HttpResponse& response
     // not through this method. If an app handler returns <200, it's treated
     // as a normal final response (which is likely a bug in the handler, but
     // sending it with END_STREAM is safer than leaving the stream open).
+    //
+    // Buffered response trailers, we MUST NOT close the stream 
+    // on the response HEADERS or final DATA frame. The data
+    // source carries the trailers via SetPendingTrailers and invokes
+    // nghttp2_submit_trailer FROM INSIDE ReadChunk on EOF — that's the
+    // only nghttp2 phase at which submit_trailer queues a frame the
+    // stream state machine accepts. Submitting trailers eagerly here
+    // (before the data source has yielded the last DATA frame) queues a
+    // trailer HEADERS frame against a stream nghttp2 hasn't transitioned
+    // to the trailers phase, and the trailer frame is rejected at send
+    // time. The streaming sender uses the same EOF-callback pattern (see
+    // StreamingH2DataSource::EmitEofFlags_ in http2_connection_handler.cc).
+    const bool has_trailers = !response.GetTrailers().empty();
     int rv;
-    if (!has_body) {
-        // No body (or body suppressed for HEAD/204/304) — submit headers with END_STREAM
+    if (!has_body && !has_trailers) {
+        // No body (or body suppressed for HEAD/204/304) and no trailers —
+        // submit headers with END_STREAM.
         rv = nghttp2_submit_response2(impl_->session, stream_id,
                                       nva.data(), nva.size(), nullptr);
     } else {
-        auto src_owned =
-            std::make_shared<BufferedResponseDataSource>(raw_body);
-        ResponseDataSource* src = src_owned.get();
+        // Body present OR trailers follow — either case needs a data
+        // provider. For trailers-without-body, the provider yields zero
+        // bytes; ReadChunk's EOF branch fires submit_trailer when the
+        // first read drains the empty body.
+        auto src_owned = std::make_shared<BufferedResponseDataSource>(
+            has_body ? raw_body : std::string{});
 
+        if (has_trailers) {
+            // Capture session pointer by raw — the data source lives in
+            // Http2Stream::data_source_, which is owned (transitively)
+            // by `this` (Http2Session). The callback can ONLY fire from
+            // inside nghttp2_session_mem_send2 via SendPendingFrames, so
+            // `this` is guaranteed alive on every invocation. stream_id
+            // is captured by value so a torn-down + re-created stream
+            // can't accidentally inherit the trailers.
+            auto trailers_copy = response.GetTrailers();
+            Http2Session* self = this;
+            const int32_t sid = stream_id;
+            src_owned->SetPendingTrailers(
+                std::move(trailers_copy),
+                [self, sid](
+                    const std::vector<std::pair<std::string, std::string>>& tr)
+                    -> int {
+                    return static_cast<int>(self->SubmitTrailers(sid, tr));
+                });
+        }
+
+        ResponseDataSource* src = src_owned.get();
         nghttp2_data_provider2 data_prd;
         data_prd.source.ptr = src;
         data_prd.read_callback = DataSourceReadCallback;
@@ -2029,6 +2076,15 @@ void Http2Session::DispatchStreamRequestStreaming(
     // (body hasn't arrived yet). Skip the CL-mismatch gate entirely.
 
     HttpResponse response;
+    // gRPC classifier sentinel: malformed grpc-timeout / sub-ms timeout /
+    // non-POST method skip middleware + handler and synthesize
+    // Trailers-Only directly. Saves a round-trip through the auth /
+    // rate-limit chain when the request is structurally invalid.
+    if (GRPC_NAMESPACE::HandleClassifierReject(req, response)) {
+        HttpServer::FinalizeIfSnapshot(req, response, "grpc_classifier_reject");
+        SubmitResponse(stream_id, response);
+        return;
+    }
     bool handler_threw = false;
     try {
         callbacks_.request_callback(Owner(), stream_id, req, response);
@@ -2038,11 +2094,18 @@ void Http2Session::DispatchStreamRequestStreaming(
         response = HttpResponse::InternalError();
         handler_threw = true;
     }
+    if (response.IsDeferred()) {
+        // Handler dispatched async; the resume path owns finalization
+        // and gRPC synthesis (HttpServer::MakeAsyncResumeCallback).
+        return;
+    }
+    // gRPC final-emission wrap MUST precede FinalizeIfSnapshot — the
+    // finalize CAS locks the snapshot's status, and a later synthesis
+    // write would land on an already-finalized snapshot. No-op on
+    // success / non-gRPC paths.
+    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
     if (handler_threw) {
         HttpServer::FinalizeIfSnapshot(req, response, "handler_threw");
-    }
-    if (response.IsDeferred()) {
-        return;
     }
     SubmitResponse(stream_id, response);
 
@@ -2149,6 +2212,12 @@ void Http2Session::DispatchStreamRequest(Http2Stream* stream, int32_t stream_id)
     }
 
     HttpResponse response;
+    // gRPC classifier sentinel: see DispatchStreamRequestStreaming.
+    if (GRPC_NAMESPACE::HandleClassifierReject(req, response)) {
+        HttpServer::FinalizeIfSnapshot(req, response, "grpc_classifier_reject");
+        SubmitResponse(stream_id, response);
+        return;
+    }
     bool handler_threw = false;
     try {
         callbacks_.request_callback(Owner(), stream_id, req, response);
@@ -2156,11 +2225,6 @@ void Http2Session::DispatchStreamRequest(Http2Stream* stream, int32_t stream_id)
         logging::Get()->error("Exception in HTTP/2 request handler: {}", e.what());
         response = HttpResponse::InternalError();
         handler_threw = true;
-    }
-    // Mirror H1: a sync handler exception bypasses FinalizeIfSnapshot
-    // in the normal return paths, so the snapshot stays registered.
-    if (handler_threw) {
-        HttpServer::FinalizeIfSnapshot(req, response, "handler_threw");
     }
     // Async handler path: the framework has dispatched an async route and
     // will submit the real response on this stream later via
@@ -2170,6 +2234,16 @@ void Http2Session::DispatchStreamRequest(Http2Stream* stream, int32_t stream_id)
     // safety deadline while active streams exist to suppress idle_timeout.
     if (response.IsDeferred()) {
         return;
+    }
+    // gRPC final-emission wrap MUST run BEFORE FinalizeIfSnapshot — see
+    // DispatchStreamRequestStreaming for the snapshot-ordering rationale.
+    // The wrap writes grpc_response_status_ to the snapshot; reading
+    // happens at finalize time, so any reorder loses the status.
+    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
+    // Mirror H1: a sync handler exception bypasses FinalizeIfSnapshot
+    // in the normal return paths, so the snapshot stays registered.
+    if (handler_threw) {
+        HttpServer::FinalizeIfSnapshot(req, response, "handler_threw");
     }
     SubmitResponse(stream_id, response);
 }

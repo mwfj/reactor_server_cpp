@@ -98,7 +98,35 @@ ssize_t BufferedResponseDataSource::ReadChunk(
         offset_ += to_copy;
     }
 
-    if (offset_ >= body_.size()) {
+    if (offset_ < body_.size()) {
+        return static_cast<ssize_t>(to_copy);
+    }
+
+    // EOF reached. If pending trailers are attached, submit them HERE
+    // (inside the read callback) so nghttp2 sees the trailer HEADERS
+    // frame queued at the correct point in the stream state machine.
+    // Submitting trailers eagerly from outside this callback — before
+    // the final DATA frame is sent — leaves the trailer HEADERS frame
+    // queued against a stream not yet ready for trailers, which nghttp2
+    // rejects at send time.
+    if (pending_trailers_.empty() || !trailer_submit_) {
+        *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+        return static_cast<ssize_t>(to_copy);
+    }
+
+    // 0 == Http2Session::SubmitTrailersResult::OK; 
+    // 1 == NoTrailersSubmitted. 
+    // Both are non-failure paths but only OK produces a trailer HEADERS frame, 
+    // so only OK sets NO_END_STREAM.
+    // Any other code is a hard submit failure — emit plain EOF so the
+    // stream still closes cleanly and the client sees a stream-end
+    // without trailers rather than an indefinitely-open stream.
+    const int rv = trailer_submit_(pending_trailers_);
+    pending_trailers_.clear();
+    trailer_submit_ = nullptr;
+    if (rv == 0) {
+        *data_flags |= NGHTTP2_DATA_FLAG_EOF | NGHTTP2_DATA_FLAG_NO_END_STREAM;
+    } else {
         *data_flags |= NGHTTP2_DATA_FLAG_EOF;
     }
     return static_cast<ssize_t>(to_copy);

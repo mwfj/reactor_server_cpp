@@ -26,9 +26,54 @@
 #include "observability/propagator.h"
 #include "observability/tracer_provider.h"
 #include "observability/tracer.h"
+#include "grpc/grpc_status.h"
+#include "grpc/grpc_synthesis.h"
+#include "grpc/grpc_timeout.h"
+#include <charconv>
 #include <unordered_set>
 
 namespace {
+
+// Scan a header / trailer list for the first `grpc-status` entry and
+// publish the parsed value to the snapshot. Shared by OnHeaders (peer
+// emits grpc-status in the initial HEADERS frame on Trailers-Only
+// responses) and OnTrailers (the common DATA-then-trailers shape). Both
+// sites are dispatcher-thread-only; the snapshot setter is a single
+// store. When BOTH fire on the same response (a Trailers-Only-style
+// header AND a trailing grpc-status — anomalous but observed on some
+// upstreams), OnTrailers wins by call order, matching how normal gRPC
+// clients parse the response.
+void ExtractGrpcStatusToSnapshot(
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    OBSERVABILITY_NAMESPACE::ObservabilitySnapshot& snap) {
+    for (const auto& [k, v] : headers) {
+        if (k != "grpc-status") continue;
+        // from_chars rejects trailing junk and signed-overflow without
+        // touching locale. strtol's "stop at first non-digit and return
+        // what we have" semantics would silently accept "16abc" as 16.
+        int parsed = 0;
+        const char* first = v.data();
+        const char* last = v.data() + v.size();
+        const auto fc = std::from_chars(first, last, parsed);
+        if (fc.ec != std::errc{} || fc.ptr != last) {
+            logging::Get()->warn(
+                "ExtractGrpcStatusToSnapshot: malformed grpc-status value '{}' "
+                "— dropping (snapshot unchanged)", v);
+            return;
+        }
+        if (parsed < GRPC_NAMESPACE::GrpcStatus::OK ||
+            parsed > GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED) {
+            logging::Get()->warn(
+                "ExtractGrpcStatusToSnapshot: out-of-range grpc-status {} "
+                "(allowed range {}..{}) — dropping", parsed,
+                GRPC_NAMESPACE::GrpcStatus::OK,
+                GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED);
+            return;
+        }
+        snap.set_grpc_response_status(parsed);
+        return;
+    }
+}
 
 std::string LowerCopy(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(),
@@ -318,6 +363,14 @@ ProxyTransaction::ProxyTransaction(
         client_te_trailers_ = ProxyTransaction::ContainsTeTrailersToken(te_it->second);
     }
 
+    // Capture gRPC classification at construction. HttpRequest is
+    // invalidated by parser_.Reset() right after the async handler
+    // returns, so the classifier-populated flags must be cached here.
+    // grpc_deadline_ms_ is computed in Start() via min(client, route).
+    is_grpc_ = client_request.is_grpc_;
+    grpc_deadline_ms_ = client_request.grpc_timeout_ms;
+    force_te_trailers_ = client_te_trailers_ || is_grpc_;
+
     // Capture streaming body source before the request is invalidated.
     // is_streaming_request_ governs H1/H2 send-path branching; body_stream_
     // holds the live producer for the send phase.
@@ -427,6 +480,8 @@ const char* ErrorTypeForResult(int result_code) {
             return "retry_denied_non_idempotent_headers_queued";
         case ProxyTransaction::RESULT_REQUEST_BODY_LIMIT_EXCEEDED:
             return "request_body_limit_exceeded";
+        case ProxyTransaction::RESULT_GRPC_DEADLINE_EXCEEDED:
+            return "grpc_deadline_exceeded";
         default:                                              return "upstream_error";
     }
 }
@@ -708,6 +763,27 @@ void ProxyTransaction::Start() {
         }
     }
 
+    // Compute effective gRPC deadline: min(client grpc-timeout,
+    // route response_timeout_ms). 0 → no deadline. Skip the existing
+    // ArmResponseTimeout pathway for gRPC routes; ArmGrpcDeadline covers
+    // it because grpc_deadline_ms_ already reflects the route cap.
+    if (is_grpc_) {
+        const int client_timeout = grpc_deadline_ms_;
+        const int route_timeout = config_.response_timeout_ms;
+        int effective_ms = 0;
+        if (client_timeout > 0 && route_timeout > 0) {
+            effective_ms = std::min(client_timeout, route_timeout);
+        } else if (client_timeout > 0) {
+            effective_ms = client_timeout;
+        } else if (route_timeout > 0) {
+            effective_ms = route_timeout;
+        }
+        grpc_deadline_ms_ = effective_ms;
+        if (grpc_deadline_ms_ > 0) {
+            ArmGrpcDeadline();
+        }
+    }
+
     AttemptCheckout();
 }
 
@@ -779,7 +855,21 @@ bool ProxyTransaction::PrepareAttemptAdmission() {
                 return false;
             }
             state_ = State::FAILED;
-            DeliverResponse(MakeRetryBudgetResponse());
+            // gRPC routes: synthesize Trailers-Only on the pre-commit
+            // path so the client sees `grpc-status: UNAVAILABLE` rather
+            // than a bare HTTP 503 + X-Retry-Budget-Exhausted header
+            // (which the client wouldn't understand). Snapshot write
+            // happens BEFORE delivery per the synthesis contract.
+            if (is_grpc_ && !response_committed_) {
+                if (obs_snapshot_) {
+                    obs_snapshot_->set_grpc_response_status(
+                        GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
+                            RESULT_RETRY_BUDGET_EXHAUSTED));
+                }
+                DeliverResponse(MakeGrpcErrorResponse(RESULT_RETRY_BUDGET_EXHAUSTED));
+            } else {
+                DeliverResponse(MakeRetryBudgetResponse());
+            }
             return false;
         }
     }
@@ -1516,6 +1606,12 @@ void ProxyTransaction::DispatchH2() {
     // though successful H2 attempts record "2".
     SetProtocolVersionOnAttemptSpan("2");
 
+    // gRPC deadline decrement BEFORE building the outbound HEADERS.
+    // RefreshOutboundGrpcTimeout returns false when the remaining
+    // budget has expired; LocalAbortAndDeliver fires inside that
+    // helper and we must skip the rest of dispatch.
+    if (!RefreshOutboundGrpcTimeout()) return;
+
     // Primary CONNECT-rejection gate. RFC 9113 §8.5 forbids :scheme and
     // :path on CONNECT pseudo-headers, but our H2 codec always emits
     // both — serving CONNECT through this path would emit a malformed
@@ -1663,9 +1759,12 @@ void ProxyTransaction::DispatchH2() {
         // SubmitStreamingRequest → FlushSend, firing drain callbacks and
         // sink virtuals synchronously. All H2 state flags are already set
         // above so the virtuals arrive in a consistent state.
+        // force_te_trailers_ caches the OR-fold of inbound TE and is_grpc_
+        // (see header comment). gRPC routes always emit `te: trailers`
+        // outbound regardless of inbound state.
         stream_id = h2->SubmitStreamingRequest(
             this, method_, scheme, authority, path_with_query,
-            rewritten_headers_, client_te_trailers_, body_stream_);
+            rewritten_headers_, force_te_trailers_, body_stream_);
     } else {
         // Buffered (non-streaming) path: body bytes are in request_body_.
         // Fast-path direct-write (DoSendRaw) may run inline here, firing
@@ -1674,7 +1773,8 @@ void ProxyTransaction::DispatchH2() {
         // killing the closure above.
         stream_id = h2->SubmitRequest(
             method_, scheme, authority, path_with_query,
-            rewritten_headers_, request_body_, this, client_te_trailers_);
+            rewritten_headers_, request_body_, this,
+            force_te_trailers_);
     }
 
     if (stream_id < 0) {
@@ -1808,7 +1908,19 @@ void ProxyTransaction::OnCheckoutError(int error_code) {
         if (DeliverPendingRetryable5xxResponse("checkout_circuit_open")) {
             return;
         }
-        DeliverResponse(MakeCircuitOpenResponse());
+        // gRPC routes: route through Trailers-Only synthesis. The
+        // operator-visible Retry-After / X-Circuit-Breaker headers
+        // are not interpretable by a gRPC client; the client needs
+        // `grpc-status: UNAVAILABLE` to back off correctly.
+        if (is_grpc_ && !response_committed_) {
+            if (obs_snapshot_) {
+                obs_snapshot_->set_grpc_response_status(
+                    GRPC_NAMESPACE::MapProxyResultToGrpcStatus(RESULT_CIRCUIT_OPEN));
+            }
+            DeliverResponse(MakeGrpcErrorResponse(RESULT_CIRCUIT_OPEN));
+        } else {
+            DeliverResponse(MakeCircuitOpenResponse());
+        }
         return;
     }
 
@@ -1849,6 +1961,13 @@ void ProxyTransaction::SendUpstreamRequest() {
         OnError(RESULT_SEND_FAILED, "Upstream connection lost before send");
         return;
     }
+
+    // gRPC deadline decrement BEFORE serializing the H1 request. Mirrors
+    // the H2 DispatchH2 call site; the helper invalidates
+    // serialized_request_ on the gRPC path so the rebuild below picks
+    // up the fresh budget. Returns false → LocalAbortAndDeliver fired
+    // inside; skip the rest of the send.
+    if (!RefreshOutboundGrpcTimeout()) return;
 
     auto transport = upstream_conn->GetTransport();
     if (!transport || transport->IsClosing()) {
@@ -2058,6 +2177,13 @@ bool ProxyTransaction::OnHeaders(
 
     response_headers_seen_ = true;
     response_head_ = head;
+
+    // gRPC happy path: upstream emits grpc-status in the initial HEADERS
+    // frame (unusual but valid — Trailers-Only upstream responses use this).
+    if (is_grpc_ && obs_snapshot_) {
+        ExtractGrpcStatusToSnapshot(head.headers, *obs_snapshot_);
+    }
+
     response_headers_at_ = std::chrono::steady_clock::now();
     last_body_progress_at_ = response_headers_at_;
     response_body_.clear();
@@ -2207,7 +2333,23 @@ bool ProxyTransaction::OnBodyChunk(const char* data, size_t len) {
 void ProxyTransaction::OnTrailers(
     const std::vector<std::pair<std::string, std::string>>& trailers) {
     if (cancelled_ || IsKilledForShutdown()) return;
-    if (!config_.forward_trailers) return;
+
+    // gRPC normal-path: upstream emits grpc-status in the trailing HEADERS
+    // frame (the canonical shape for streaming RPCs). Scan unconditionally
+    // before the forward_trailers gate so the snapshot is always populated
+    // regardless of operator forwarding config.
+    if (is_grpc_ && obs_snapshot_) {
+        ExtractGrpcStatusToSnapshot(trailers, *obs_snapshot_);
+    }
+
+    // gRPC requires the upstream's trailers (`grpc-status` + `grpc-message`
+    // + optional `*-bin` Custom-Metadata) to reach the downstream client
+    // verbatim — without them the client cannot tell OK from error. The
+    // forward_trailers config knob governs HTTP-trailer pass-through and
+    // is operator-controlled; gRPC routes override it because the gRPC
+    // protocol mandates trailer-bound status. Honor the knob on non-gRPC
+    // requests.
+    if (!is_grpc_ && !config_.forward_trailers) return;
     if (client_http_major_ == 2) {
         // H2 downstream: sanitize pseudo-headers, hop-by-hop, and framing
         // headers; no Trailer declaration enforcement (H2 doesn't use it).
@@ -2215,6 +2357,9 @@ void ProxyTransaction::OnTrailers(
     } else {
         // H1 downstream: only forward trailers the upstream declared in the
         // Trailer header; undefined trailers are dropped per RFC 7230.
+        // gRPC routes inject the gRPC trailer set as if the upstream had
+        // declared them (gRPC-over-H1 is rejected by the classifier, so
+        // this branch fires only for the non-gRPC operator-opt-in path).
         auto allowed = CollectDeclaredTrailerNames(response_head_.headers);
         response_trailers_.clear();
         if (allowed.empty()) {
@@ -2298,7 +2443,13 @@ void ProxyTransaction::OnUpstreamWriteComplete(
     // the fallback stall deadline explicitly — otherwise a slow but
     // legitimate response would be capped at SEND_STALL_FALLBACK_MS
     // (30s), contradicting the documented "disabled" semantic.
-    if (config_.response_timeout_ms > 0) {
+    //
+    // gRPC routes: ArmGrpcDeadline (armed in Start() with
+    // min(client grpc-timeout, route timeout)) owns the response-wait
+    // deadline. The generic ArmResponseTimeout would surface as
+    // RESULT_RESPONSE_TIMEOUT → grpc-status UNAVAILABLE rather than
+    // DEADLINE_EXCEEDED, so the !is_grpc_ guard suppresses it.
+    if (!is_grpc_ && config_.response_timeout_ms > 0) {
         ArmResponseTimeout();
     } else {
         ClearResponseTimeout();
@@ -2422,7 +2573,12 @@ void ProxyTransaction::OnRequestSubmitted() {
         // under the deferred-drain dispatch semantic (sink virtuals
         // fire from real wire-drain callbacks; a stuck transport
         // keeps the send-stall closure armed).
-        if (config_.response_timeout_ms > 0) {
+        //
+        // gRPC routes: see OnUpstreamWriteComplete for the rationale —
+        // ArmGrpcDeadline owns the response-wait deadline; the generic
+        // timeout would mis-classify as UNAVAILABLE instead of
+        // DEADLINE_EXCEEDED.
+        if (!is_grpc_ && config_.response_timeout_ms > 0) {
             ArmResponseTimeout();
             h2_response_timeout_armed_ = true;
         } else {
@@ -2564,29 +2720,55 @@ void ProxyTransaction::DeliverTerminalError(int result_code,
     FinalizeAttemptSpan(/*status_code=*/0, ErrorTypeForResult(result_code));
     if (response_committed_ && relay_mode_ == RelayMode::STREAMING) {
         using AbortReason = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::AbortReason;
-        AbortReason reason = AbortReason::UPSTREAM_ERROR;
-        if (result_code == RESULT_UPSTREAM_DISCONNECT ||
-            result_code == RESULT_TRUNCATED_RESPONSE) {
-            // Both are framing/short-read violations on the upstream
-            // body — surface them as UPSTREAM_TRUNCATED so downstream
-            // observability and abort labels distinguish them from
-            // generic upstream errors. RESULT_TRUNCATED_RESPONSE is
-            // the application-level (defense-in-depth) detection;
-            // RESULT_UPSTREAM_DISCONNECT is nghttp2's enforcement
-            // path. Same semantic, same abort label.
-            reason = AbortReason::UPSTREAM_TRUNCATED;
-        } else if (result_code == RESULT_RESPONSE_TIMEOUT) {
-            reason = AbortReason::UPSTREAM_TIMEOUT;
+        if (is_grpc_) {
+            // gRPC post-commit error: deliver grpc-status as trailers
+            // rather than aborting the stream without a status code.
+            // Per gRPC-over-HTTP/2, a Trailers frame carrying grpc-status
+            // is the canonical terminal signal even on error paths.
+            const int grpc_status =
+                GRPC_NAMESPACE::MapProxyResultToGrpcStatus(result_code);
+            if (obs_snapshot_) {
+                obs_snapshot_->set_grpc_response_status(grpc_status);
+            }
+            const std::string msg = log_message.empty()
+                ? std::string(GRPC_NAMESPACE::GrpcStatusName(grpc_status))
+                : log_message;
+            EmitGrpcTrailersOrAbort(grpc_status, msg);
+        } else {
+            AbortReason reason = AbortReason::UPSTREAM_ERROR;
+            if (result_code == RESULT_UPSTREAM_DISCONNECT ||
+                result_code == RESULT_TRUNCATED_RESPONSE) {
+                // Both are framing/short-read violations on the upstream
+                // body — surface them as UPSTREAM_TRUNCATED so downstream
+                // observability and abort labels distinguish them from
+                // generic upstream errors. RESULT_TRUNCATED_RESPONSE is
+                // the application-level (defense-in-depth) detection;
+                // RESULT_UPSTREAM_DISCONNECT is nghttp2's enforcement
+                // path. Same semantic, same abort label.
+                reason = AbortReason::UPSTREAM_TRUNCATED;
+            } else if (result_code == RESULT_RESPONSE_TIMEOUT) {
+                reason = AbortReason::UPSTREAM_TIMEOUT;
+            }
+            stream_sender_.Abort(reason);
         }
-        stream_sender_.Abort(reason);
         complete_cb_invoked_.store(true, std::memory_order_release);
         complete_cb_ = nullptr;
         Cleanup();
         return;
     }
-    HttpResponse error_response = (result_code == RESULT_CIRCUIT_OPEN)
-        ? MakeCircuitOpenResponse()
-        : MakeErrorResponse(result_code);
+    HttpResponse error_response;
+    if (is_grpc_ && !response_committed_) {
+        const int grpc_status =
+            GRPC_NAMESPACE::MapProxyResultToGrpcStatus(result_code);
+        if (obs_snapshot_) {
+            obs_snapshot_->set_grpc_response_status(grpc_status);
+        }
+        error_response = MakeGrpcErrorResponse(result_code);
+    } else if (result_code == RESULT_CIRCUIT_OPEN) {
+        error_response = MakeCircuitOpenResponse();
+    } else {
+        error_response = MakeErrorResponse(result_code);
+    }
     DeliverResponse(std::move(error_response));
 }
 
@@ -3128,6 +3310,11 @@ void ProxyTransaction::Cleanup() {
     stream_sender_.SetDrainListener(nullptr);
     paused_parse_bytes_.clear();
 
+    // Invalidate any in-flight grpc-timeout closure. Same generation-bump
+    // pattern as h2_response_timeout_generation_ — Cleanup is the
+    // canonical "no further deadline closures should fire" boundary.
+    ++grpc_deadline_generation_;
+
     // Release any retry-budget token held by the attempt that just
     // ended. Must happen BEFORE the next TryConsumeRetry in MaybeRetry
     // so the new attempt sees accurate retries_in_flight. Idempotent
@@ -3506,7 +3693,21 @@ void ProxyTransaction::BeginRetryAttemptFromHeld5xx() {
 }
 
 HttpResponse ProxyTransaction::BuildClientResponse() {
-    return BuildResponseFromHead(response_head_, true, &response_body_);
+    HttpResponse response = BuildResponseFromHead(response_head_, true, &response_body_);
+    // Attach upstream trailers to the buffered response. The H2 wire
+    // emitter (Http2Session::SubmitResponse) consumes GetTrailers() and
+    // emits a separate trailer HEADERS frame with END_STREAM. 
+    // For gRPC routes this carries the canonical `grpc-status` + `grpc-message`
+    // pair that the client needs to interpret the response — without
+    // it the client sees a stream that closed without status. The H1
+    // serialize path ignores GetTrailers() (H1 trailers flow through a
+    // different chunked-encoding path); gRPC over H1 is rejected by
+    // the classifier so the H1 buffered path is non-gRPC traffic where
+    // dropping trailers is the documented H1 behavior anyway.
+    for (const auto& [k, v] : response_trailers_) {
+        response.Trailer(k, v);
+    }
+    return response;
 }
 
 HttpResponse ProxyTransaction::BuildResponseFromHead(
@@ -3978,7 +4179,9 @@ void ProxyTransaction::ClearResponseTimeout() {
 }
 
 HttpResponse ProxyTransaction::MakeErrorResponse(int result_code) {
-    if (result_code == RESULT_RESPONSE_TIMEOUT) {
+
+    if (result_code == RESULT_RESPONSE_TIMEOUT ||
+        result_code == RESULT_GRPC_DEADLINE_EXCEEDED) {
         return HttpResponse::GatewayTimeout();
     }
     if (result_code == RESULT_POOL_EXHAUSTED) {
@@ -4202,7 +4405,19 @@ bool ProxyTransaction::ConsultBreaker() {
             "ProxyTransaction circuit-open reject client_fd={} service={} "
             "attempt={}",
             client_fd_, service_name_, attempt_);
-        DeliverResponse(MakeCircuitOpenResponse());
+        // gRPC routes: synthesize Trailers-Only — see ConsultBreaker's
+        // sibling code path for the same rationale (HTTP 503 + Retry-
+        // After / X-Circuit-Breaker headers are operator-facing; gRPC
+        // clients need `grpc-status: UNAVAILABLE` to back off).
+        if (is_grpc_ && !response_committed_) {
+            if (obs_snapshot_) {
+                obs_snapshot_->set_grpc_response_status(
+                    GRPC_NAMESPACE::MapProxyResultToGrpcStatus(RESULT_CIRCUIT_OPEN));
+            }
+            DeliverResponse(MakeGrpcErrorResponse(RESULT_CIRCUIT_OPEN));
+        } else {
+            DeliverResponse(MakeCircuitOpenResponse());
+        }
         // Clear admission_generation_ — there's nothing to Report.
         admission_generation_ = 0;
         return false;
@@ -4403,6 +4618,18 @@ void ProxyTransaction::ReportBreakerOutcome(int result_code) {
             slice_->ReportNeutral(probe, gen);
             return;
 
+        case RESULT_GRPC_DEADLINE_EXCEEDED:
+            // Client-supplied gRPC deadline expired locally before /
+            // during the attempt. Treat identically to RESULT_RESPONSE_TIMEOUT:
+            // it's a real upstream-slowness signal (the response didn't
+            // arrive in time), so it must feed back into the breaker's
+            // timeout bucket. Without this case the result code fell
+            // through to the unclassified-default branch — a slice
+            // stuck in HALF_OPEN forever waiting for a success/failure
+            // signal that never arrives.
+            slice_->ReportFailure(FailureKind::RESPONSE_TIMEOUT, probe, gen);
+            return;
+
         default:
             // Unknown result code — log and neutral-release to keep the
             // probe bookkeeping consistent. A runtime log here is
@@ -4416,3 +4643,188 @@ void ProxyTransaction::ReportBreakerOutcome(int result_code) {
             return;
     }
 }
+
+// ============== gRPC support ==============
+
+HttpResponse ProxyTransaction::MakeGrpcErrorResponse(int result_code) {
+    const int grpc_status = GRPC_NAMESPACE::MapProxyResultToGrpcStatus(result_code);
+    return GRPC_NAMESPACE::MakeTrailersOnlyResponse(
+        grpc_status, GRPC_NAMESPACE::GrpcStatusName(grpc_status));
+}
+
+void ProxyTransaction::ArmGrpcDeadline() {
+    if (grpc_deadline_ms_ <= 0 || dispatcher_ == nullptr) return;
+
+    ++grpc_deadline_generation_;
+    const uint64_t gen = grpc_deadline_generation_;
+    std::weak_ptr<ProxyTransaction> self_w = weak_from_this();
+
+    dispatcher_->EnQueueDelayed(
+        [self_w, gen]() {
+            auto self = self_w.lock();
+            if (!self) return;
+            if (self->cancelled_) return;
+            if (self->grpc_deadline_generation_ != gen) return;  // invalidated
+            if (self->IsKilledForShutdown()) return;
+            if (self->complete_cb_invoked_.load(std::memory_order_acquire)) return;
+            self->OnGrpcTimeoutExpired();
+        },
+        std::chrono::milliseconds(grpc_deadline_ms_));
+}
+
+void ProxyTransaction::ClearGrpcDeadline() {
+    ++grpc_deadline_generation_;
+}
+
+bool ProxyTransaction::RefreshOutboundGrpcTimeout() {
+    if (!is_grpc_ || grpc_deadline_ms_ <= 0) return true;
+
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start_time_).count();
+    const int64_t remaining = static_cast<int64_t>(grpc_deadline_ms_) - elapsed_ms;
+
+    if (remaining <= 0) {
+        // Client's deadline expired before this attempt could reach the
+        // upstream (typical for a retry whose backoff ate the remaining
+        // budget). Synthesize DEADLINE_EXCEEDED locally and skip
+        // dispatch — the gateway is the authoritative deadline owner
+        // for the per-request budget.
+        LocalAbortAndDeliver(
+            RESULT_GRPC_DEADLINE_EXCEEDED,
+            GRPC_NAMESPACE::GrpcStatus::DEADLINE_EXCEEDED,
+            "deadline exceeded before attempt " + std::to_string(attempt_));
+        return false;
+    }
+
+    // Overwrite on the rewritten-headers map (case-insensitive key parity
+    // with the rest of the rewriter output). HeaderRewriter copies the
+    // inbound `grpc-timeout` through verbatim unless explicitly stripped;
+    // overwriting here is the canonical decrement point.
+    rewritten_headers_["grpc-timeout"] =
+        GRPC_NAMESPACE::EncodeGrpcTimeout(static_cast<int>(remaining));
+    // Invalidate the cached H1 serialized request so the rebuild on the
+    // next H1 send picks up the fresh grpc-timeout. H2 builds nv-arrays
+    // from rewritten_headers_ directly so this clear is a no-op for the
+    // H2 path.
+    serialized_request_.clear();
+    return true;
+}
+
+void ProxyTransaction::OnGrpcTimeoutExpired() {
+    if (state_ == State::COMPLETE || state_ == State::FAILED) return;
+    if (complete_cb_invoked_.load(std::memory_order_acquire)) return;
+
+    LocalAbortAndDeliver(
+        RESULT_GRPC_DEADLINE_EXCEEDED,
+        GRPC_NAMESPACE::GrpcStatus::DEADLINE_EXCEEDED,
+        "deadline exceeded after " + std::to_string(grpc_deadline_ms_) + "ms");
+}
+
+void ProxyTransaction::EmitGrpcTrailersOrAbort(int grpc_status,
+                                                const std::string& grpc_message) {
+    using SendResult = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult;
+    using AbortReason = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::AbortReason;
+    const auto rv = stream_sender_.End({
+        {"grpc-status",  std::to_string(grpc_status)},
+        {"grpc-message", GRPC_NAMESPACE::PercentEncodeGrpcMessage(grpc_message)},
+    });
+    if (rv == SendResult::CLOSED) {
+        stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);
+    }
+}
+
+void ProxyTransaction::AbortUpstreamForLocalReason() {
+    // Stop in-flight per-attempt closures from firing on the teardown
+    // path. Same generation-bump pattern as Cleanup uses for the H2
+    // response-timeout and send-stall closures.
+    ++grpc_deadline_generation_;
+    ++h2_response_timeout_generation_;
+    ++h2_send_stall_generation_;
+
+    // Cancel any pending checkout token — we may abort BEFORE the
+    // upstream connection was even acquired. Idempotent; the pool
+    // inspects the atomic on every pop / sweep.
+    if (checkout_cancel_token_) {
+        checkout_cancel_token_->store(true, std::memory_order_release);
+    }
+
+    if (h2_path_) {
+        // Multiplexed H2: emit RST_STREAM on the donated session, then
+        // release the per-stream lease so the session's slot accounting
+        // updates immediately. Mirrors Cleanup's H2 branch.
+        if (h2_stream_id_ >= 0) {
+            if (auto* h2 = h2_lease_.GetH2Connection()) {
+                h2->ResetStream(h2_lease_.GetH2StreamId());
+            }
+        }
+        h2_stream_id_ = -1;
+        h2_lease_.Release();
+        h2_response_timeout_armed_ = false;
+        h2_request_fully_sent_ = false;
+        h2_path_ = false;
+    } else if (lease_) {
+        // H1: poison the keepalive so it doesn't return to the pool with
+        // abandoned in-flight bytes, then release the lease directly.
+        poison_connection_ = true;
+        if (auto* conn = lease_.Get()) {
+            conn->MarkClosing();
+        }
+        lease_.Release();
+    }
+    // Deliberately does NOT call Cleanup() — the caller threads cleanup
+    // through DeliverResponse (pre-commit) or runs Cleanup directly
+    // (post-commit). Double-Cleanup would double-release breaker
+    // admission and the observability snapshot.
+}
+
+void ProxyTransaction::LocalAbortAndDeliver(int result_code,
+                                            int grpc_status,
+                                            std::string grpc_message) {
+    state_ = State::FAILED;
+
+    // Report to breaker FIRST — before delivery/cleanup. DeliverResponse
+    // / End+Cleanup neutral-releases breaker admission, so if we reported
+    // AFTER cleanup the failure signal would be lost.
+    ReportBreakerOutcome(result_code);
+
+    // Populate the observability snapshot's grpc-status BEFORE delivery
+    // (synthesis contract). The observability
+    // finalize site reads grpc_response_status_ at emit time; the
+    // synthesis site is the only place that knows the mapped status.
+    if (obs_snapshot_) {
+        obs_snapshot_->set_grpc_response_status(grpc_status);
+    }
+
+    // Finalize the per-attempt CLIENT span explicitly. Without this,
+    // the Cleanup backstop runs FinalizeAttemptSpan(0, "abandoned") —
+    // mislabeling a deadline-driven local abort as a runtime abandon.
+    // ErrorTypeForResult maps RESULT_GRPC_DEADLINE_EXCEEDED to a
+    // distinct error_type string so traces show the cancellation
+    // reason; status_code stays 0 because no upstream :status was
+    // observed.
+    FinalizeAttemptSpan(/*status_code=*/0, ErrorTypeForResult(result_code));
+
+    AbortUpstreamForLocalReason();
+
+    if (response_committed_) {
+        // Post-commit — mirror the canonical streaming-completion path
+        // (proxy_transaction.cc::OnResponseComplete streaming branch).
+        // complete_cb_ is NEVER fired on this branch; the streaming
+        // relay finishes via stream_sender_.End, not via the
+        // "deliver a final HttpResponse" path.
+        EmitGrpcTrailersOrAbort(grpc_status, grpc_message);
+        complete_cb_invoked_.store(true, std::memory_order_release);
+        complete_cb_ = nullptr;
+        Cleanup();
+    } else {
+        // Pre-commit — synthesize Trailers-Only and route through the
+        // existing DeliverResponse path (which sets
+        // complete_cb_invoked_, runs Cleanup, then fires complete_cb_).
+        HttpResponse resp = GRPC_NAMESPACE::MakeTrailersOnlyResponse(
+            grpc_status, grpc_message);
+        DeliverResponse(std::move(resp));
+    }
+}
+
+// ====================================================

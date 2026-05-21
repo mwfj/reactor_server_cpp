@@ -2,6 +2,8 @@
 #include "http/http_status.h"
 #include "http/push_helper.h"
 #include "config/config_loader.h"
+#include "grpc/grpc_status.h"
+#include "grpc/grpc_synthesis.h"
 #include "net/dns_resolver.h"            // IsValidHostOrIpLiteral grammar
 #include "upstream/upstream_manager.h"
 #include "upstream/proxy_handler.h"
@@ -58,8 +60,15 @@ static uint64_t ObsWireBodySize(const HttpResponse& response,
 
 // static
 void HttpServer::FinalizeIfSnapshot(HttpRequest& request,
-                                      const HttpResponse& response,
+                                      HttpResponse& response,
                                       std::string error_type) {
+    // gRPC wrap MUST run BEFORE the snapshot captures the status.
+    // Idempotent (IsTrailersOnly short-circuit) so call sites that
+    // wrap manually before invoking this method observe a no-op.
+    // No-op for non-gRPC requests (the wrapper's `!req.is_grpc_`
+    // early-return).
+    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(request, response);
+
     if (!request.obs_snapshot) return;
     auto& snap = *request.obs_snapshot;
     auto mgr = snap.manager.lock();
@@ -289,6 +298,14 @@ MakeAsyncResumeCallback(
                     err = HttpResponse::BadRequest();
                     outcome_tag = "streaming_body_aborted_during_async";
                 }
+                // gRPC final-emission wrap on the body-abort branch.
+                // Mirrors the post-handler wrap at the bottom of this
+                // closure — body-size-exceeded / body-aborted on a
+                // gRPC route must become Trailers-Only RESOURCE_EXHAUSTED
+                // / INTERNAL rather than a plain HTTP 413 / 400. No-op
+                // for non-gRPC requests (the wrapper short-circuits on
+                // `!req.is_grpc_`).
+                GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(*req, err);
                 const int err_status = err.GetStatusCode();
                 tweak_response(err, /*threw=*/true);
                 err.ClearDeferred();
@@ -333,6 +350,11 @@ MakeAsyncResumeCallback(
                     "Exception in resumed request handler: {}", e.what());
                 *resp = HttpResponse::InternalError();
             }
+            // gRPC final-emission wrap (async-resume path). Mirrors the
+            // sync H1 and the H2 dispatch sites — every middleware
+            // reject 4xx/5xx becomes Trailers-Only on a gRPC request.
+            // No-op for non-gRPC paths / 2xx responses.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(*req, *resp);
             tweak_response(*resp, threw);
             // Compute error_type but DO NOT finalize here — each
             // protocol's submit owns the finalize call (see the
@@ -745,6 +767,20 @@ static HttpResponse MergeAsyncResponseHeaders(
     merged.Body(final_resp.GetBody());
     if (final_resp.IsContentLengthPreserved()) {
         merged.PreserveContentLength();
+    }
+    // Preserve the Trailers-Only marker AND any attached trailer block
+    // through the async-completion merge. Trailers + the marker were
+    // previously dropped because this function pre-dated their
+    // introduction (the static factory landed for the inbound HTTP /
+    // headers path only). The buffered gRPC path attaches grpc-status
+    // / grpc-message via HttpResponse::Trailer() and synthesized
+    // Trailers-Only responses set the marker — both must survive the
+    // merge or downstream H2 emission has nothing to forward.
+    if (final_resp.IsTrailersOnly()) {
+        merged.MarkTrailersOnly();
+    }
+    for (const auto& [k, v] : final_resp.GetTrailers()) {
+        merged.Trailer(k, v);
     }
 
     std::unordered_set<std::string> final_non_repeatable;
@@ -2282,7 +2318,10 @@ void HttpServer::Proxy(const std::string& route_pattern,
                     handler->Handle(request, std::move(stream_sender),
                                     std::move(complete));
                 },
-                http::RouteOptions{found->request_mode});
+                http::RouteOptions{
+                    found->request_mode,
+                    GRPC_NAMESPACE::RouteProtocolFromConfigString(
+                        found->proxy.protocol)});
             // Mark the derived bare-prefix companion only for the
             // methods this proxy actually registers on it. A method
             // not in the proxy's method list should NOT yield — a
@@ -2697,7 +2736,10 @@ void HttpServer::RegisterProxyRoutes() {
                         handler->Handle(request, std::move(stream_sender),
                                         std::move(complete));
                     },
-                    http::RouteOptions{upstream.request_mode});
+                    http::RouteOptions{
+                        upstream.request_mode,
+                        GRPC_NAMESPACE::RouteProtocolFromConfigString(
+                            upstream.proxy.protocol)});
                 if (!derived_companion.empty() && pattern == derived_companion) {
                     router_.MarkProxyCompanion(mr.method, pattern);
                 }
@@ -4355,6 +4397,16 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
                 return;
             }
 
+            // No-op on H1 today: ClassifyRequest only runs in the H2
+            // session (gRPC requires HTTP/2; H1 classification is
+            // reserved for the gRPC-Web bridge). HandleClassifierReject's
+            // own `!grpc_reject_kind_` early-return makes this safe to
+            // call defensively, and the inline branch matches the H2
+            // sites so future maintainers don't see asymmetry.
+            if (GRPC_NAMESPACE::HandleClassifierReject(request, response)) {
+                FinalizeIfSnapshot(request, response, "grpc_classifier_reject");
+                return;
+            }
             // Capture middleware-stamped X-Auth-* debug headers before
             // dispatch — restored after the handler returns to survive
             // any handler that wholesale-replaces the response object.
@@ -4363,6 +4415,10 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
                 response.Status(HttpStatus::NOT_FOUND).Text("Not Found");
             }
             RestoreDebugAuthHeaders(response, auth_hdrs);
+            // gRPC final-emission wrap: convert any 4xx/5xx middleware
+            // reject (or 404) into Trailers-Only on gRPC routes. No-op
+            // for non-gRPC requests / 2xx responses.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(request, response);
             // During shutdown, signal the client to close the connection.
             // Without this, a keep-alive response looks persistent but
             // the server closes the socket anyway (protocol violation).
@@ -5542,6 +5598,12 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
             // `state` is null on empty-chain implicit PASS.
             if (state && state->sync_result() ==
                     HttpRouter::AsyncMiddlewareResult::DENY) {
+                // gRPC final-emission wrap BEFORE finalize. The wrap
+                // writes grpc_response_status_ to the snapshot AND
+                // swaps the response to Trailers-Only (:status 200 +
+                // FinalizeIfSnapshot internalizes the gRPC wrap so the
+                // snapshot captures the synthesized Trailers-Only status
+                // rather than the pre-synthesis HTTP code.
                 FinalizeIfSnapshot(request, response,
                                     /*error_type=*/"rejected_by_async_middleware");
                 return;
@@ -5557,6 +5619,16 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                 response.Status(HttpStatus::NOT_FOUND).Text("Not Found");
             }
             RestoreDebugAuthHeaders(response, auth_hdrs);
+            // gRPC final-emission wrap MUST run BEFORE the
+            // observability snapshot captures the response status. The
+            // Http2Session-side wrap (DispatchStreamRequest /
+            // DispatchStreamRequestStreaming) runs AFTER this callback
+            // returns and is idempotent (SynthesizeMiddlewareReject's
+            // IsTrailersOnly early-return). Running the wrap here
+            // ensures observability sees the synthesized Trailers-Only
+            // wire shape rather than the pre-synthesis HTTP status.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                request, response);
             // H2 sync-path observability finalize MUST defer until
             // AFTER OnRawData's post-receive flush. This callback runs
             // INSIDE Http2Session::DispatchStreamRequest, BEFORE that

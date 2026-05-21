@@ -3,7 +3,7 @@
 ## Running Tests
 
 ```bash
-make test               # Build and run all suites (1641 tests across 42+ suites at HEAD)
+make test               # Build and run all suites (1694 tests across 44+ suites at HEAD)
 ./test_runner                   # Run all tests directly (after building)
 ./test_runner help              # Print every supported flag
 
@@ -22,6 +22,10 @@ make test               # Build and run all suites (1641 tests across 42+ suites
 ./test_runner upstream          # Upstream connection pool tests (or: ./test_runner -U)
 ./test_runner rate_limit        # Rate limit tests (or: ./test_runner -L)
 ./test_runner kqueue            # macOS kqueue platform tests (or: ./test_runner -K)
+
+# gRPC (Phase 1)
+./test_runner grpc              # gRPC Phase 1 unit tests — status mapping, grpc-timeout parser, synthesis helpers
+./test_runner grpc_proxy        # gRPC wire-level integration tests — Trailers-Only emit, deadline, breaker-open, middleware-deny
 
 # Feature-family umbrellas (each runs every sub-suite in the family)
 ./test_runner auth              # full auth feature family (or: ./test_runner -A)
@@ -63,6 +67,10 @@ make test_cli
 make test_upstream
 make test_rate_limit
 
+# Make targets — gRPC
+make test_grpc                  # gRPC Phase 1 unit tests
+make test_grpc_proxy            # gRPC wire-level integration tests
+
 # Make targets — feature-family umbrellas
 make test_auth                  # full auth feature family
 make test_circuit_breaker       # full circuit-breaker feature family
@@ -87,7 +95,7 @@ make test_auth_race
 make test_auth_observability
 ```
 
-At current head, `./test_runner` reports **1641 / 1641 passing** (100 %).
+At current head, `./test_runner` reports **1694 / 1694 passing** (100 %).
 
 ## Test Suites
 
@@ -131,6 +139,8 @@ At current head, `./test_runner` reports **1641 / 1641 passing** (100 %).
 | Introspection Client | N/A | `test/introspection_client_test.h` | `./test_runner intro_client` (or via `auth` umbrella) |
 | Auth Introspection Integration | ephemeral | `test/auth_introspection_integration_test.h` | `./test_runner auth_intro` (or via `auth` umbrella) |
 | Auth Observability | ephemeral | `test/auth_observability_test.h` | `./test_runner auth_observability` (or via `auth` umbrella) |
+| gRPC (Phase 1 unit) | N/A | `test/grpc_test.h` | `./test_runner grpc` (43 tests — status mapping, grpc-timeout parser, synthesis helpers) |
+| gRPC Proxy (integration) | ephemeral | `test/grpc_proxy_test.h` | `./test_runner grpc_proxy` (10 tests — Trailers-Only emit, deadline, breaker-open, middleware-deny observability) |
 | Proxy Transaction Internal | N/A | `test/proxy_transaction_internal_test.h` | (bundled with `proxy`) |
 | DnsResolver | N/A | `test/dns_resolver_test.h` | (bundled with `dns`) |
 | DualStack | ephemeral | `test/dual_stack_test.h` | (bundled with `dns`) |

@@ -108,6 +108,12 @@ public:
     // producer aborts the body_stream with reason "body_size_limit_exceeded"
     // AFTER the proxy has begun forwarding. Maps to 413 PayloadTooLarge.
     static constexpr int RESULT_REQUEST_BODY_LIMIT_EXCEEDED                = -18;
+    // gRPC per-request deadline expiry. Distinct from RESULT_RESPONSE_TIMEOUT
+    // (which is the configured per-attempt response_timeout_ms) because the
+    // gRPC deadline comes from the client via grpc-timeout (or the local
+    // sub-ms short-circuit) and maps to grpc-status: DEADLINE_EXCEEDED (4),
+    // not UNAVAILABLE.
+    static constexpr int RESULT_GRPC_DEADLINE_EXCEEDED                     = -19;
 
     // Constructor copies all needed fields from client_request (method, path,
     // query, headers, body, params, dispatcher_index, client_ip, client_tls,
@@ -237,6 +243,24 @@ public:
     // contract (X-Request-Body-Limit-Exceeded, X-Proxy-Retry-Denied:
     // <reason>) without needing a live ProxyTransaction.
     static HttpResponse MakeErrorResponse(int result_code);
+
+    // gRPC variant — Trailers-Only response for the given RESULT_* code.
+    // Pure static factory like MakeErrorResponse. Callers gate on
+    // `is_grpc_ && !response_committed_` and use MakeErrorResponse
+    // otherwise:
+    //   resp = (is_grpc_ && !response_committed_)
+    //          ? MakeGrpcErrorResponse(result_code)
+    //          : MakeErrorResponse(result_code);
+    //
+    // CALLER OBLIGATION: the static factory cannot reach the per-request
+    // ObservabilitySnapshot. Every caller MUST write the mapped grpc-status
+    // to `obs_snapshot_->set_grpc_response_status(...)` BEFORE invoking
+    // this function (the observability finalize site reads that field at
+    // emit time, and a missed write surfaces as `__missing__` in
+    // `rpc.response.status_code`). The instance method DeliverTerminalError
+    // is the canonical wrapper that handles the snapshot write — prefer
+    // it over hand-calling this factory.
+    static HttpResponse MakeGrpcErrorResponse(int result_code);
 
 private:
     // Allowlist for H2-path retries from OnError. H1 retries from
@@ -450,6 +474,11 @@ private:
     // build re-emits a synthetic `te: trailers` based on this flag; H1
     // path is unchanged (rewriter strips, no re-emit).
     bool client_te_trailers_ = false;
+    // Cached `client_te_trailers_ || is_grpc_` — gRPC routes always
+    // emit `te: trailers` outbound regardless of inbound state (some
+    // gRPC backends use the header as a proxy-compatibility marker).
+    // Computed once at the end of the constructor.
+    bool force_te_trailers_ = false;
 
     // H2 send-stall generation counter. Bounds the time spent in
     // SENDING_REQUEST waiting for END_STREAM to flush — without this, a
@@ -852,4 +881,83 @@ private:
     // consumed (e.g. first attempt, or dry-run reject that didn't
     // consume).
     void ReleaseRetryToken();
+
+    // ============== gRPC support ==============
+    //
+    // True iff this transaction is forwarding a gRPC request. Captured at
+    // construction from client_request.is_grpc_. Drives:
+    //   - force `te: trailers` on outbound H2 submit,
+    //   - grpc-timeout deadline arming,
+    //   - LocalAbortAndDeliver synthesis paths.
+    bool is_grpc_ = false;
+
+    // Effective per-request deadline budget in milliseconds. Computed in
+    // Start() as min(client grpc-timeout, route response_timeout_ms);
+    // 0 means "no deadline". Read by ArmGrpcDeadline; cleared on
+    // teardown via generation bump (not by zeroing this field).
+    int grpc_deadline_ms_ = 0;
+
+    // Generation counter for the grpc-timeout closure. Bumped by
+    // ArmGrpcDeadline, ClearGrpcDeadline, Cleanup, and
+    // AbortUpstreamForLocalReason to invalidate any in-flight closure.
+    // Dispatcher-thread-only, same convention as
+    // h2_response_timeout_generation_.
+    uint64_t grpc_deadline_generation_ = 0;
+
+    // gRPC deadline closure entrypoint. Fires when the grpc-timeout
+    // budget expires; never consumes the downstream completion callback
+    // (Cancel() nulls complete_cb_ which would silently drop the
+    // synthesized DEADLINE_EXCEEDED). Routes through
+    // LocalAbortAndDeliver.
+    void OnGrpcTimeoutExpired();
+
+    // Recompute `grpc-timeout` for this attempt and write it to
+    // rewritten_headers_ (invalidates any cached H1 serialized request
+    // so the next serialize picks up the fresh value). Fires per
+    // attempt so backoff'd retries don't forward a stale (too-large)
+    // budget. When `grpc_deadline_ms_ - elapsed <= 0`, short-circuits
+    // via LocalAbortAndDeliver(RESULT_GRPC_DEADLINE_EXCEEDED) and
+    // returns false (caller must abort the dispatch). Returns true on
+    // the no-deadline path (non-gRPC OR grpc_deadline_ms_ <= 0) and on
+    // the happy-path "budget remaining" branch.
+    bool RefreshOutboundGrpcTimeout();
+
+    // Arm / clear the grpc-timeout dispatcher closure. ArmGrpcDeadline
+    // is a no-op when grpc_deadline_ms_ <= 0.
+    void ArmGrpcDeadline();
+    void ClearGrpcDeadline();
+
+    // Canonical "gateway-driven local abort" path. Tears down the
+    // upstream side WITHOUT touching complete_cb_, then either:
+    //   (a) post-commit — emits a `grpc-status` + `grpc-message` trailer
+    //       block via stream_sender_.End and runs Cleanup directly,
+    //   (b) pre-commit  — synthesizes a Trailers-Only HttpResponse and
+    //       hands it to DeliverResponse (which fires complete_cb_).
+    // Distinct from Cancel(), which is the client-disconnect path.
+    // The breaker is reported BEFORE delivery so the failure signal
+    // isn't lost to Cleanup's neutral-release. The observability
+    // snapshot's grpc-status is populated BEFORE any delivery so the
+    // finalize site sees the synthesized status code.
+    void LocalAbortAndDeliver(int result_code,
+                              int grpc_status,
+                              std::string grpc_message);
+
+    // Surgical upstream teardown helper used by LocalAbortAndDeliver.
+    // Bumps deadline/send-stall/response-timeout generations, cancels
+    // any pending checkout token, RST_STREAMs the H2 stream (or
+    // poisons the H1 keepalive + releases the lease). Does NOT call
+    // Cleanup() — the caller threads cleanup through DeliverResponse
+    // (pre-commit) or runs it directly (post-commit).
+    void AbortUpstreamForLocalReason();
+
+    // Emit `grpc-status` + `grpc-message` trailers via the streaming
+    // sender, falling back to Abort(CLIENT_DISCONNECT) when the
+    // downstream stream is already CLOSED. Shared between the
+    // post-commit `OnError` branch and `LocalAbortAndDeliver`'s
+    // post-commit branch — both produce identical trailer blocks. The
+    // helper does NOT touch `complete_cb_`, breaker state, or
+    // `obs_snapshot_`; callers own those side effects.
+    void EmitGrpcTrailersOrAbort(int grpc_status,
+                                 const std::string& grpc_message);
+    // ===================================================
 };

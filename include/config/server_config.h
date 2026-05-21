@@ -237,6 +237,17 @@ struct ProxyConfig {
     // must be >= 1000 (timer scan has 1s resolution).
     int response_timeout_ms = 30000;  // 30 seconds
 
+    // Per-route protocol intent for the gRPC classifier:
+    //   "auto" — default. Sniff content-type at HEADERS-complete.
+    //   "grpc" — force gRPC classification regardless of content-type.
+    //   "rest" — explicit opt-out. Treat as REST even if content-type is
+    //             application/grpc — the request is then forwarded as a
+    //             normal HTTP body.
+    // Persisted as a string for JSON round-trip; ConfigLoader validates
+    // the allowlist and translates to http::RouteProtocol at route-trie
+    // registration time.
+    std::string protocol = "auto";
+
     // Route pattern prefix to match (e.g., "/api/users")
     // Supports the existing pattern syntax: "/api/:version/users/*path"
     std::string route_prefix;
@@ -283,6 +294,7 @@ struct ProxyConfig {
                h10_streaming == o.h10_streaming &&
                forward_trailers == o.forward_trailers &&
                response_timeout_ms == o.response_timeout_ms &&
+               protocol == o.protocol &&
                route_prefix == o.route_prefix &&
                strip_prefix == o.strip_prefix &&
                methods == o.methods &&

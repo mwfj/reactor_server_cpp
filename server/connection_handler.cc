@@ -44,6 +44,14 @@ void ConnectionHandler::AttachTransportObservability(
     net_accepted_counter_   = cat.reactor_net_connections_accepted;
     http_active_counter_    = cat.reactor_http_connections_active;
     tls_handshakes_counter_ = cat.reactor_tls_handshakes;
+    // Release-store: publishes the four preceding pointer writes to any
+    // socket-worker thread that later acquire-loads obs_attached_. Without
+    // this, the cross-thread happens-before edge from NetServer's EnQueue
+    // runs the wrong way (EnQueue happens BEFORE AttachTransportObservability
+    // in the accept-dispatcher call sequence) and the worker's read of
+    // http_active_counter_ races with this write. Plain bool writes / reads
+    // would be TSan-flagged even if benign on x86.
+    obs_attached_.store(true, std::memory_order_release);
     if (net_active_counter_   != nullptr) net_active_counter_->Add(1.0, {});
     if (net_accepted_counter_ != nullptr) net_accepted_counter_->Add(1.0, {});
 }
@@ -51,6 +59,13 @@ void ConnectionHandler::AttachTransportObservability(
 void ConnectionHandler::MarkApplicationProtocolConfirmed(
         const char* protocol_label) {
     if (protocol_label == nullptr) return;
+    // Acquire-load — pairs with AttachTransportObservability's release-
+    // store so the pointer fields below are visible on this thread.
+    // When false, AttachTransportObservability never ran (observability
+    // disabled OR accept-time call hadn't completed yet); the counter
+    // pointers stay nullptr semantics — short-circuit to keep behavior
+    // identical to "no observability".
+    if (!obs_attached_.load(std::memory_order_acquire)) return;
     if (http_protocol_label_ != nullptr) {
         // Same-label re-confirm is normal: H1 keep-alive calls this on every
         // headers_complete. Different label is a real bug (protocol change
@@ -70,6 +85,8 @@ void ConnectionHandler::MarkApplicationProtocolConfirmed(
 }
 
 void ConnectionHandler::HandOffToWebSocket() {
+    // Acquire-load — same publication contract as MarkApplicationProtocolConfirmed.
+    if (!obs_attached_.load(std::memory_order_acquire)) return;
     if (http_protocol_label_ == nullptr) return;
     if (http_active_counter_ != nullptr) {
         http_active_counter_->Add(-1.0,
@@ -194,7 +211,11 @@ void ConnectionHandler::OnMessage(){
         if (result == TlsConnection::TLS_COMPLETE) {
             tls_state_ = TlsState::READY;
             tls_just_ready = true;
-            if (tls_handshakes_counter_ != nullptr) {
+            // Acquire-load gates the cross-thread read of
+            // tls_handshakes_counter_ — see AttachTransportObservability
+            // for the publication contract.
+            if (obs_attached_.load(std::memory_order_acquire) &&
+                tls_handshakes_counter_ != nullptr) {
                 tls_handshakes_counter_->Add(1.0, {{"outcome", "success"}});
             }
             // Handshake complete, fall through to read any buffered data
@@ -208,7 +229,9 @@ void ConnectionHandler::OnMessage(){
         } else {
             // Handshake failed — use CallCloseCb for proper cleanup
             logging::Get()->warn("TLS handshake failed fd={}", fd());
-            if (tls_handshakes_counter_ != nullptr) {
+            // Same publication gate as the TLS_COMPLETE branch above.
+            if (obs_attached_.load(std::memory_order_acquire) &&
+                tls_handshakes_counter_ != nullptr) {
                 tls_handshakes_counter_->Add(1.0, {{"outcome", "failure"}});
             }
             CallCloseCb();
@@ -927,7 +950,9 @@ void ConnectionHandler::CallWriteCb(){
         if (result == TlsConnection::TLS_COMPLETE) {
             tls_state_ = TlsState::READY;
             tls_ready_from_write_ = true;  // signal OnMessage to fire callback
-            if (tls_handshakes_counter_ != nullptr) {
+            // Same publication gate as OnMessage's TLS_COMPLETE branch.
+            if (obs_attached_.load(std::memory_order_acquire) &&
+                tls_handshakes_counter_ != nullptr) {
                 tls_handshakes_counter_->Add(1.0, {{"outcome", "success"}});
             }
             // Handshake complete — OpenSSL may have buffered application data.
@@ -946,7 +971,9 @@ void ConnectionHandler::CallWriteCb(){
             return;
         } else {
             // Handshake error — use CallCloseCb for proper cleanup
-            if (tls_handshakes_counter_ != nullptr) {
+            // Same publication gate.
+            if (obs_attached_.load(std::memory_order_acquire) &&
+                tls_handshakes_counter_ != nullptr) {
                 tls_handshakes_counter_->Add(1.0, {{"outcome", "failure"}});
             }
             CallCloseCb();

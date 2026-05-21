@@ -40,6 +40,16 @@ template <typename Key,
           typename Hash = std::hash<Key>,
           typename MapHash = std::hash<Key>>
 class ShardedLruCache {
+    // Insert's existing-key path does `it->second->value = std::move(value)`
+    // and only then calls Promote. A throwing move-assign would leave the
+    // entry stranded at its old LRU position with a partially-moved value
+    // — there is no rollback path. Pin the constraint at the type
+    // boundary so a future Value type that violates it surfaces at
+    // compile time rather than at the next over-cap eviction.
+    static_assert(std::is_nothrow_move_assignable_v<Value>,
+                  "ShardedLruCache requires Value to be nothrow-move-assignable "
+                  "(Insert's promote step assumes the move cannot throw)");
+
  private:
     // Forward-declared so Handle (public section, below) can hold Node*
     // and Shard*. Full definitions live at the bottom of the class.
@@ -84,9 +94,11 @@ class ShardedLruCache {
         Handle(Handle&& other) noexcept
             : lock_(std::move(other.lock_)),
               shard_(other.shard_),
-              node_(other.node_) {
+              node_(other.node_),
+              owner_(other.owner_) {
             other.shard_ = nullptr;
             other.node_ = nullptr;
+            other.owner_ = nullptr;
         }
 
         Handle& operator=(Handle&& other) noexcept {
@@ -94,8 +106,10 @@ class ShardedLruCache {
                 lock_ = std::move(other.lock_);
                 shard_ = other.shard_;
                 node_ = other.node_;
+                owner_ = other.owner_;
                 other.shard_ = nullptr;
                 other.node_ = nullptr;
+                other.owner_ = nullptr;
             }
             return *this;
         }
@@ -131,12 +145,19 @@ class ShardedLruCache {
      private:
         friend class ShardedLruCache;
 
-        Handle(std::unique_lock<std::mutex> lk, Shard* s, Node* n) noexcept
-            : lock_(std::move(lk)), shard_(s), node_(n) {}
+        Handle(std::unique_lock<std::mutex> lk, Shard* s, Node* n,
+               const void* owner) noexcept
+            : lock_(std::move(lk)), shard_(s), node_(n), owner_(owner) {}
 
         std::unique_lock<std::mutex> lock_;
         Shard* shard_ = nullptr;
         Node* node_ = nullptr;
+        // Pointer to the owning ShardedLruCache (as opaque token).
+        // Touch(Handle&) asserts ownership via equality compare to catch
+        // cross-cache Handle misuse. Equality on arbitrary pointers is
+        // well-defined; the earlier relational compare against the
+        // shards_ array bounds was UB across allocations.
+        const void* owner_ = nullptr;
     };
 
     // --- Hot-path operations ---
@@ -148,11 +169,21 @@ class ShardedLruCache {
         if (it == s.index.end()) {
             return Handle{};
         }
-        return Handle(std::move(lk), &s, it->second.get());
+        return Handle(std::move(lk), &s, it->second.get(), this);
     }
 
     void Touch(Handle& handle) noexcept {
         if (!handle) return;
+        // Debug-only guard: passing a Handle from cache A into cache B's
+        // Touch is silent UAF the moment A is destroyed. Equality on
+        // arbitrary pointers is well-defined (whereas the prior
+        // relational compare on shards_-array bounds was UB across
+        // allocations — comparing pointers from different objects with
+        // < / > / <= / >= is undefined per C++ spec). The owner_ field
+        // is set at Handle construction by the constructing cache, so
+        // an A-owned Handle passed into B's Touch fails this check.
+        assert(handle.owner_ == static_cast<const void*>(this) &&
+               "Touch(): Handle does not belong to this cache");
         handle.shard_->Promote(handle.node_);
     }
 
@@ -165,7 +196,7 @@ class ShardedLruCache {
         }
         Node* n = it->second.get();
         s.Promote(n);
-        return Handle(std::move(lk), &s, n);
+        return Handle(std::move(lk), &s, n, this);
     }
 
     // Look up; on miss, call factory() to construct the value, evict from
@@ -184,7 +215,7 @@ class ShardedLruCache {
         if (it != s.index.end()) {
             Node* n = it->second.get();
             s.Promote(n);
-            return Handle(std::move(lk), &s, n);
+            return Handle(std::move(lk), &s, n, this);
         }
         // Miss path: construct value first. If factory throws, the lock
         // releases on unwind and the cache is left untouched.
@@ -195,11 +226,19 @@ class ShardedLruCache {
         s.index.emplace(key, std::move(new_node));
         s.PushFront(raw);
         ++s.size;
-        return Handle(std::move(lk), &s, raw);
+        return Handle(std::move(lk), &s, raw, this);
     }
 
     // Upsert. On existing key: replace value, promote. On miss: evict-while-
     // over-cap, then insert at MRU.
+    //
+    // Exception semantics (mirrors FindOrCreate):
+    //   - On the miss path, `EvictWhileOverCap` may evict tail entries
+    //     BEFORE `index.emplace` / `make_unique<Node>`. If those subsequent
+    //     allocations throw bad_alloc, the already-evicted entries are
+    //     NOT rolled back. The cache's invariants (size, LRU order,
+    //     index ↔ list correspondence) remain consistent; the caller
+    //     sees fewer entries than before.
     void Insert(const Key& key, Value value) {
         Shard& s = shards_[ShardIndexFor(key)];
         std::lock_guard<std::mutex> lk(s.mu);
