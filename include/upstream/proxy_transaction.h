@@ -705,7 +705,7 @@ private:
     // callback corrupts the parser state and produces spurious protocol errors.
     // Cleared and dispatched in OnUpstreamData after Parse() returns.
     bool grpc_trailer_retry_pending_ = false;
-    // Encoded pushback: kPushbackTerminalSentinel, a non-negative delay in ms,
+    // Encoded pushback: PUSHBACK_TERMINAL_SENTINEL, a non-negative delay in ms,
     // or empty (Absent — use policy jitter). Mirrors the explicit_pushback_ms
     // parameter of MaybeRetry.
     std::optional<int> grpc_trailer_retry_pushback_ms_;
@@ -821,7 +821,7 @@ private:
     // `explicit_pushback_ms` overrides the computed jittered backoff:
     // `std::nullopt` keeps the existing exponential schedule, a
     // non-negative value picks that exact delay, and the sentinel
-    // `RetryPolicy::kPushbackTerminalSentinel` forces the can-retry
+    // `RetryPolicy::PUSHBACK_TERMINAL_SENTINEL` forces the can-retry
     // gate to false (gRFC A6 "do not retry") and routes through the
     // GRPC_UNAVAILABLE denial branch.
     bool MaybeRetry(RetryPolicy::RetryCondition condition,
@@ -1020,14 +1020,17 @@ private:
     void EmitGrpcTrailersOrAbort(int grpc_status,
                                  const std::string& grpc_message);
 
-    // Total upstream response body bytes observed across both BUFFERED
-    // and STREAMING relay modes. Used by IsTrailersOnlyResponseShape()
-    // to gate the gRPC trailer-status retry hook — once any body byte
-    // has been forwarded downstream a retry would double-deliver.
-    // Incremented in OnBodyChunk BEFORE the relay-mode branch so both
-    // modes share the counter. Reset in Cleanup alongside the other
-    // per-attempt fields.
-    int64_t body_bytes_seen_ = 0;
+    // True once any upstream response body byte has been observed
+    // across BUFFERED or STREAMING relay modes. Used by
+    // IsTrailersOnlyResponseShape() to gate the gRPC trailer-status
+    // retry hook — once any body byte has been forwarded downstream a
+    // retry would double-deliver. Flipped in OnBodyChunk on the first
+    // non-empty chunk (only for gRPC requests — non-gRPC traffic pays
+    // no per-chunk overhead). Reset in Cleanup alongside the other
+    // per-attempt fields. The only consumer checks `==0` / `!set`, so
+    // a bool carries the same signal as a counter without the
+    // accumulate-into-zero footgun.
+    bool body_bytes_seen_ = false;
 
     // True when the upstream response is a candidate for trailer-status
     // retry — response headers were observed, zero body bytes have been

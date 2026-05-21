@@ -168,7 +168,7 @@ Both the inbound SERVER span and per-attempt CLIENT span carry:
 | `rpc.grpc.method` | string | Method component: `"MethodName"` |
 | `rpc.response.status_code` | string | gRPC status name: `"OK"`, `"UNAVAILABLE"`, `"DEADLINE_EXCEEDED"`, … |
 | `rpc.grpc.status_code` | int | Numeric gRPC status: 0, 14, 4, … |
-| `error.type` | string | Lowercase status name on non-OK: `"unavailable"`, `"deadline_exceeded"`, … (overwrites the HTTP-level `error.type` — the gRPC outcome is more meaningful on gRPC routes where wire status is always 200) |
+| `error.type` | string | Canonical status name on non-OK (uppercase per OTel RPC semconv): `"UNAVAILABLE"`, `"DEADLINE_EXCEEDED"`, … (overwrites the HTTP-level `error.type` — the gRPC outcome is more meaningful on gRPC routes where wire status is always 200) |
 
 `rpc.method` is absent when the `:path` was not a valid `/Service/Method` form (classifier did not populate it).
 `rpc.response.status_code` and related fields are absent when the gateway terminates the request before receiving any upstream response (connect failure, deadline expiry pre-headers).
@@ -177,10 +177,10 @@ Both the inbound SERVER span and per-attempt CLIENT span carry:
 
 | Metric | Instrument | Labels | Emitted by |
 |--------|-----------|--------|-----------|
-| `rpc.server.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code` | `ObservabilityManager` at finalize (once per logical request) |
-| `rpc.client.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code` | `FinalizeAttemptSpan` (once per retry attempt) |
+| `rpc.server.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` (conditional, non-OK only) | `ObservabilityManager` at finalize (once per logical request) |
+| `rpc.client.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` (conditional, non-OK only) | `FinalizeAttemptSpan` (once per retry attempt) |
 
-`rpc.method` label cardinality is capped at 100 values; overflow rewrites to `__missing__` (when the status was not observed) or `__overflow__` (cardinality cap). The HTTP instrument `http.client.request.duration` continues to emit alongside `rpc.client.call.duration` so existing HTTP dashboards keep working.
+`error.type` is emitted as a conditional label per the OTel RPC metrics semconv — present only when the call ends with a non-OK gRPC status. Value matches `rpc.response.status_code` (canonical uppercase status name). `rpc.method` label cardinality is capped at 100 values; overflow rewrites to `__missing__` (when the status was not observed) or `__overflow__` (cardinality cap). The HTTP instrument `http.client.request.duration` continues to emit alongside `rpc.client.call.duration` so existing HTTP dashboards keep working.
 
 ## Circuit breaker classification
 

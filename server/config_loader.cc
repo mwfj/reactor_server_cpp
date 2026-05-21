@@ -3137,6 +3137,22 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
                     "to \"always\" for full coverage.",
                     idx, u.name, u.proxy.buffering);
             }
+            if (u.proxy.retry.retry_on_grpc_unavailable &&
+                u.proxy.protocol == "grpc" &&
+                u.request_mode == http::RouteRequestMode::Streaming) {
+                logging::Get()->warn(
+                    "{} ('{}'): proxy.retry.retry_on_grpc_unavailable=true "
+                    "with request_mode=\"streaming\" — the streaming "
+                    "request mode forwards body bytes to the upstream "
+                    "without buffering, so a unary gRPC retry cannot "
+                    "replay the request body once it's been consumed. "
+                    "Retries will be denied at the streaming-source-"
+                    "consumed / body-on-wire / non-idempotent-HEADERS-"
+                    "queued guards in MaybeRetry. Set request_mode to "
+                    "\"buffered\" so the body is replayable across "
+                    "retry attempts.",
+                    idx, u.name);
+            }
             if (u.proxy.h10_streaming != "close" &&
                 u.proxy.h10_streaming != "buffer") {
                 throw std::invalid_argument(

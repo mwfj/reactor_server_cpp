@@ -264,7 +264,7 @@ std::optional<int> EncodePushbackForMaybeRetry(
     const GRPC_NAMESPACE::ParseGrpcRetryPushbackResult& pushback) noexcept {
     switch (pushback.state) {
         case GRPC_NAMESPACE::ParseGrpcRetryPushbackResult::State::Terminal:
-            return RetryPolicy::kPushbackTerminalSentinel;
+            return RetryPolicy::PUSHBACK_TERMINAL_SENTINEL;
         case GRPC_NAMESPACE::ParseGrpcRetryPushbackResult::State::Delay:
             return pushback.delay_ms;
         case GRPC_NAMESPACE::ParseGrpcRetryPushbackResult::State::Absent:
@@ -2236,16 +2236,11 @@ void ProxyTransaction::OnUpstreamData(
         return;
     }
 
-    // Deferred gRPC trailer-status retry: MaybeTriggerGrpcTrailerStatusRetry
-    // (called from OnTrailers inside on_message_complete) set this flag instead
-    // of calling MaybeRetry directly. MaybeRetry → Cleanup →
-    // ResetForRetryAttempt → codec_->Reset() → llhttp_init() must NOT run
-    // from inside an llhttp callback. Dispatch now that Parse() has returned.
+    // Deferred gRPC trailer-status retry — dispatch now that the
+    // outer llhttp Parse() has returned (calling llhttp_init from
+    // inside an llhttp callback corrupts parser state).
     if (grpc_trailer_retry_pending_) {
         grpc_trailer_retry_pending_ = false;
-        // `std::move` on std::optional<int> would be a misleading
-        // no-op (int is trivially-copyable, so move = copy and the
-        // source remains engaged); plain copy + reset is clearer.
         const auto pushback = grpc_trailer_retry_pushback_ms_;
         grpc_trailer_retry_pushback_ms_.reset();
         if (!MaybeRetry(RetryPolicy::RetryCondition::GRPC_UNAVAILABLE,
@@ -2449,11 +2444,15 @@ bool ProxyTransaction::OnBodyChunk(const char* data, size_t len) {
     }
     RefreshStreamIdleTimer();
 
-    // Count body bytes regardless of relay mode. Powers
-    // IsTrailersOnlyResponseShape()'s gate on the gRPC trailer-status
-    // retry path — once we have observed any body byte the upstream
-    // response is no longer a Trailers-Only candidate.
-    body_bytes_seen_ += static_cast<int64_t>(len);
+    // Flip the body-bytes-seen flag on first non-empty chunk for gRPC
+    // requests only. Powers IsTrailersOnlyResponseShape()'s gate on
+    // the gRPC trailer-status retry path — once we have observed any
+    // body byte the upstream response is no longer a Trailers-Only
+    // candidate. Gated on is_grpc_ so non-gRPC traffic pays zero
+    // per-chunk overhead.
+    if (is_grpc_ && len > 0) {
+        body_bytes_seen_ = true;
+    }
 
     if (relay_mode_ == RelayMode::BUFFERED) {
         if (response_body_.size() >= UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE ||
@@ -2550,22 +2549,14 @@ void ProxyTransaction::OnTrailers(
 
 void ProxyTransaction::OnComplete() {
     if (cancelled_ || IsKilledForShutdown()) return;
-    // Deferred gRPC trailer-status retry: MaybeTriggerGrpcTrailerStatusRetry
-    // set grpc_trailer_retry_pending_ instead of calling MaybeRetry directly
-    // (to avoid calling codec_->Reset() / llhttp_init from inside the llhttp
-    // on_message_complete callback). OnUpstreamData dispatches MaybeRetry after
-    // Parse() returns. Skip body_complete_ assignment so that OnUpstreamData
-    // takes the grpc_trailer_retry_pending_ branch, not the body_complete_ one.
+    // Skip body_complete_ when the H1 deferred-retry flag is set so
+    // OnUpstreamData takes the retry branch (not the completion one).
     if (grpc_trailer_retry_pending_) return;
     body_complete_ = true;
-    // H2 streams have no per-byte parser loop, so there is no equivalent
-    // of the H1 OnUpstreamData path that checks `if (body_complete_)
-    // OnResponseComplete()` after each parse. Drive the same delivery
-    // flow here for the H2 path.
+    // H2 has no H1-style per-byte parser loop, so drive completion
+    // inline. Skip if OnHeaders already scheduled a synchronous retry
+    // to avoid double-firing.
     if (h2_path_) {
-        // Skip if a synchronous retry was already scheduled from
-        // OnHeaders — would double-fire OnResponseComplete and race
-        // with the in-flight retry.
         if (retry_from_headers_pending_) return;
         OnResponseComplete();
     }
@@ -2967,7 +2958,7 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
     // response verbatim).
     const bool terminal_pushback =
         (explicit_pushback_ms.has_value() &&
-         *explicit_pushback_ms == RetryPolicy::kPushbackTerminalSentinel);
+         *explicit_pushback_ms == RetryPolicy::PUSHBACK_TERMINAL_SENTINEL);
 
     // Streaming-only intent: fire TombstonePreBodyHeadersForRetry_() only
     // if both (a) the streaming preconditions hold AND (b) ShouldRetry
@@ -3559,10 +3550,10 @@ void ProxyTransaction::Cleanup() {
     stream_sender_.SetDrainListener(nullptr);
     paused_parse_bytes_.clear();
 
-    // Reset the per-attempt upstream-body byte counter so a retried
+    // Reset the per-attempt body-bytes-seen flag so a retried
     // attempt's IsTrailersOnlyResponseShape() gate evaluates against
     // the fresh attempt's response, not the prior one.
-    body_bytes_seen_ = 0;
+    body_bytes_seen_ = false;
 
     // Defense-in-depth: clear the H1 deferred-retry flag at the
     // attempt boundary. The flag is also cleared in ResetForRetryAttempt
@@ -5103,7 +5094,7 @@ void ProxyTransaction::LocalAbortAndDeliver(int result_code,
 // retry would double-deliver.
 bool ProxyTransaction::IsTrailersOnlyResponseShape() const {
     return response_headers_seen_ &&
-           body_bytes_seen_ == 0 &&
+           !body_bytes_seen_ &&
            !response_committed_;
 }
 
@@ -5123,50 +5114,45 @@ bool ProxyTransaction::IsTrailersOnlyResponseShape() const {
 // retries are accepted, denied, or off entirely.
 bool ProxyTransaction::MaybeTriggerGrpcTrailerStatusRetry(
     const std::vector<std::pair<std::string, std::string>>& kv) {
-    if (!IsTrailersOnlyResponseShape()) return false;
-
     // attempt_grpc_status_ was populated by ParseGrpcStatusFromKv in
-    // the OnHeaders / OnTrailers caller BEFORE this helper runs, so
-    // we don't need to re-parse `kv` for the status itself. `kv`
-    // stays in the signature for the ParseGrpcRetryPushback call
-    // below — pushback isn't tracked as a per-attempt field.
+    // the OnHeaders / OnTrailers caller BEFORE this helper runs. `kv`
+    // is retained in the signature for ParseGrpcRetryPushback below.
     if (!attempt_grpc_status_.has_value() ||
         *attempt_grpc_status_ != GRPC_NAMESPACE::GrpcStatus::UNAVAILABLE) {
         return false;
     }
 
-    // Report the UNAVAILABLE failure to the breaker BEFORE the retry
-    // decision. Without this, an accepted retry would route through
-    // Cleanup's neutral-release path and the breaker would never see
-    // the failure — a backend repeatedly returning UNAVAILABLE could
-    // consume the retry budget without tripping the breaker. The call
-    // clears admission_generation_, so Cleanup's subsequent
-    // ReleaseBreakerAdmissionNeutral is a no-op for this attempt. The
-    // next attempt's PrepareAttemptAdmission bumps a fresh generation.
+    // Report the UNAVAILABLE failure to the breaker unconditionally —
+    // BEFORE the shape gate AND the retry decision. Decoupling
+    // breaker accounting from retry eligibility ensures a repeatedly-
+    // failing backend still trips the breaker even when the shape
+    // disallows retry (response_committed_=true on streaming relay,
+    // or body bytes already forwarded). The call clears
+    // admission_generation_, so Cleanup's subsequent
+    // ReleaseBreakerAdmissionNeutral / OnResponseComplete's
+    // RESULT_SUCCESS reporting both become no-ops for this attempt.
     ReportBreakerOutcome(BREAKER_OUTCOME_RESPONSE_5XX_SENTINEL);
+
+    // Retry eligibility: only Trailers-Only shapes (zero body bytes
+    // forwarded, no commit) can safely replay without double-delivering.
+    if (!IsTrailersOnlyResponseShape()) return false;
 
     // gRFC A6 pushback tristate routed through `MaybeRetry` (or its
     // deferred-dispatch sibling).
     const auto pushback = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
     const auto encoded = EncodePushbackForMaybeRetry(pushback);
 
-    // H2 path: OnTrailers fires from the H2 codec's frame-callback chain,
-    // NOT inside llhttp. Calling MaybeRetry directly is safe.
+    // H2 path: OnTrailers fires from a frame callback, not llhttp —
+    // MaybeRetry can run inline.
     if (h2_path_) {
         return MaybeRetry(RetryPolicy::RetryCondition::GRPC_UNAVAILABLE,
                           encoded);
     }
 
-    // H1 path: MaybeRetry → Cleanup → ResetForRetryAttempt →
-    // codec_->Reset() → llhttp_init() on the H1 parser. Invoking that
-    // from inside an llhttp callback (on_message_complete, which calls
-    // OnTrailers) corrupts the parser's internal state — fields like
-    // parser->data and parser->error are zeroed mid-callback, and
-    // response_.status_code falls to 0, so the outer on_message_complete
-    // then skips OnComplete(). Defer instead; OnUpstreamData dispatches
-    // the queued MaybeRetry after codec_->Parse() returns. Debug-level
-    // trace lets operators investigating retry cadence anomalies
-    // correlate the deferred path against their wire captures.
+    // H1 path: defer because MaybeRetry's Cleanup → codec_->Reset()
+    // calls llhttp_init from inside on_message_complete, corrupting
+    // parser state. OnUpstreamData runs MaybeRetry after Parse()
+    // returns.
     grpc_trailer_retry_pushback_ms_ = encoded;
     grpc_trailer_retry_pending_ = true;
     logging::Get()->debug(

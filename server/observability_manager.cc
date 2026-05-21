@@ -545,12 +545,10 @@ void ObservabilityManager::OnFinalizeWinner(
             std::chrono::steady_clock::now() - snap.start_steady;
         const double duration_s =
             std::chrono::duration<double>(duration_ns).count();
-        // Log loudly when the snapshot's grpc_response_status is empty:
-        // every synthesis path on a gRPC route is contracted to populate
-        // it BEFORE delivery, so a missing value here is a code bug
-        // worth surfacing. The shared label builder still emits the
-        // `__missing__` sentinel so the bucket stays distinct from a
-        // real UNKNOWN response.
+        // Empty grpc_response_status at SERVER finalize indicates a
+        // synthesis bug — every gRPC delivery path is contracted to
+        // populate it. Log + emit `__missing__` so dashboards stay
+        // distinct from a real UNKNOWN response.
         if (!snap.grpc_response_status().has_value()) {
             logging::Get()->error(
                 "grpc obs: snapshot.grpc_response_status is empty at "
