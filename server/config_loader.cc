@@ -3114,6 +3114,29 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
                     "(current value: \"{}\")",
                     idx, u.name, u.proxy.protocol);
             }
+            // `retry_on_grpc_unavailable` + default (auto) buffering
+            // can miss the OnTrailers defensive retry path: streaming
+            // relay commits response headers eagerly on HEADERS, which
+            // sets response_committed_=true; by the time TRAILERS
+            // arrive carrying grpc-status=14, IsTrailersOnlyResponseShape
+            // returns false and the helper short-circuits. The primary
+            // OnHeaders path (HEADERS+END_STREAM Trailers-Only) is
+            // unaffected because framing=NO_BODY responses bypass the
+            // streaming commit. Operators wanting full coverage of
+            // both shapes should explicitly set proxy.buffering=always.
+            if (u.proxy.retry.retry_on_grpc_unavailable &&
+                u.proxy.protocol == "grpc" &&
+                u.proxy.buffering != "always") {
+                logging::Get()->warn(
+                    "{} ('{}'): proxy.retry.retry_on_grpc_unavailable=true "
+                    "with proxy.buffering=\"{}\" (not \"always\") — "
+                    "trailer-status retry will catch HEADERS+END_STREAM "
+                    "Trailers-Only responses but may miss "
+                    "HEADERS-then-TRAILERS shapes once the streaming "
+                    "relay commits headers downstream. Set buffering "
+                    "to \"always\" for full coverage.",
+                    idx, u.name, u.proxy.buffering);
+            }
             if (u.proxy.h10_streaming != "close" &&
                 u.proxy.h10_streaming != "buffer") {
                 throw std::invalid_argument(

@@ -22,10 +22,11 @@ namespace OBSERVABILITY_NAMESPACE {
 // Stamp identity attrs (`rpc.system.name` canonical + legacy
 // `rpc.system`, fully-qualified `rpc.method`, project-local
 // `rpc.service` and `rpc.grpc.method`) onto the span from the
-// snapshot's gRPC accessors. Conditional sets skip empty
-// snapshot values so a partially-classified request (defensive — should
-// not normally occur on `is_grpc=true`) doesn't pollute attributes with
-// empty strings.
+// snapshot's gRPC accessors. The identity is request-scoped (does not
+// vary per attempt) so reading from the snapshot is always correct.
+// Conditional sets skip empty snapshot values so a partially-classified
+// request (defensive — should not normally occur on `is_grpc=true`)
+// doesn't pollute attributes with empty strings.
 inline void StampGrpcSpanIdentityAttrs(Span& span,
                                        const ObservabilitySnapshot& snap) {
     span.SetAttribute(std::string(SEMCONV_NAMESPACE::kRpcSystemName),
@@ -46,54 +47,82 @@ inline void StampGrpcSpanIdentityAttrs(Span& span,
     }
 }
 
-// Stamp response-side attrs (`rpc.response.status_code` string,
-// project-local `rpc.grpc.status_code` numeric, and `error.type`
-// lowercase identifier on non-OK). Returns true when a status was
-// present on the snapshot; callers may layer additional behaviour
-// (e.g. SetStatus(ERROR, ...)) on a true return + non-OK status.
-// Returns false when the snapshot's grpc_response_status is nullopt;
-// callers decide whether that's a code-bug to log (SERVER-finalize) or
-// a normal pre-headers transport failure (CLIENT-finalize).
+// Stamp response-side attrs from the supplied status. Callers pass the
+// SERVER snapshot's grpc_response_status (final delivered status) for
+// the SERVER span, and the per-attempt local attempt_grpc_status_ for
+// each CLIENT span — the latter prevents a stale prior-attempt status
+// from leaking onto a fresh attempt's CLIENT span that failed before
+// receiving a gRPC response.
+//
+// `error.type` uses the canonical uppercase status name per OTel RPC
+// semconv ("UNAVAILABLE", "DEADLINE_EXCEEDED"). Returns true when a
+// status was supplied; callers may layer additional behaviour (e.g.
+// SetStatus(ERROR, ...)) on a true return + non-OK status. Returns
+// false when `grpc_status_opt` is nullopt; callers decide whether
+// that's a code-bug to log (SERVER finalize) or a normal pre-headers
+// transport failure (CLIENT finalize).
 inline bool StampGrpcSpanResponseAttrs(Span& span,
-                                       const ObservabilitySnapshot& snap) {
-    const auto grpc_status_opt = snap.grpc_response_status();
+                                       std::optional<int> grpc_status_opt) {
     if (!grpc_status_opt.has_value()) return false;
     const int code = *grpc_status_opt;
+    const std::string name(GRPC_NAMESPACE::GrpcStatusName(code));
     span.SetAttribute(std::string(SEMCONV_NAMESPACE::kRpcResponseStatusCode),
-                      AttrValue(std::string(GRPC_NAMESPACE::GrpcStatusName(code))));
+                      AttrValue(name));
     span.SetAttribute(std::string(SEMCONV_NAMESPACE::kRpcGrpcStatusCode),
                       AttrValue(static_cast<int64_t>(code)));
     if (code != GRPC_NAMESPACE::GrpcStatus::OK) {
+        // Per OTel RPC semconv: when the response status code indicates
+        // an error, `error.type` is set to the canonical status name
+        // (uppercase). The HTTP-derived `error.type` set earlier (if
+        // any) is intentionally overwritten because a non-OK gRPC
+        // status can ride on HTTP 200 — the gRPC outcome is the more
+        // meaningful failure signal.
         span.SetAttribute(std::string(SEMCONV_NAMESPACE::kErrorType),
-                          AttrValue(std::string(
-                              GRPC_NAMESPACE::GrpcStatusErrorType(code))));
+                          AttrValue(name));
     }
     return true;
 }
 
-// Build the canonical 3-label vector for `rpc.server.call.duration` and
-// `rpc.client.call.duration` histogram observations. When the snapshot
-// has no grpc_response_status, falls back to `kMissingSentinel` so the
-// bucket stays distinct from a legitimate UNKNOWN response. Project-
-// local `rpc.service` is NOT included — would double the per-method
-// cardinality without adding signal (the fully-qualified method
-// already encodes the service).
+// Build the canonical label vector for `rpc.server.call.duration` and
+// `rpc.client.call.duration` histogram observations. Labels:
+//   - `rpc.system.name` = "grpc" (always)
+//   - `rpc.method` = fully-qualified service/method, or `__missing__`
+//     when the snapshot's identity field is empty. The label is
+//     ALWAYS emitted to keep the per-instrument label cardinality
+//     consistent (Prometheus / OTLP backends prefer stable schemas).
+//   - `rpc.response.status_code` = uppercase status name, or
+//     `__missing__` when no status was observed for the call.
+//   - `error.type` = same uppercase status name, ONLY on non-OK. Per
+//     OTel RPC metric semconv this is a conditional label that's
+//     present when (and only when) the call ended with an error.
+// Project-local `rpc.service` is intentionally NOT a metric label —
+// cardinality already encoded in the fully-qualified `rpc.method`.
 inline std::vector<std::pair<std::string, std::string>>
-BuildGrpcDurationLabels(const ObservabilitySnapshot& snap) {
+BuildGrpcDurationLabels(const ObservabilitySnapshot& snap,
+                        std::optional<int> grpc_status_opt) {
     std::vector<std::pair<std::string, std::string>> labels;
-    labels.reserve(3);
+    labels.reserve(4);
     labels.emplace_back(std::string(SEMCONV_NAMESPACE::kRpcSystemName),
                         std::string(SEMCONV_NAMESPACE::kRpcSystemGrpc));
-    if (!snap.grpc_fully_qualified_method().empty()) {
-        labels.emplace_back(std::string(SEMCONV_NAMESPACE::kRpcMethod),
-                            snap.grpc_fully_qualified_method());
-    }
-    const auto grpc_status_opt = snap.grpc_response_status();
     labels.emplace_back(
-        std::string(SEMCONV_NAMESPACE::kRpcResponseStatusCode),
-        grpc_status_opt.has_value()
-            ? std::string(GRPC_NAMESPACE::GrpcStatusName(*grpc_status_opt))
-            : std::string(kMissingSentinel));
+        std::string(SEMCONV_NAMESPACE::kRpcMethod),
+        snap.grpc_fully_qualified_method().empty()
+            ? std::string(kMissingSentinel)
+            : snap.grpc_fully_qualified_method());
+    if (grpc_status_opt.has_value()) {
+        const int code = *grpc_status_opt;
+        const std::string name(GRPC_NAMESPACE::GrpcStatusName(code));
+        labels.emplace_back(
+            std::string(SEMCONV_NAMESPACE::kRpcResponseStatusCode), name);
+        if (code != GRPC_NAMESPACE::GrpcStatus::OK) {
+            labels.emplace_back(
+                std::string(SEMCONV_NAMESPACE::kErrorType), name);
+        }
+    } else {
+        labels.emplace_back(
+            std::string(SEMCONV_NAMESPACE::kRpcResponseStatusCode),
+            std::string(kMissingSentinel));
+    }
     return labels;
 }
 

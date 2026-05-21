@@ -125,12 +125,13 @@ static UpstreamConfig MakeGrpcUpstreamConfig(
     cfg.proxy.forward_trailers        = false;  // gRPC override forces forward
     cfg.proxy.retry.max_retries               = max_retries;
     cfg.proxy.retry.retry_on_grpc_unavailable = retry_on_grpc_unavailable;
-    // gRPC always uses POST (non-idempotent), but UNAVAILABLE trailers
-    // arrive before any body bytes are on the wire — the retry is safe.
-    // Must opt in to non-idempotent replay when retries are configured.
-    if (max_retries > 0 && retry_on_grpc_unavailable) {
-        cfg.proxy.retry.retry_non_idempotent = true;
-    }
+    // No `retry_non_idempotent = true` workaround. gRPC-over-HTTP/2
+    // uses POST at the HTTP layer, but RetryPolicy::ShouldRetry
+    // bypasses the HTTP idempotency gate for the GRPC_UNAVAILABLE
+    // condition — gRFC A6 guarantees UNAVAILABLE means the server did
+    // not process the request, so replay is safe. The route-level
+    // opt-in via retry_on_grpc_unavailable is the explicit operator
+    // acknowledgment that retries are wanted on this gRPC route.
     // Force BUFFERED relay unconditionally for gRPC test routes.
     // MaybeTriggerGrpcTrailerStatusRetry and the breaker report path both
     // gate on IsTrailersOnlyResponseShape(), which requires response_committed_=false.
@@ -2258,6 +2259,111 @@ void TestX3_BreakerCountsGrpcUnavailableAsFailure() {
 }
 
 // ---------------------------------------------------------------------------
+// X4: Accepted retries still feed the breaker. With
+//     retry_on_grpc_unavailable=true and max_retries=1, every attempt
+//     that observes UNAVAILABLE must report to the breaker — including
+//     the attempts whose retry was scheduled (not just denied). A
+//     backend repeatedly returning UNAVAILABLE that consumes retry
+//     budget without tripping the breaker is the bug this guards.
+//
+//     Setup: threshold=2, max_retries=1, every backend hit returns
+//     UNAVAILABLE. One external request fires 2 attempts (original +
+//     1 retry), each reporting UNAVAILABLE → 2 breaker failures →
+//     breaker should open. Subsequent request hits open circuit and
+//     skips the backend entirely.
+// ---------------------------------------------------------------------------
+void TestX4_AcceptedRetryStillFeedsBreaker() {
+    std::cout << "\n[TEST] X4: accepted retry on UNAVAILABLE still feeds breaker..."
+              << std::endl;
+    try {
+        std::atomic<int> backend_hits{0};
+        HttpServer backend(MakeBackendConfig());
+        backend.PostAsync(
+            "/x.Svc/X4",
+            [&backend_hits](
+                const HttpRequest&,
+                HttpRouter::InterimResponseSender,
+                HttpRouter::ResourcePusher,
+                HttpRouter::StreamingResponseSender stream_sender,
+                HttpRouter::AsyncCompletionCallback) {
+                ++backend_hits;
+                HttpResponse head;
+                head.Status(200).Header("content-type", "application/grpc")
+                    .Header("Trailer", "grpc-status");
+                if (stream_sender.SendHeaders(head) < 0) return;
+                (void)stream_sender.End({{"grpc-status", "14"}});
+            });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        ServerConfig gw_cfg = MakeObsTestConfig();
+        auto upstream_cfg = MakeGrpcUpstreamConfig(
+            "127.0.0.1", backend_runner.GetPort(),
+            "/x.Svc/X4",
+            /*max_retries=*/1,
+            /*retry_on_grpc_unavailable=*/true);
+        upstream_cfg.circuit_breaker.enabled                       = true;
+        upstream_cfg.circuit_breaker.consecutive_failure_threshold = 2;
+        upstream_cfg.circuit_breaker.base_open_duration_ms         = 5000;
+        gw_cfg.upstreams.push_back(upstream_cfg);
+        HttpServer gw(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gw);
+
+        bool pass = true;
+        std::string err;
+
+        {
+            TrailerAwareHttp2Client client;
+            if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
+                pass = false; err = "connect failed";
+            } else {
+                // Send 2 external requests. With max_retries=1 and every
+                // backend response returning UNAVAILABLE, request 1
+                // consumes 2 backend hits (1 attempt + 1 retry) and
+                // produces 2 breaker failures → breaker opens. Request 2
+                // hits the open circuit and gets the synthesized
+                // Trailers-Only UNAVAILABLE WITHOUT touching the backend.
+                for (int i = 0; i < 2; ++i) {
+                    auto resp = client.SendRequest(
+                        "POST", "/x.Svc/X4", "",
+                        {{"content-type", "application/grpc"}, {"te", "trailers"}});
+                    if (resp.error) {
+                        pass = false;
+                        err += "req[" + std::to_string(i) + "] error; ";
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+            client.Disconnect();
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+        const int actual_hits = backend_hits.load();
+        // Request 1 → 2 backend hits (original + 1 retry, both UNAVAILABLE).
+        // Both attempts report UNAVAILABLE to the breaker, hitting the
+        // threshold of 2 → breaker opens.
+        // Request 2 → 0 backend hits (circuit open at admission).
+        // Expected total: 2.
+        if (actual_hits != 2) {
+            pass = false;
+            err += "backend_hits=" + std::to_string(actual_hits) +
+                   " (expected 2 — req1 consumes 2 backend hits via "
+                   "retry; req2 hits open circuit without touching "
+                   "backend, proving the accepted retry's UNAVAILABLE "
+                   "still fed the breaker); ";
+        }
+
+        TestFramework::RecordTest(
+            "gRPC obs X4: accepted retry on UNAVAILABLE still feeds breaker",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "gRPC obs X4: accepted retry on UNAVAILABLE still feeds breaker",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 inline void RunAllTests() {
@@ -2296,6 +2402,7 @@ inline void RunAllTests() {
     TestX1_OtelRpcSystemNamePresent();
     TestX2_OtelRpcSystemLegacyDualEmit();
     TestX3_BreakerCountsGrpcUnavailableAsFailure();
+    TestX4_AcceptedRetryStillFeedsBreaker();
 }
 
 }  // namespace GrpcObsTests

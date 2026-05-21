@@ -212,11 +212,12 @@ Most often this means a path in the gateway delivered a non-Trailers-Only respon
 ### Retry does not fire despite `retry_on_grpc_unavailable: true`
 
 Check that:
-1. `proxy.protocol` is `"grpc"` (not `"auto"`) — the flag is silently ignored on non-gRPC routes.
+1. `proxy.protocol` is `"grpc"` (not `"auto"`) — the flag is silently ignored on non-gRPC routes (a warn is logged at config load).
 2. `proxy.retry.max_retries` ≥ 1.
 3. The upstream returned `grpc-status: UNAVAILABLE` in its trailers — other statuses are not retried.
-4. The retry budget is not exhausted (`retry.max_retries_per_second` / `retry.max_concurrent_retries` limits).
+4. The host-level retry budget is not exhausted — see [circuit_breaker.md](circuit_breaker.md) for `circuit_breaker.retry_budget_percent` / `circuit_breaker.retry_budget_min_concurrency`, the per-host cap that bounds in-flight retries against non-retry traffic.
 5. The upstream did not include `grpc-retry-pushback-ms` with a negative value (Terminal pushback = "do not retry").
+6. The response shape is Trailers-Only (HEADERS+END_STREAM with `grpc-status` in headers) OR `proxy.buffering=always` is set — with the default `buffering=auto`, streaming relay commits response headers eagerly on HEADERS, which blocks the OnTrailers defensive retry path for HEADERS-then-TRAILERS shapes. A warn is logged at config load if this combination is detected.
 
 ### `rpc.response.status_code` shows `__missing__` in dashboards
 

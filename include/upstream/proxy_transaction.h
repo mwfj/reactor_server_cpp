@@ -709,6 +709,17 @@ private:
     // or empty (Absent — use policy jitter). Mirrors the explicit_pushback_ms
     // parameter of MaybeRetry.
     std::optional<int> grpc_trailer_retry_pushback_ms_;
+    // Per-attempt gRPC response status, populated by OnHeaders /
+    // OnTrailers when the peer emits a `grpc-status`. Distinct from the
+    // observability snapshot's request-scoped grpc_response_status_
+    // (which carries the FINAL response delivered to the client and is
+    // overwritten by every synthesis path) — this attempt-local field
+    // is the source-of-truth for the per-attempt CLIENT-span finalize
+    // (rpc.response.status_code / rpc.grpc.status_code attributes +
+    // rpc.client.call.duration histogram labels), so a retried attempt
+    // that fails pre-response doesn't inherit the previous attempt's
+    // grpc-status. Reset in ResetForRetryAttempt.
+    std::optional<int> attempt_grpc_status_;
     UPSTREAM_CALLBACKS_NAMESPACE::UpstreamResponseHead response_head_;
     std::vector<std::pair<std::string, std::string>> response_trailers_;
     std::string response_body_;
@@ -1022,6 +1033,19 @@ private:
     // retry — response headers were observed, zero body bytes have been
     // forwarded downstream, and the response is not yet committed.
     bool IsTrailersOnlyResponseShape() const;
+
+    // Parse `grpc-status` from `kv` (a HEADERS or TRAILERS vector) and
+    // publish the result to BOTH the per-attempt local
+    // (attempt_grpc_status_; source-of-truth for the per-attempt
+    // CLIENT-span finalize) AND the request-scoped observability
+    // snapshot (source-of-truth for the SERVER-span finalize). Called
+    // from OnHeaders and OnTrailers when `is_grpc_` is true. No-ops on
+    // malformed / absent / out-of-range grpc-status (ParseGrpcStatusFromKv
+    // handles the warn log). The "always publish to both targets
+    // together" invariant lives here so future call sites pick up the
+    // contract automatically.
+    void CaptureGrpcStatusFromKv(
+        const std::vector<std::pair<std::string, std::string>>& kv);
 
     // Decide whether to retry on `grpc-status: UNAVAILABLE` observed in
     // `kv` (either response_head_.headers for Trailers-Only responses or

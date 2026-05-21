@@ -35,18 +35,18 @@
 
 namespace {
 
-// Scan a header / trailer list for the first `grpc-status` entry and
-// publish the parsed value to the snapshot. Shared by OnHeaders (peer
-// emits grpc-status in the initial HEADERS frame on Trailers-Only
-// responses) and OnTrailers (the common DATA-then-trailers shape). Both
-// sites are dispatcher-thread-only; the snapshot setter is a single
-// store. When BOTH fire on the same response (a Trailers-Only-style
-// header AND a trailing grpc-status — anomalous but observed on some
-// upstreams), OnTrailers wins by call order, matching how normal gRPC
-// clients parse the response.
-void ExtractGrpcStatusToSnapshot(
-    const std::vector<std::pair<std::string, std::string>>& headers,
-    OBSERVABILITY_NAMESPACE::ObservabilitySnapshot& snap) {
+// Scan a header / trailer list for the first `grpc-status` entry,
+// validate it against the canonical 0..16 range, and return the parsed
+// value. Returns nullopt when no `grpc-status` is present or the value
+// is malformed / out-of-range (with a warn log). Shared by OnHeaders
+// (peer emits grpc-status in the initial HEADERS frame on Trailers-
+// Only responses) and OnTrailers (the common DATA-then-trailers
+// shape). The caller stores the result on both the per-attempt local
+// field (so retried attempts don't inherit a prior attempt's stale
+// status on the CLIENT span) and the request-scoped observability
+// snapshot (read by the SERVER finalize site).
+std::optional<int> ParseGrpcStatusFromKv(
+    const std::vector<std::pair<std::string, std::string>>& headers) {
     for (const auto& [k, v] : headers) {
         if (k != "grpc-status") continue;
         // from_chars rejects trailing junk and signed-overflow without
@@ -58,22 +58,22 @@ void ExtractGrpcStatusToSnapshot(
         const auto fc = std::from_chars(first, last, parsed);
         if (fc.ec != std::errc{} || fc.ptr != last) {
             logging::Get()->warn(
-                "ExtractGrpcStatusToSnapshot: malformed grpc-status value '{}' "
-                "— dropping (snapshot unchanged)", v);
-            return;
+                "ParseGrpcStatusFromKv: malformed grpc-status value '{}' "
+                "— dropping", v);
+            return std::nullopt;
         }
         if (parsed < GRPC_NAMESPACE::GrpcStatus::OK ||
             parsed > GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED) {
             logging::Get()->warn(
-                "ExtractGrpcStatusToSnapshot: out-of-range grpc-status {} "
+                "ParseGrpcStatusFromKv: out-of-range grpc-status {} "
                 "(allowed range {}..{}) — dropping", parsed,
                 GRPC_NAMESPACE::GrpcStatus::OK,
                 GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED);
-            return;
+            return std::nullopt;
         }
-        snap.set_grpc_response_status(parsed);
-        return;
+        return parsed;
     }
+    return std::nullopt;
 }
 
 std::string LowerCopy(std::string value) {
@@ -431,13 +431,26 @@ void ProxyTransaction::AttachObservabilitySnapshot(
     obs_snapshot_ = std::move(snap);
 }
 
+void ProxyTransaction::CaptureGrpcStatusFromKv(
+        const std::vector<std::pair<std::string, std::string>>& kv) {
+    const auto parsed = ParseGrpcStatusFromKv(kv);
+    if (!parsed.has_value()) return;
+    attempt_grpc_status_ = parsed;
+    if (obs_snapshot_) {
+        obs_snapshot_->set_grpc_response_status(*parsed);
+    }
+}
+
 bool ProxyTransaction::HandleGrpcUnavailableDenial(const char* reason) {
+    // Log + return false to signal "caller forwards the upstream's
+    // verbatim Trailers-Only UNAVAILABLE response". Breaker reporting
+    // is owned by MaybeTriggerGrpcTrailerStatusRetry (fires unconditionally
+    // for every UNAVAILABLE — accepted or denied).
     logging::Get()->info(
         "ProxyTransaction gRPC trailer-status retry denied "
         "client_fd={} service={} attempt={} reason={} — "
         "forwarding upstream UNAVAILABLE response verbatim",
         client_fd_, service_name_, attempt_, reason);
-    ReportBreakerOutcome(BREAKER_OUTCOME_RESPONSE_5XX_SENTINEL);
     return false;
 }
 
@@ -561,18 +574,22 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
             // gRPC-only `rpc.client.call.duration` per attempt. Emits
             // alongside the HTTP duration above so existing dashboards
             // keep working while gRPC-aware ones can use the dedicated
-            // series. Pre-headers transport failures (connect failure,
-            // deadline expiry, TLS handshake) land here without a
-            // status; those carry their classification on the CLIENT
-            // span's `error.type` (the shared label builder emits
+            // series. The label builder reads attempt_grpc_status_
+            // (per-attempt source-of-truth), NOT the request-scoped
+            // snapshot — a retried attempt that fails pre-response
+            // must not inherit the prior attempt's grpc-status, and
+            // the snapshot's value reflects the gateway's FINAL
+            // synthesis. Pre-headers transport failures (connect
+            // failure, deadline expiry, TLS handshake) leave
+            // attempt_grpc_status_ unset; the label builder emits
             // `__missing__` for the histogram bucket so it stays
-            // distinct from a real UNKNOWN response).
+            // distinct from a real UNKNOWN response.
             if (is_grpc_ && obs_snapshot_ &&
                 cat.rpc_client_call_duration != nullptr) {
                 cat.rpc_client_call_duration->Record(
                     elapsed,
                     OBSERVABILITY_NAMESPACE::BuildGrpcDurationLabels(
-                        *obs_snapshot_));
+                        *obs_snapshot_, attempt_grpc_status_));
             }
 
             // Matching -1 for the +1 from SetupAttemptObservability.
@@ -638,16 +655,18 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
     // UNAVAILABLE. No `__missing__` branch here — an attempt that
     // ended before status was observed (connect failure, mid-write
     // disconnect) already gets a meaningful `error.type` via the path
-    // above (ErrorTypeForResult mapping).
-    if (is_grpc_ && obs_snapshot_) {
-        if (OBSERVABILITY_NAMESPACE::StampGrpcSpanResponseAttrs(
-                *span, *obs_snapshot_)) {
-            const int code = *obs_snapshot_->grpc_response_status();
-            if (code != GRPC_NAMESPACE::GrpcStatus::OK) {
-                span->SetStatus(
-                    OBSERVABILITY_NAMESPACE::SpanStatusCode::ERROR,
-                    std::string(GRPC_NAMESPACE::GrpcStatusErrorType(code)));
-            }
+    // above (ErrorTypeForResult mapping). Read attempt_grpc_status_
+    // (per-attempt local) rather than the snapshot — the snapshot is
+    // request-scoped and may carry a synthesized status that's
+    // unrelated to THIS attempt.
+    if (is_grpc_ &&
+        OBSERVABILITY_NAMESPACE::StampGrpcSpanResponseAttrs(
+            *span, attempt_grpc_status_)) {
+        const int code = *attempt_grpc_status_;
+        if (code != GRPC_NAMESPACE::GrpcStatus::OK) {
+            span->SetStatus(
+                OBSERVABILITY_NAMESPACE::SpanStatusCode::ERROR,
+                std::string(GRPC_NAMESPACE::GrpcStatusName(code)));
         }
     }
     span->End();
@@ -2224,7 +2243,10 @@ void ProxyTransaction::OnUpstreamData(
     // from inside an llhttp callback. Dispatch now that Parse() has returned.
     if (grpc_trailer_retry_pending_) {
         grpc_trailer_retry_pending_ = false;
-        auto pushback = std::move(grpc_trailer_retry_pushback_ms_);
+        // `std::move` on std::optional<int> would be a misleading
+        // no-op (int is trivially-copyable, so move = copy and the
+        // source remains engaged); plain copy + reset is clearer.
+        const auto pushback = grpc_trailer_retry_pushback_ms_;
         grpc_trailer_retry_pushback_ms_.reset();
         if (!MaybeRetry(RetryPolicy::RetryCondition::GRPC_UNAVAILABLE,
                         pushback)) {
@@ -2274,32 +2296,36 @@ bool ProxyTransaction::OnHeaders(
     response_head_ = head;
 
     // gRPC happy path: upstream emits grpc-status in the initial HEADERS
-    // frame (unusual but valid — Trailers-Only upstream responses use this).
-    if (is_grpc_ && obs_snapshot_) {
-        ExtractGrpcStatusToSnapshot(head.headers, *obs_snapshot_);
+    // frame (unusual but valid — Trailers-Only upstream responses use
+    // this). CaptureGrpcStatusFromKv publishes to both the per-attempt
+    // local AND the request-scoped snapshot.
+    if (is_grpc_) {
+        CaptureGrpcStatusFromKv(head.headers);
     }
 
     // Trailer-status retry hook on the actual Trailers-Only dispatch
-    // path. nghttp2 delivers HEADERS+END_STREAM as
-    // OnHeadersComplete(end_stream=true), so for a Trailers-Only
-    // response grpc-status arrives in head.headers and never reaches
-    // OnTrailers. When the helper schedules a retry it returns true and
-    // we abort the rest of OnHeaders so the upstream's response is not
-    // delivered. On denial the helper returns false and we fall through,
-    // forwarding the upstream's Trailers-Only response verbatim — that
-    // is the GRPC_UNAVAILABLE denial contract: the breaker observes the
-    // failure but the upstream's actionable trailer reaches the client.
-    if (is_grpc_ &&
+    // path. Gated on `h2_path_` because the H1 codec treats OnHeaders
+    // returning false as a parser error (HPE_USER → PARSE_ERROR), which
+    // would convert a retry-scheduling success into a transaction
+    // failure before the deferred dispatch in OnUpstreamData runs.
+    // nghttp2 delivers HEADERS+END_STREAM as OnHeadersComplete with
+    // end_stream=true, so for an H2 Trailers-Only response grpc-status
+    // arrives in head.headers and never reaches OnTrailers. The H1 path
+    // never produces framing==NO_BODY for valid gRPC traffic (response
+    // is always chunked or content-length-bounded); the H1 retry hook
+    // lives in OnTrailers where the return value is void.
+    //
+    // TODO: a successful retry-scheduling path here will produce a
+    // duplicate RST_STREAM warn from the H2 codec (Cleanup already
+    // RST'd the stream during the new attempt's tear-down; the codec's
+    // post-OnHeaders ResetStream then warns about the no-op submit).
+    // Investigate teaching the codec to skip the secondary RST when
+    // the stream is already marked pending_erase_; or demote the warn
+    // at upstream_h2_connection.cc:1216 to debug for already-detached
+    // streams.
+    if (h2_path_ && is_grpc_ &&
         head.framing ==
             UPSTREAM_CALLBACKS_NAMESPACE::UpstreamResponseHead::Framing::NO_BODY) {
-        // TODO: a successful retry-scheduling path here will produce a
-        // duplicate RST_STREAM warn from the H2 codec (Cleanup already
-        // RST'd the stream during the new attempt's tear-down; the
-        // codec's post-OnHeaders ResetStream then warns about the no-op
-        // submit). Investigate teaching the codec to skip the secondary
-        // RST when the stream is already marked pending_erase_; or
-        // demote the warn at upstream_h2_connection.cc:1216 to debug for
-        // already-detached streams.
         if (MaybeTriggerGrpcTrailerStatusRetry(head.headers)) {
             return false;
         }
@@ -2461,12 +2487,13 @@ void ProxyTransaction::OnTrailers(
     const std::vector<std::pair<std::string, std::string>>& trailers) {
     if (cancelled_ || IsKilledForShutdown()) return;
 
-    // gRPC normal-path: upstream emits grpc-status in the trailing HEADERS
-    // frame (the canonical shape for streaming RPCs). Scan unconditionally
-    // before the forward_trailers gate so the snapshot is always populated
+    // gRPC normal-path: upstream emits grpc-status in the trailing
+    // HEADERS frame (the canonical shape for streaming RPCs). Publish
+    // unconditionally — before the forward_trailers gate — so both the
+    // per-attempt local AND the request-scoped snapshot are populated
     // regardless of operator forwarding config.
-    if (is_grpc_ && obs_snapshot_) {
-        ExtractGrpcStatusToSnapshot(trailers, *obs_snapshot_);
+    if (is_grpc_) {
+        CaptureGrpcStatusFromKv(trailers);
     }
 
     // gRPC trailer-status retry hook on the trailer path. Fires for the
@@ -3547,6 +3574,13 @@ void ProxyTransaction::Cleanup() {
     grpc_trailer_retry_pending_ = false;
     grpc_trailer_retry_pushback_ms_.reset();
 
+    // Per-attempt grpc-status; cleared after the FinalizeAttemptSpan
+    // backstop above has had a chance to read it for the CLIENT span.
+    // Symmetric with the other per-attempt fields above; ensures
+    // teardown paths (Cancel-mid-attempt, kill-loop drain) don't
+    // strand a stale value for any future code that reads the field.
+    attempt_grpc_status_.reset();
+
     // Invalidate any in-flight grpc-timeout closure. Same generation-bump
     // pattern as h2_response_timeout_generation_ — Cleanup is the
     // canonical "no further deadline closures should fire" boundary.
@@ -3776,6 +3810,7 @@ void ProxyTransaction::ResetForRetryAttempt() {
     retry_from_headers_pending_ = false;
     grpc_trailer_retry_pending_ = false;
     grpc_trailer_retry_pushback_ms_.reset();
+    attempt_grpc_status_.reset();
     response_head_ = {};
     response_body_.clear();
     response_trailers_.clear();
@@ -5082,38 +5117,36 @@ bool ProxyTransaction::IsTrailersOnlyResponseShape() const {
 // caller (OnHeaders / OnTrailers) MUST stop processing the current
 // response. False means "not applicable" or "retry declined" — the
 // caller falls through and forwards the upstream's actual response
-// verbatim. ReportBreakerOutcome still fires on the declined path via
-// MaybeRetry's GRPC_UNAVAILABLE denial branch so the breaker observes
-// the failure even when retry is off, budget-exhausted, or pushback
-// said terminal.
+// verbatim. The breaker observes the UNAVAILABLE failure
+// unconditionally (via ReportBreakerOutcome below, BEFORE the retry
+// decision) so a streak of UNAVAILABLEs trips the breaker even when
+// retries are accepted, denied, or off entirely.
 bool ProxyTransaction::MaybeTriggerGrpcTrailerStatusRetry(
     const std::vector<std::pair<std::string, std::string>>& kv) {
     if (!IsTrailersOnlyResponseShape()) return false;
 
-    // Find grpc-status. Walks `kv` directly rather than reading the
-    // snapshot — obs_snapshot_ may be null when the request runs
-    // outside the observability middleware. Mirrors the parsing rules
-    // in ExtractGrpcStatusToSnapshot but skips the warn log on
-    // malformed values (the snapshot path already logged when it
-    // populated, and this helper just needs to know whether to retry).
-    int grpc_status = -1;
-    for (const auto& [k, v] : kv) {
-        if (k != "grpc-status") continue;
-        int parsed = 0;
-        const char* first = v.data();
-        const char* last  = v.data() + v.size();
-        const auto fc = std::from_chars(first, last, parsed);
-        if (fc.ec == std::errc{} && fc.ptr == last) {
-            grpc_status = parsed;
-        }
-        break;
+    // attempt_grpc_status_ was populated by ParseGrpcStatusFromKv in
+    // the OnHeaders / OnTrailers caller BEFORE this helper runs, so
+    // we don't need to re-parse `kv` for the status itself. `kv`
+    // stays in the signature for the ParseGrpcRetryPushback call
+    // below — pushback isn't tracked as a per-attempt field.
+    if (!attempt_grpc_status_.has_value() ||
+        *attempt_grpc_status_ != GRPC_NAMESPACE::GrpcStatus::UNAVAILABLE) {
+        return false;
     }
-    if (grpc_status != GRPC_NAMESPACE::GrpcStatus::UNAVAILABLE) return false;
+
+    // Report the UNAVAILABLE failure to the breaker BEFORE the retry
+    // decision. Without this, an accepted retry would route through
+    // Cleanup's neutral-release path and the breaker would never see
+    // the failure — a backend repeatedly returning UNAVAILABLE could
+    // consume the retry budget without tripping the breaker. The call
+    // clears admission_generation_, so Cleanup's subsequent
+    // ReleaseBreakerAdmissionNeutral is a no-op for this attempt. The
+    // next attempt's PrepareAttemptAdmission bumps a fresh generation.
+    ReportBreakerOutcome(BREAKER_OUTCOME_RESPONSE_5XX_SENTINEL);
 
     // gRFC A6 pushback tristate routed through `MaybeRetry` (or its
-    // deferred-dispatch sibling) so the breaker observes the failure
-    // even on Terminal — otherwise a misbehaving upstream sending
-    // repeated UNAVAILABLE + pushback=-1 would never trip the breaker.
+    // deferred-dispatch sibling).
     const auto pushback = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
     const auto encoded = EncodePushbackForMaybeRetry(pushback);
 
