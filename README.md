@@ -1,6 +1,6 @@
 # Reactor Pattern HTTP/WebSocket Server
 
-A C++17 network server and gateway built on the Reactor pattern. It uses non-blocking, edge-triggered I/O (`epoll` on Linux, `kqueue` on macOS) and includes HTTP/1.1, HTTP/2, WebSocket, TLS, upstream proxying, rate limiting, circuit breaking, DNS resolution, and OAuth 2.0 bearer-token validation.
+A C++17 network server and gateway built on the Reactor pattern. It uses non-blocking, edge-triggered I/O (`epoll` on Linux, `kqueue` on macOS) and includes HTTP/1.1, HTTP/2, WebSocket, TLS, upstream proxying, gRPC proxying, rate limiting, circuit breaking, DNS resolution, and OAuth 2.0 bearer-token validation.
 
 ## Features
 
@@ -10,6 +10,7 @@ A C++17 network server and gateway built on the Reactor pattern. It uses non-blo
 - **TLS/SSL** — OpenSSL 3.x integration for downstream server TLS and upstream client TLS
 - **Upstream Proxy** — per-service connection pools with TLS, streaming response relay, retry policy, trailer handling, and header rewriting
 - **HTTP/2 Upstream** — per-upstream opt-in multiplexed H2 client (donated-lease pattern), ALPN-negotiated `auto / always / never` dispatch, two-deadline send-stall + response-timeout model, transport-drain-driven sink dispatch, GOAWAY/PING liveness, live-reloadable session settings
+- **gRPC Proxying** — inbound classifier (HTTP/2 + `application/grpc` content-type, with per-route `proxy.protocol: auto/grpc/rest` override), `grpc-timeout` quad-state parser + dedicated `ArmGrpcDeadline` enforcement, Trailers-Only synthesis for every middleware-reject / proxy-failure / deadline path (`MakeGrpcErrorResponse` + HTTP→gRPC status mapping), `te: trailers` outbound force-fold, distinct `RESULT_GRPC_DEADLINE_EXCEEDED` for circuit-breaker classification, happy-path peer-trailer `grpc-status` snapshot for observability
 - **Rate Limiting** — per-client / per-route token-bucket middleware with LRU eviction, `RateLimit-*` headers, dry-run mode, hot reload
 - **Circuit Breaking** — per-upstream state machines, retry budgets, dry-run mode, wait-queue drain, hot-reloadable breaker tuning
 - **OAuth 2.0 Token Validation** — JWT validation with JWKS/OIDC discovery, multi-issuer policies, outbound identity headers, and RFC 7662 introspection mode
