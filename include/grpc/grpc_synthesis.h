@@ -122,4 +122,11 @@ struct ParseGrpcRetryPushbackResult {
 ParseGrpcRetryPushbackResult ParseGrpcRetryPushback(
     const std::vector<std::pair<std::string, std::string>>& kv) noexcept;
 
+// Lowercase short identifier for a parsed-pushback state. Used by log
+// messages and diagnostics that report which branch of the gRFC A6
+// tristate the caller took. Returns "absent" / "terminal" / "delay" /
+// "unknown" (defensive default).
+std::string_view PushbackStateName(
+    ParseGrpcRetryPushbackResult::State state) noexcept;
+
 }  // namespace GRPC_NAMESPACE

@@ -219,7 +219,8 @@ jobs:
             streaming_request \
             h2_trailer \
             grpc \
-            grpc_proxy ; do
+            grpc_proxy \
+            grpc_obs ; do
             echo "::group::test_runner $suite"
             ./test_runner "$suite"
             echo "::endgroup::"
@@ -308,6 +309,13 @@ jobs:
         # so kqueue vs epoll readiness differences can surface here
         # even though the gRPC helpers themselves are pure logic.
         run: ./test_runner grpc_proxy
+      - name: Test - grpc_obs (gRPC observability + trailer-status retry)
+        # Boots a real HttpServer + backend; exercises OTel rpc.* attribute
+        # emission, trailer-status retry scheduling, pushback honor, circuit
+        # breaker integration, and deferred llhttp-callback dispatch. Socket-
+        # bound; retry timing and trailer-frame delivery are sensitive to
+        # kqueue vs epoll EOF coalescing and scheduler ordering.
+        run: ./test_runner grpc_obs
       - name: Test - obs_e2e (real-socket observability end-to-end)
         # Boots a real HttpServer and verifies SERVER spans / finalize
         # counters / 404 finalize. Socket-bound; the rest of the obs_*

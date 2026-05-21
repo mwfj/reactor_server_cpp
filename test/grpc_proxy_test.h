@@ -54,6 +54,7 @@
 namespace GrpcProxyTests {
 
 using ::H2TrailerTests::TrailerAwareHttp2Client;
+using ::H2TrailerTests::FindTrailer;
 
 static ServerConfig MakeGrpcProxyTestConfig() {
     ServerConfig cfg;
@@ -64,15 +65,7 @@ static ServerConfig MakeGrpcProxyTestConfig() {
     return cfg;
 }
 
-// Find a header / trailer entry by name (already-lowercased input).
-static const std::string* FindKV(
-    const std::vector<std::pair<std::string, std::string>>& kv,
-    const std::string& name) {
-    for (const auto& [k, v] : kv) {
-        if (k == name) return &v;
-    }
-    return nullptr;
-}
+// Note: FindTrailer is reused from h2_trailer_test.h.
 
 // ---------------------------------------------------------------------------
 // G1: Buffered gRPC response with trailers — client receives trailing
@@ -136,14 +129,14 @@ void TestG1_BufferedGrpcResponseEmitsTrailerFrame() {
                 err += "body_size=" + std::to_string(resp.body.size()) + "; ";
             }
             // Trailing HEADERS frame must carry the grpc-status pair
-            auto* gs = FindKV(resp.trailers, "grpc-status");
+            auto* gs = FindTrailer(resp.trailers, "grpc-status");
             if (!gs || *gs != "0") {
                 pass = false;
                 err += "grpc-status trailer ";
                 err += (gs ? std::string("='") + *gs + "'" : std::string("missing"));
                 err += "; ";
             }
-            auto* gm = FindKV(resp.trailers, "grpc-message");
+            auto* gm = FindTrailer(resp.trailers, "grpc-message");
             if (!gm || *gm != "OK") {
                 pass = false;
                 err += "grpc-message trailer ";
@@ -214,7 +207,7 @@ void TestG2_NotFoundOnGrpcRouteIsTrailersOnly() {
             // and the post-END_STREAM trailers into separate vectors.
             // For Trailers-Only (single HEADERS+END_STREAM frame), the
             // grpc-status ends up in `resp.headers`.
-            auto* gs = FindKV(resp.headers, "grpc-status");
+            auto* gs = FindTrailer(resp.headers, "grpc-status");
             if (!gs) {
                 pass = false;
                 err += "grpc-status header missing on Trailers-Only; ";
@@ -288,7 +281,7 @@ void TestG3_NonPostGrpcSentinelInvalidArgument() {
                 err += "status=" + std::to_string(resp.status) +
                        " (expected 200 Trailers-Only); ";
             }
-            auto* gs = FindKV(resp.headers, "grpc-status");
+            auto* gs = FindTrailer(resp.headers, "grpc-status");
             if (!gs) {
                 pass = false;
                 err += "grpc-status header missing; ";
@@ -377,11 +370,11 @@ void TestG4_GrpcWebNotClassifiedAsGrpc() {
                 pass = false;
                 err += "body='" + resp.body + "' (expected 'web-response'); ";
             }
-            if (FindKV(resp.headers, "grpc-status")) {
+            if (FindTrailer(resp.headers, "grpc-status")) {
                 pass = false;
                 err += "grpc-status header leaked onto non-gRPC response; ";
             }
-            if (FindKV(resp.trailers, "grpc-status")) {
+            if (FindTrailer(resp.trailers, "grpc-status")) {
                 pass = false;
                 err += "grpc-status trailer leaked onto non-gRPC response; ";
             }
@@ -541,14 +534,14 @@ void TestG5_ProxyForwardsUpstreamGrpcTrailers() {
                 err += "client body_size=" + std::to_string(resp.body.size()) +
                        " (expected 16); ";
             }
-            auto* gs = FindKV(resp.trailers, "grpc-status");
+            auto* gs = FindTrailer(resp.trailers, "grpc-status");
             if (!gs || *gs != "0") {
                 pass = false;
                 err += "grpc-status trailer ";
                 err += (gs ? std::string("='") + *gs + "'" : std::string("missing"));
                 err += "; ";
             }
-            auto* gm = FindKV(resp.trailers, "grpc-message");
+            auto* gm = FindTrailer(resp.trailers, "grpc-message");
             if (!gm || *gm != "OK") {
                 pass = false;
                 err += "grpc-message trailer ";
@@ -668,7 +661,7 @@ void TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded() {
             }
             // Trailers-Only carries grpc-status in the initial HEADERS
             // frame.
-            auto* gs = FindKV(resp.headers, "grpc-status");
+            auto* gs = FindTrailer(resp.headers, "grpc-status");
             if (!gs || *gs != std::to_string(GRPC_NAMESPACE::GrpcStatus::DEADLINE_EXCEEDED)) {
                 pass = false;
                 err += "grpc-status header ";
@@ -794,7 +787,7 @@ void TestG7_CircuitOpenIsTrailersOnlyUnavailable() {
                            std::to_string(r.status) + "; ";
                     return;
                 }
-                auto* gs = FindKV(r.headers, "grpc-status");
+                auto* gs = FindTrailer(r.headers, "grpc-status");
                 if (!gs) {
                     pass = false;
                     err += std::string(tag) + " grpc-status missing; ";
@@ -891,7 +884,7 @@ void TestG8_HandlerReturned404OnGrpcRouteEmitsTrailersOnly() {
                 err += "client status=" + std::to_string(resp.status) +
                        " (expected 200 Trailers-Only); ";
             }
-            auto* gs = FindKV(resp.headers, "grpc-status");
+            auto* gs = FindTrailer(resp.headers, "grpc-status");
             if (!gs || *gs != std::to_string(GRPC_NAMESPACE::GrpcStatus::UNIMPLEMENTED)) {
                 pass = false;
                 err += "grpc-status header ";
@@ -974,7 +967,7 @@ void TestG9_AsyncBodyAbort413IsTrailersOnly() {
                 err += "client status=" + std::to_string(resp.status) +
                        " (expected 200 Trailers-Only); ";
             }
-            auto* gs = FindKV(resp.headers, "grpc-status");
+            auto* gs = FindTrailer(resp.headers, "grpc-status");
             if (!gs || *gs != std::to_string(GRPC_NAMESPACE::GrpcStatus::RESOURCE_EXHAUSTED)) {
                 pass = false;
                 err += "grpc-status header ";
@@ -1088,7 +1081,7 @@ void TestG10_MiddlewareDenyObservabilityRecordsSynthesizedStatus() {
                 err += "wire status=" + std::to_string(resp.status) +
                        " (expected 200 Trailers-Only); ";
             }
-            auto* gs = FindKV(resp.headers, "grpc-status");
+            auto* gs = FindTrailer(resp.headers, "grpc-status");
             if (!gs || *gs != std::to_string(GRPC_NAMESPACE::GrpcStatus::UNAUTHENTICATED)) {
                 pass = false;
                 err += "wire grpc-status ";

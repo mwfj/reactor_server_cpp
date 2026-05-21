@@ -84,4 +84,27 @@ std::string_view GrpcStatusName(int grpc_status) noexcept {
     }
 }
 
+std::string_view GrpcStatusErrorType(int grpc_status) noexcept {
+    switch (grpc_status) {
+        case GrpcStatus::OK:                  return "ok";
+        case GrpcStatus::CANCELLED:           return "cancelled";
+        case GrpcStatus::UNKNOWN:             return "unknown";
+        case GrpcStatus::INVALID_ARGUMENT:    return "invalid_argument";
+        case GrpcStatus::DEADLINE_EXCEEDED:   return "deadline_exceeded";
+        case GrpcStatus::NOT_FOUND:           return "not_found";
+        case GrpcStatus::ALREADY_EXISTS:      return "already_exists";
+        case GrpcStatus::PERMISSION_DENIED:   return "permission_denied";
+        case GrpcStatus::RESOURCE_EXHAUSTED:  return "resource_exhausted";
+        case GrpcStatus::FAILED_PRECONDITION: return "failed_precondition";
+        case GrpcStatus::ABORTED:             return "aborted";
+        case GrpcStatus::OUT_OF_RANGE:        return "out_of_range";
+        case GrpcStatus::UNIMPLEMENTED:       return "unimplemented";
+        case GrpcStatus::INTERNAL:            return "internal";
+        case GrpcStatus::UNAVAILABLE:         return "unavailable";
+        case GrpcStatus::DATA_LOSS:           return "data_loss";
+        case GrpcStatus::UNAUTHENTICATED:     return "unauthenticated";
+        default:                              return "unknown";
+    }
+}
+
 }  // namespace GRPC_NAMESPACE

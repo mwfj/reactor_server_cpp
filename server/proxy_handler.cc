@@ -33,7 +33,14 @@ ProxyHandler::ProxyHandler(
           config.retry.retry_on_5xx,
           config.retry.retry_on_timeout,
           config.retry.retry_on_disconnect,
-          config.retry.retry_non_idempotent
+          config.retry.retry_non_idempotent,
+          // `retry_on_grpc_unavailable` applies only on gRPC routes.
+          // Force false on non-gRPC routes so the helper at
+          // OnHeaders/OnTrailers never engages on REST/auto traffic
+          // regardless of what the config snapshot carries.
+          // ConfigLoader::Validate already warned at load time; this
+          // is the runtime "ignore" half of the warn+ignore contract.
+          config.protocol == "grpc" && config.retry.retry_on_grpc_unavailable
       })
 {
     // Precompute static_prefix for strip_prefix path rewriting.

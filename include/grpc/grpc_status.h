@@ -41,4 +41,11 @@ int MapProxyResultToGrpcStatus(int result_code) noexcept;
 // (grpc-message is operator-controlled).
 std::string_view GrpcStatusName(int grpc_status) noexcept;
 
+// Lowercase short identifier suitable for OTel `error.type`. Mirrors
+// the project's existing ErrorTypeForResult convention
+// (lowercase_snake_case) — e.g. UNAVAILABLE → "unavailable",
+// DEADLINE_EXCEEDED → "deadline_exceeded". Returns "ok" for the OK
+// status; callers should only set `error.type` when status != OK.
+std::string_view GrpcStatusErrorType(int grpc_status) noexcept;
+
 }  // namespace GRPC_NAMESPACE

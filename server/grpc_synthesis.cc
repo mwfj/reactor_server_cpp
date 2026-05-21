@@ -268,4 +268,14 @@ http::RouteProtocol RouteProtocolFromConfigString(const std::string& s) {
     return http::RouteProtocol::Auto;
 }
 
+std::string_view PushbackStateName(
+    ParseGrpcRetryPushbackResult::State state) noexcept {
+    switch (state) {
+        case ParseGrpcRetryPushbackResult::State::Absent:   return "absent";
+        case ParseGrpcRetryPushbackResult::State::Terminal: return "terminal";
+        case ParseGrpcRetryPushbackResult::State::Delay:    return "delay";
+    }
+    return "unknown";
+}
+
 }  // namespace GRPC_NAMESPACE

@@ -880,6 +880,8 @@ ServerConfig ConfigLoader::LoadFromString(const std::string& json_str) {
                     upstream.proxy.retry.retry_on_timeout = r.value("retry_on_timeout", false);
                     upstream.proxy.retry.retry_on_disconnect = r.value("retry_on_disconnect", true);
                     upstream.proxy.retry.retry_non_idempotent = r.value("retry_non_idempotent", false);
+                    upstream.proxy.retry.retry_on_grpc_unavailable =
+                        r.value("retry_on_grpc_unavailable", false);
                 }
 
                 // Inline per-proxy auth policy. `applies_to` is derived from
@@ -3098,6 +3100,20 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
                     idx + " ('" + u.name +
                     "'): proxy.protocol must be one of auto|grpc|rest");
             }
+            // `retry_on_grpc_unavailable` only applies on gRPC routes.
+            // Warn on non-gRPC routes — the runtime gate at
+            // proxy_handler.cc forces the flag to false when
+            // protocol != "grpc", so the config snapshot stays faithful
+            // to what the operator wrote but the trailer-status retry
+            // path is never armed for non-gRPC traffic.
+            if (u.proxy.retry.retry_on_grpc_unavailable &&
+                u.proxy.protocol != "grpc") {
+                logging::Get()->warn(
+                    "{} ('{}'): proxy.retry.retry_on_grpc_unavailable "
+                    "ignored — applies only when proxy.protocol == \"grpc\" "
+                    "(current value: \"{}\")",
+                    idx, u.name, u.proxy.protocol);
+            }
             if (u.proxy.h10_streaming != "close" &&
                 u.proxy.h10_streaming != "buffer") {
                 throw std::invalid_argument(
@@ -4294,6 +4310,7 @@ std::string ConfigLoader::ToJson(const ServerConfig& config) {
             rj["retry_on_timeout"] = u.proxy.retry.retry_on_timeout;
             rj["retry_on_disconnect"] = u.proxy.retry.retry_on_disconnect;
             rj["retry_non_idempotent"] = u.proxy.retry.retry_non_idempotent;
+            rj["retry_on_grpc_unavailable"] = u.proxy.retry.retry_on_grpc_unavailable;
             pj["retry"] = rj;
 
             // Inline per-proxy auth policy. Only emitted when differs from

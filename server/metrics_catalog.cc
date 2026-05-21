@@ -6,6 +6,7 @@
 #include "observability/meter_provider.h"
 #include "observability/metric_label_registry.h"
 #include "observability/observability_manager.h"
+#include "observability/semantic_conventions.h"
 
 #include <utility>
 
@@ -165,6 +166,39 @@ void MetricsCatalog::Build(ObservabilityManager& manager, MetricsCatalog& out) {
         MakeCatalog({"reactor.upstream.service", "outcome"},
                      {{"reactor.upstream.service", kDefaultGenericCap},
                       {"outcome", 8}}));
+
+    // RPC / gRPC -----------------------------------------------------
+    // `rpc.method` is high-cardinality (fully-qualified
+    // service/method); cap at 100 to bound exposition + OTLP load while
+    // leaving room for a typical microservice surface. Overflow rewrites
+    // to `__overflow__`. `rpc.system.name` and `rpc.response.status_code`
+    // are bounded by the protocol (`"grpc"` only today; 17 grpc-status
+    // names) — no explicit cap needed beyond kDefaultGenericCap.
+    constexpr size_t kRpcMethodCap = 100;
+    // Both rpc.server and rpc.client histograms share the same label set
+    // and cardinality contract. Hoist into a local so a typo in one can't
+    // silently drift the cap on the other. Keys reference the semconv
+    // constants directly so a future semconv-version rename propagates
+    // here AND at every emit site simultaneously.
+    const auto kRpcDurationCatalog =
+        MakeCatalog({std::string(SEMCONV_NAMESPACE::kRpcSystemName),
+                     std::string(SEMCONV_NAMESPACE::kRpcMethod),
+                     std::string(SEMCONV_NAMESPACE::kRpcResponseStatusCode)},
+                    {{std::string(SEMCONV_NAMESPACE::kRpcMethod),
+                      kRpcMethodCap}});
+    out.rpc_server_call_duration = meter->GetHistogram(
+        "rpc.server.call.duration",
+        "Duration of inbound RPC calls served by this gateway in seconds",
+        "s",
+        ToVec(kLatencyBuckets),
+        kRpcDurationCatalog);
+
+    out.rpc_client_call_duration = meter->GetHistogram(
+        "rpc.client.call.duration",
+        "Duration of outbound RPC calls from this gateway to upstream in seconds",
+        "s",
+        ToVec(kLatencyBuckets),
+        kRpcDurationCatalog);
 
     // Middleware (auth + rate limit + circuit breaker + ws) ---------
     // `issuer` values are operator-config-bounded (issuer names from

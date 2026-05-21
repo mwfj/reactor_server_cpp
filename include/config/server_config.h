@@ -192,6 +192,7 @@ struct ProxyRetryConfig {
     bool retry_on_timeout = false;          // Retry on response timeout
     bool retry_on_disconnect = true;        // Retry when upstream closes mid-response
     bool retry_non_idempotent = false;      // Retry POST/PATCH/DELETE (dangerous)
+    bool retry_on_grpc_unavailable = false; // Retry on trailer grpc-status=UNAVAILABLE (gRPC routes only)
 
     bool operator==(const ProxyRetryConfig& o) const {
         return max_retries == o.max_retries &&
@@ -199,7 +200,8 @@ struct ProxyRetryConfig {
                retry_on_5xx == o.retry_on_5xx &&
                retry_on_timeout == o.retry_on_timeout &&
                retry_on_disconnect == o.retry_on_disconnect &&
-               retry_non_idempotent == o.retry_non_idempotent;
+               retry_non_idempotent == o.retry_non_idempotent &&
+               retry_on_grpc_unavailable == o.retry_on_grpc_unavailable;
     }
     bool operator!=(const ProxyRetryConfig& o) const { return !(*this == o); }
 };

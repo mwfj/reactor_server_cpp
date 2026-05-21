@@ -1,6 +1,7 @@
 #include "observability/observability_manager.h"
 
 #include "observability/batch_span_processor.h"
+#include "observability/grpc_span_attrs.h"
 #include "observability/periodic_metric_reader.h"
 #include "observability/sampler.h"
 #include "observability/semantic_conventions.h"
@@ -532,6 +533,35 @@ void ObservabilityManager::OnFinalizeWinner(
         http_server_request_duration_->Record(duration_s, labels);
     }
 
+    // gRPC-only `rpc.server.call.duration` histogram. Emits ALONGSIDE
+    // (not instead of) the HTTP server-duration histogram so existing
+    // HTTP dashboards still see gRPC traffic on `http.server.request.
+    // duration`, while gRPC-aware dashboards can use the dedicated
+    // instrument. Labels follow the catalog allowlist: canonical
+    // `rpc.system.name`, fully-qualified `rpc.method`, and
+    // `rpc.response.status_code` as the string form.
+    if (snap.is_grpc() && catalog_.rpc_server_call_duration != nullptr) {
+        const auto duration_ns =
+            std::chrono::steady_clock::now() - snap.start_steady;
+        const double duration_s =
+            std::chrono::duration<double>(duration_ns).count();
+        // Log loudly when the snapshot's grpc_response_status is empty:
+        // every synthesis path on a gRPC route is contracted to populate
+        // it BEFORE delivery, so a missing value here is a code bug
+        // worth surfacing. The shared label builder still emits the
+        // `__missing__` sentinel so the bucket stays distinct from a
+        // real UNKNOWN response.
+        if (!snap.grpc_response_status().has_value()) {
+            logging::Get()->error(
+                "grpc obs: snapshot.grpc_response_status is empty at "
+                "SERVER-span finalize (method={}, http.status={}) — "
+                "emitting `__missing__` for rpc.response.status_code",
+                snap.grpc_fully_qualified_method(), status_code);
+        }
+        catalog_.rpc_server_call_duration->Record(
+            duration_s, BuildGrpcDurationLabels(snap));
+    }
+
     // §7.1 server body-size histograms. Same gate as the duration
     // histogram above — the instruments are null only when Init()
     // never ran. Labels follow the catalog's allowed_keys.
@@ -595,6 +625,19 @@ void ObservabilityManager::OnFinalizeWinner(
                                               effective_error);
             }
         }
+
+        // gRPC SERVER-span attributes via the shared helper. Canonical
+        // `rpc.system.name` + legacy `rpc.system` dual-emit + fully-
+        // qualified `rpc.method` + project-local `rpc.service` /
+        // `rpc.grpc.method` for identity; `rpc.response.status_code` +
+        // `rpc.grpc.status_code` + `error.type` (lowercase, overrides
+        // the HTTP-derived value because a non-OK gRPC response can
+        // ride on HTTP 200) for response state.
+        if (snap.is_grpc()) {
+            StampGrpcSpanIdentityAttrs(*snap.inbound_span, snap);
+            StampGrpcSpanResponseAttrs(*snap.inbound_span, snap);
+        }
+
         // Idempotent + dispatcher-thread-only. The shutdown kill path
         // takes a different code route via KillOutstandingSnapshots.
         snap.inbound_span->End();

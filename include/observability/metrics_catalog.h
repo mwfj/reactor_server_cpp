@@ -53,6 +53,18 @@ struct MetricsCatalog {
     UpDownCounter* reactor_upstream_pool_connections_active = nullptr;
     Histogram*     reactor_upstream_pool_checkout_wait_duration = nullptr;
 
+    // RPC / gRPC -----------------------------------------------------
+    // Per-OTel-semconv-RPC: `rpc.server.call.duration` is the inbound
+    // SERVER-side observation (per logical request); `rpc.client.call.
+    // duration` is the outbound CLIENT-side observation (per attempt).
+    // Both are gated on `is_grpc()` at the emit site, so non-gRPC
+    // traffic never lands here. Labels mirror the canonical OTel set
+    // (`rpc.system.name`, `rpc.method`, `rpc.response.status_code`) —
+    // the project-local `rpc.service` lives on spans but is intentionally
+    // NOT a metric label (cardinality already encoded in `rpc.method`).
+    Histogram*     rpc_server_call_duration = nullptr;
+    Histogram*     rpc_client_call_duration = nullptr;
+
     // Middleware (auth + rate limit + circuit breaker + ws) ---------
     Counter*       reactor_auth_requests = nullptr;
     Counter*       reactor_auth_cache_lookups = nullptr;

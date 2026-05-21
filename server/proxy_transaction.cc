@@ -23,6 +23,7 @@
 #include "observability/counter.h"
 #include "observability/histogram.h"
 #include "observability/metrics_catalog.h"
+#include "observability/grpc_span_attrs.h"
 #include "observability/propagator.h"
 #include "observability/tracer_provider.h"
 #include "observability/tracer.h"
@@ -253,6 +254,25 @@ std::string HexSize_(size_t n) {
     return std::string(buf, static_cast<size_t>(len > 0 ? len : 0));
 }
 
+// Translate a parsed-pushback tristate into the `explicit_pushback_ms`
+// argument MaybeRetry expects: Absent → nullopt (use the policy's
+// jittered backoff), Delay → exact ms, Terminal → sentinel value that
+// MaybeRetry's GRPC_UNAVAILABLE branch interprets as "do not retry".
+// Used by both the H2 immediate-dispatch path and the H1 deferred-
+// dispatch path so the encoding lives in exactly one place.
+std::optional<int> EncodePushbackForMaybeRetry(
+    const GRPC_NAMESPACE::ParseGrpcRetryPushbackResult& pushback) noexcept {
+    switch (pushback.state) {
+        case GRPC_NAMESPACE::ParseGrpcRetryPushbackResult::State::Terminal:
+            return RetryPolicy::kPushbackTerminalSentinel;
+        case GRPC_NAMESPACE::ParseGrpcRetryPushbackResult::State::Delay:
+            return pushback.delay_ms;
+        case GRPC_NAMESPACE::ParseGrpcRetryPushbackResult::State::Absent:
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 // Public + static so test code can verify the contract. See header
@@ -411,6 +431,16 @@ void ProxyTransaction::AttachObservabilitySnapshot(
     obs_snapshot_ = std::move(snap);
 }
 
+bool ProxyTransaction::HandleGrpcUnavailableDenial(const char* reason) {
+    logging::Get()->info(
+        "ProxyTransaction gRPC trailer-status retry denied "
+        "client_fd={} service={} attempt={} reason={} — "
+        "forwarding upstream UNAVAILABLE response verbatim",
+        client_fd_, service_name_, attempt_, reason);
+    ReportBreakerOutcome(BREAKER_OUTCOME_RESPONSE_5XX_SENTINEL);
+    return false;
+}
+
 OBSERVABILITY_NAMESPACE::ObservabilityManager*
 ProxyTransaction::obs_manager() const noexcept {
     if (!obs_snapshot_) return nullptr;
@@ -497,15 +527,17 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
     // naturally. Reset the sentinel after emit so a second call from
     // Cleanup's dtor backstop (which runs AFTER OnResponseComplete on
     // the success path) doesn't double-record.
-    if (attempt_start_steady_ != std::chrono::steady_clock::time_point{} 
+    if (attempt_start_steady_ != std::chrono::steady_clock::time_point{}
         && !IsKilledForShutdown()) {
         auto* mgr = obs_manager();
         if (mgr) {
             const auto& cat = mgr->catalog();
+            // Capture end-time once; reused by both HTTP and RPC histograms
+            // so the two instruments observe the same wall-clock sample.
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() -
+                attempt_start_steady_).count();
             if (cat.http_client_request_duration != nullptr) {
-                auto elapsed = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() -
-                    attempt_start_steady_).count();
                 std::vector<std::pair<std::string, std::string>> labels;
                 labels.reserve(6);
                 if (!method_.empty()) {
@@ -525,6 +557,24 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
                                      service_name_);
                 cat.http_client_request_duration->Record(elapsed, labels);
             }
+
+            // gRPC-only `rpc.client.call.duration` per attempt. Emits
+            // alongside the HTTP duration above so existing dashboards
+            // keep working while gRPC-aware ones can use the dedicated
+            // series. Pre-headers transport failures (connect failure,
+            // deadline expiry, TLS handshake) land here without a
+            // status; those carry their classification on the CLIENT
+            // span's `error.type` (the shared label builder emits
+            // `__missing__` for the histogram bucket so it stays
+            // distinct from a real UNKNOWN response).
+            if (is_grpc_ && obs_snapshot_ &&
+                cat.rpc_client_call_duration != nullptr) {
+                cat.rpc_client_call_duration->Record(
+                    elapsed,
+                    OBSERVABILITY_NAMESPACE::BuildGrpcDurationLabels(
+                        *obs_snapshot_));
+            }
+
             // Matching -1 for the +1 from SetupAttemptObservability.
             // Gated on TryDecrementIfPositive winning the CAS so the
             // kill-loop / dtor backstop and this natural finalize
@@ -581,6 +631,24 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
         span->SetAttribute(
             "error.type",
             OBSERVABILITY_NAMESPACE::AttrValue(error_type));
+    }
+    // gRPC CLIENT-span finalize attributes via the shared helper.
+    // Overwrites the HTTP-derived `error.type` on non-OK because the
+    // gRPC outcome is more meaningful than an HTTP-200-wrapped
+    // UNAVAILABLE. No `__missing__` branch here — an attempt that
+    // ended before status was observed (connect failure, mid-write
+    // disconnect) already gets a meaningful `error.type` via the path
+    // above (ErrorTypeForResult mapping).
+    if (is_grpc_ && obs_snapshot_) {
+        if (OBSERVABILITY_NAMESPACE::StampGrpcSpanResponseAttrs(
+                *span, *obs_snapshot_)) {
+            const int code = *obs_snapshot_->grpc_response_status();
+            if (code != GRPC_NAMESPACE::GrpcStatus::OK) {
+                span->SetStatus(
+                    OBSERVABILITY_NAMESPACE::SpanStatusCode::ERROR,
+                    std::string(GRPC_NAMESPACE::GrpcStatusErrorType(code)));
+            }
+        }
     }
     span->End();
     current_attempt_.upstream_span.reset();
@@ -1003,6 +1071,13 @@ void ProxyTransaction::SetupAttemptObservability() {
                     "http.request.resend_count",
                     OBSERVABILITY_NAMESPACE::AttrValue(
                         static_cast<int64_t>(attempt_)));
+
+                // gRPC CLIENT-span identity attributes via the shared
+                // helper. Response-side values land at FinalizeAttemptSpan.
+                if (is_grpc_ && obs_snapshot_) {
+                    OBSERVABILITY_NAMESPACE::StampGrpcSpanIdentityAttrs(
+                        *span, *obs_snapshot_);
+                }
             }
 
             // Invalidate cached serialized request so the next H1 send
@@ -2142,6 +2217,26 @@ void ProxyTransaction::OnUpstreamData(
         return;
     }
 
+    // Deferred gRPC trailer-status retry: MaybeTriggerGrpcTrailerStatusRetry
+    // (called from OnTrailers inside on_message_complete) set this flag instead
+    // of calling MaybeRetry directly. MaybeRetry → Cleanup →
+    // ResetForRetryAttempt → codec_->Reset() → llhttp_init() must NOT run
+    // from inside an llhttp callback. Dispatch now that Parse() has returned.
+    if (grpc_trailer_retry_pending_) {
+        grpc_trailer_retry_pending_ = false;
+        auto pushback = std::move(grpc_trailer_retry_pushback_ms_);
+        grpc_trailer_retry_pushback_ms_.reset();
+        if (!MaybeRetry(RetryPolicy::RetryCondition::GRPC_UNAVAILABLE,
+                        pushback)) {
+            // Retry declined (budget exhausted, Terminal pushback, max_retries
+            // exceeded, etc.) — OnComplete returned early without setting
+            // body_complete_. Complete the current response normally.
+            body_complete_ = true;
+            OnResponseComplete();
+        }
+        return;
+    }
+
     // If a complete response was parsed but the read buffer still has
     // unconsumed bytes, the upstream sent trailing data after the
     // response boundary (garbage, an unexpected second response, or
@@ -2182,6 +2277,32 @@ bool ProxyTransaction::OnHeaders(
     // frame (unusual but valid — Trailers-Only upstream responses use this).
     if (is_grpc_ && obs_snapshot_) {
         ExtractGrpcStatusToSnapshot(head.headers, *obs_snapshot_);
+    }
+
+    // Trailer-status retry hook on the actual Trailers-Only dispatch
+    // path. nghttp2 delivers HEADERS+END_STREAM as
+    // OnHeadersComplete(end_stream=true), so for a Trailers-Only
+    // response grpc-status arrives in head.headers and never reaches
+    // OnTrailers. When the helper schedules a retry it returns true and
+    // we abort the rest of OnHeaders so the upstream's response is not
+    // delivered. On denial the helper returns false and we fall through,
+    // forwarding the upstream's Trailers-Only response verbatim — that
+    // is the GRPC_UNAVAILABLE denial contract: the breaker observes the
+    // failure but the upstream's actionable trailer reaches the client.
+    if (is_grpc_ &&
+        head.framing ==
+            UPSTREAM_CALLBACKS_NAMESPACE::UpstreamResponseHead::Framing::NO_BODY) {
+        // TODO: a successful retry-scheduling path here will produce a
+        // duplicate RST_STREAM warn from the H2 codec (Cleanup already
+        // RST'd the stream during the new attempt's tear-down; the
+        // codec's post-OnHeaders ResetStream then warns about the no-op
+        // submit). Investigate teaching the codec to skip the secondary
+        // RST when the stream is already marked pending_erase_; or
+        // demote the warn at upstream_h2_connection.cc:1216 to debug for
+        // already-detached streams.
+        if (MaybeTriggerGrpcTrailerStatusRetry(head.headers)) {
+            return false;
+        }
     }
 
     response_headers_at_ = std::chrono::steady_clock::now();
@@ -2235,7 +2356,7 @@ bool ProxyTransaction::OnHeaders(
 
     if (head.status_code >= HttpStatus::INTERNAL_SERVER_ERROR &&
         head.status_code < 600) {
-        ReportBreakerOutcome(-1000);
+        ReportBreakerOutcome(BREAKER_OUTCOME_RESPONSE_5XX_SENTINEL);
         if (ShouldRetryResponse5xx() && CanRetryResponse5xxNow()) {
             retry_from_headers_pending_ = true;
             poison_connection_ = true;
@@ -2302,6 +2423,12 @@ bool ProxyTransaction::OnBodyChunk(const char* data, size_t len) {
     }
     RefreshStreamIdleTimer();
 
+    // Count body bytes regardless of relay mode. Powers
+    // IsTrailersOnlyResponseShape()'s gate on the gRPC trailer-status
+    // retry path — once we have observed any body byte the upstream
+    // response is no longer a Trailers-Only candidate.
+    body_bytes_seen_ += static_cast<int64_t>(len);
+
     if (relay_mode_ == RelayMode::BUFFERED) {
         if (response_body_.size() >= UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE ||
             len > UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE - response_body_.size()) {
@@ -2342,6 +2469,25 @@ void ProxyTransaction::OnTrailers(
         ExtractGrpcStatusToSnapshot(trailers, *obs_snapshot_);
     }
 
+    // gRPC trailer-status retry hook on the trailer path. Fires for the
+    // HEADERS+DATA(0 frames)+TRAILERS shape that's semantically
+    // Trailers-Only (zero body bytes forwarded), and for any future
+    // dispatch change that routes Trailers-Only frames through
+    // OnTrailers instead of OnHeaders. The IsTrailersOnlyResponseShape
+    // gate inside the helper bails out for DATA-then-trailers responses
+    // (body_bytes_seen_ > 0 → false).
+    //
+    // When the retry hook sets grpc_trailer_retry_pending_, execution falls
+    // through to the trailer-storage block below so response_trailers_ is
+    // populated before OnComplete is called. If a retry actually fires
+    // (MaybeRetry returns true), ResetForRetryAttempt() clears
+    // response_trailers_. If retry is declined (Terminal pushback, budget
+    // exhausted), the stored trailers flow through to the client when
+    // OnResponseComplete fires from the deferred dispatch in OnUpstreamData.
+    if (is_grpc_) {
+        MaybeTriggerGrpcTrailerStatusRetry(trailers);
+    }
+
     // gRPC requires the upstream's trailers (`grpc-status` + `grpc-message`
     // + optional `*-bin` Custom-Metadata) to reach the downstream client
     // verbatim — without them the client cannot tell OK from error. The
@@ -2377,6 +2523,13 @@ void ProxyTransaction::OnTrailers(
 
 void ProxyTransaction::OnComplete() {
     if (cancelled_ || IsKilledForShutdown()) return;
+    // Deferred gRPC trailer-status retry: MaybeTriggerGrpcTrailerStatusRetry
+    // set grpc_trailer_retry_pending_ instead of calling MaybeRetry directly
+    // (to avoid calling codec_->Reset() / llhttp_init from inside the llhttp
+    // on_message_complete callback). OnUpstreamData dispatches MaybeRetry after
+    // Parse() returns. Skip body_complete_ assignment so that OnUpstreamData
+    // takes the grpc_trailer_retry_pending_ branch, not the body_complete_ one.
+    if (grpc_trailer_retry_pending_) return;
     body_complete_ = true;
     // H2 streams have no per-byte parser loop, so there is no equivalent
     // of the H1 OnUpstreamData path that checks `if (body_complete_)
@@ -2772,10 +2925,22 @@ void ProxyTransaction::DeliverTerminalError(int result_code,
     DeliverResponse(std::move(error_response));
 }
 
-void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
+bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
+                                   std::optional<int> explicit_pushback_ms) {
     // Short-circuit on cancellation — no point retrying against a
     // disconnected client.
-    if (cancelled_) return;
+    if (cancelled_) return false;
+
+    // gRFC A6 "do not retry" pushback from the upstream's
+    // grpc-retry-pushback-ms trailer. Sentinel-encoded by
+    // MaybeTriggerGrpcTrailerStatusRetry; honored only for
+    // GRPC_UNAVAILABLE. Forces ShouldRetry to false so the denial branch
+    // below runs (still reports the breaker, still returns false without
+    // synthesizing a terminal error so the caller forwards the upstream
+    // response verbatim).
+    const bool terminal_pushback =
+        (explicit_pushback_ms.has_value() &&
+         *explicit_pushback_ms == RetryPolicy::kPushbackTerminalSentinel);
 
     // Streaming-only intent: fire TombstonePreBodyHeadersForRetry_() only
     // if both (a) the streaming preconditions hold AND (b) ShouldRetry
@@ -2790,36 +2955,46 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
         const bool replay_safe = retry_policy_.IsMethodRetryableForReplay(method_);
         const bool headers_queued = request_headers_submitted_;
 
-        if (source_consumed_) {
-            logging::Get()->debug(
-                "streaming retry blocked: source consumed drained={}",
-                body_bytes_written_to_upstream_);
+        // Streaming-denial helper. For GRPC_UNAVAILABLE the caller
+        // already holds the upstream's Trailers-Only response; do NOT
+        // synthesize a terminal error — return false so OnHeaders/
+        // OnTrailers forwards the response verbatim. For all other
+        // conditions, deliver the standard terminal error.
+        auto streaming_denial = [&](int result_code,
+                                    const char* reason) -> bool {
+            if (condition == RetryPolicy::RetryCondition::GRPC_UNAVAILABLE) {
+                return HandleGrpcUnavailableDenial(reason);
+            }
             // Connection hygiene: H1 Cleanup only poisons on
             // poison_connection_; without it the half-sent chunked
             // request returns to the idle pool and corrupts reuse.
             // H2 ignores the flag (Cleanup unconditionally RST_STREAMs).
             poison_connection_ = true;
-            DeliverTerminalError(RESULT_RETRY_DENIED_STREAMING_SOURCE_CONSUMED,
-                                 "streaming source consumed before failure");
-            return;
+            DeliverTerminalError(result_code, reason);
+            return false;
+        };
+
+        if (source_consumed_) {
+            logging::Get()->debug(
+                "streaming retry blocked: source consumed drained={}",
+                body_bytes_written_to_upstream_);
+            return streaming_denial(RESULT_RETRY_DENIED_STREAMING_SOURCE_CONSUMED,
+                                    "source consumed");
         }
         if (body_bytes_written_to_upstream_ > 0) {
             logging::Get()->debug(
                 "streaming retry blocked: body bytes on wire count={}",
                 body_bytes_written_to_upstream_);
-            poison_connection_ = true;
-            DeliverTerminalError(RESULT_RETRY_DENIED_STREAMING_BODY_ON_WIRE,
-                                 "streaming body bytes already on wire");
-            return;
+            return streaming_denial(RESULT_RETRY_DENIED_STREAMING_BODY_ON_WIRE,
+                                    "body bytes on wire");
         }
         if (headers_queued && !replay_safe) {
             logging::Get()->debug(
                 "streaming retry blocked: non-idempotent with HEADERS queued method={}",
                 method_);
-            poison_connection_ = true;
-            DeliverTerminalError(RESULT_RETRY_DENIED_NON_IDEMPOTENT_HEADERS_QUEUED,
-                                 "non-idempotent method with HEADERS already queued");
-            return;
+            return streaming_denial(
+                RESULT_RETRY_DENIED_NON_IDEMPOTENT_HEADERS_QUEUED,
+                "non-idempotent with HEADERS queued");
         }
         // Defer the tombstone (RST_STREAM on H2 / MarkClosing on H1) until
         // we know a retry is actually going to follow. ShouldRetry may
@@ -2828,7 +3003,11 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
         streaming_tombstone_pending = headers_queued && replay_safe;
     }
 
-    if (retry_policy_.ShouldRetry(attempt_, method_, condition, response_committed_)) {
+    const bool should_retry =
+        !terminal_pushback &&
+        retry_policy_.ShouldRetry(attempt_, method_, condition, response_committed_);
+
+    if (should_retry) {
         if (streaming_tombstone_pending) {
             TombstonePreBodyHeadersForRetry_();
         }
@@ -2883,6 +3062,8 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
                     prev_error = "upstream_disconnect"; break;
                 case RetryPolicy::RetryCondition::RESPONSE_TIMEOUT:
                     prev_error = "timeout"; break;
+                case RetryPolicy::RetryCondition::GRPC_UNAVAILABLE:
+                    prev_error = "unavailable"; break;
                 case RetryPolicy::RetryCondition::RESPONSE_5XX:
                     break;
             }
@@ -2907,6 +3088,8 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
                         reason = "timeout"; break;
                     case RetryPolicy::RetryCondition::RESPONSE_5XX:
                         reason = "response_5xx"; break;
+                    case RetryPolicy::RetryCondition::GRPC_UNAVAILABLE:
+                        reason = "grpc_unavailable"; break;
                 }
                 cat.reactor_upstream_retries->Add(1.0, {
                     {"reactor.upstream.service", service_name_},
@@ -2955,9 +3138,16 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
             (condition == RetryPolicy::RetryCondition::CONNECT_FAILURE ||
              condition == RetryPolicy::RetryCondition::UPSTREAM_DISCONNECT);
 
-        auto delay = (attempt_ <= 1 && is_transient_connection_failure)
-            ? std::chrono::milliseconds(0)
-            : retry_policy_.BackoffDelay(attempt_);
+        // Explicit pushback (gRFC A6 grpc-retry-pushback-ms with a
+        // non-negative value) overrides the policy's jittered backoff.
+        // The sentinel-encoded "terminal" case never reaches here — the
+        // should_retry gate above already short-circuited.
+        const auto delay =
+            (explicit_pushback_ms.has_value() && *explicit_pushback_ms >= 0)
+                ? std::chrono::milliseconds(*explicit_pushback_ms)
+                : ((attempt_ <= 1 && is_transient_connection_failure)
+                       ? std::chrono::milliseconds(0)
+                       : retry_policy_.BackoffDelay(attempt_));
 
         if (delay.count() > 0 && dispatcher_) {
             // Timer-based deferred retry via the dispatcher's delayed task
@@ -2983,29 +3173,40 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
             if (!enqueued) {
                 // Dispatcher stopped — task was silently dropped.
                 // Deliver an error so the transaction doesn't die
-                // without invoking complete_cb_.
+                // without invoking complete_cb_. Return false in every
+                // fallback branch — the bool's contract is "retry
+                // successfully scheduled"; here we tried and failed, so
+                // the caller should treat this as a no-retry outcome.
+                if (condition == RetryPolicy::RetryCondition::GRPC_UNAVAILABLE) {
+                    return HandleGrpcUnavailableDenial(
+                        "dispatcher stopped during retry backoff");
+                }
                 if (condition == RetryPolicy::RetryCondition::RESPONSE_5XX) {
                     if (ResumeHeldRetryable5xxResponse(
                             "retry_backoff_dispatcher_stopped")) {
-                        return;
+                        return false;
                     }
                     if (DeliverPendingRetryable5xxResponse(
                             "retry_backoff_dispatcher_stopped")) {
-                        return;
+                        return false;
                     }
                 }
                 OnError(RESULT_CHECKOUT_FAILED,
                         "Dispatcher stopped during retry backoff");
             }
         } else if (delay.count() > 0) {
+            if (condition == RetryPolicy::RetryCondition::GRPC_UNAVAILABLE) {
+                return HandleGrpcUnavailableDenial(
+                    "dispatcher unavailable for retry backoff");
+            }
             if (condition == RetryPolicy::RetryCondition::RESPONSE_5XX) {
                 if (ResumeHeldRetryable5xxResponse(
                         "retry_backoff_dispatcher_unavailable")) {
-                    return;
+                    return false;
                 }
                 if (DeliverPendingRetryable5xxResponse(
                         "retry_backoff_dispatcher_unavailable")) {
-                    return;
+                    return false;
                 }
             }
             OnError(RESULT_CHECKOUT_FAILED,
@@ -3024,7 +3225,21 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
                 AttemptCheckout();
             }
         }
-        return;
+        return true;
+    }
+
+    // GRPC_UNAVAILABLE denial is unique: the caller (the trailer-status
+    // retry hook in OnHeaders/OnTrailers) already has the upstream's
+    // actual Trailers-Only response with grpc-status: 14 in hand. We
+    // must NOT synthesize a terminal error here — doing so would
+    // overwrite the wire response the upstream produced. We DO still
+    // report the breaker so a streak of UNAVAILABLEs trips it even when
+    // retries are disabled, budget-exhausted, or pushback said
+    // terminal. Returning false signals the caller to fall through and
+    // forward the upstream response verbatim.
+    if (condition == RetryPolicy::RetryCondition::GRPC_UNAVAILABLE) {
+        return HandleGrpcUnavailableDenial(
+            terminal_pushback ? "pushback_terminal" : "retry_declined");
     }
 
     // Streaming request reached this point with HEADERS already on the wire
@@ -3051,6 +3266,12 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
         case RetryPolicy::RetryCondition::UPSTREAM_DISCONNECT:
             result_code = RESULT_UPSTREAM_DISCONNECT;
             break;
+        case RetryPolicy::RetryCondition::GRPC_UNAVAILABLE:
+            // Unreachable: the GRPC_UNAVAILABLE-denial branch above
+            // already returned. Defensive default so the switch is
+            // exhaustive against -Wswitch.
+            result_code = RESULT_UPSTREAM_DISCONNECT;
+            break;
         case RetryPolicy::RetryCondition::RESPONSE_5XX:
             // On 5xx with no retry, deliver the actual upstream response
             // (which may contain useful error details for the client).
@@ -3074,7 +3295,7 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
                                      /*error_type=*/"");
                 HttpResponse client_response = BuildClientResponse();
                 DeliverResponse(std::move(client_response));
-                return;
+                return false;
             }
     }
 
@@ -3085,6 +3306,7 @@ void ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition) {
         result_code,
         "Retry exhausted or not allowed for condition=" +
             std::to_string(static_cast<int>(condition)));
+    return false;
 }
 
 void ProxyTransaction::DeliverResponse(HttpResponse response) {
@@ -3309,6 +3531,21 @@ void ProxyTransaction::Cleanup() {
     InvalidateStreamTimers();
     stream_sender_.SetDrainListener(nullptr);
     paused_parse_bytes_.clear();
+
+    // Reset the per-attempt upstream-body byte counter so a retried
+    // attempt's IsTrailersOnlyResponseShape() gate evaluates against
+    // the fresh attempt's response, not the prior one.
+    body_bytes_seen_ = 0;
+
+    // Defense-in-depth: clear the H1 deferred-retry flag at the
+    // attempt boundary. The flag is also cleared in ResetForRetryAttempt
+    // (retry continuation) and in OnUpstreamData (immediately consumed
+    // post-Parse). Adding it here keeps Cleanup's "reset all
+    // per-attempt fields" pattern symmetric so a teardown path that
+    // skips ResetForRetryAttempt (Cancel mid-defer, kill-loop drain,
+    // dtor backstop) cannot strand a true value.
+    grpc_trailer_retry_pending_ = false;
+    grpc_trailer_retry_pushback_ms_.reset();
 
     // Invalidate any in-flight grpc-timeout closure. Same generation-bump
     // pattern as h2_response_timeout_generation_ — Cleanup is the
@@ -3537,6 +3774,8 @@ void ProxyTransaction::ResetForRetryAttempt() {
     response_committed_ = false;
     body_complete_ = false;
     retry_from_headers_pending_ = false;
+    grpc_trailer_retry_pending_ = false;
+    grpc_trailer_retry_pushback_ms_.reset();
     response_head_ = {};
     response_body_.clear();
     response_trailers_.clear();
@@ -4526,17 +4765,12 @@ void ProxyTransaction::ReportBreakerOutcome(int result_code) {
 
     using CIRCUIT_BREAKER_NAMESPACE::FailureKind;
 
-    // Synthetic sentinel for the OnResponseComplete 5xx path — maps to
-    // RESPONSE_5XX without needing a new public result code. Callers
-    // other than OnResponseComplete never use this value.
-    static constexpr int SENTINEL_5XX = -1000;
-
     switch (result_code) {
         case RESULT_SUCCESS:
             slice_->ReportSuccess(probe, gen);
             return;
 
-        case SENTINEL_5XX:
+        case BREAKER_OUTCOME_RESPONSE_5XX_SENTINEL:
             slice_->ReportFailure(FailureKind::RESPONSE_5XX, probe, gen);
             return;
 
@@ -4825,6 +5059,89 @@ void ProxyTransaction::LocalAbortAndDeliver(int result_code,
             grpc_status, grpc_message);
         DeliverResponse(std::move(resp));
     }
+}
+
+// Gate the gRPC trailer-status retry path. True only for the narrow
+// window where retry is safe — headers observed, zero upstream body
+// bytes have been forwarded to the client, and the response has not
+// yet been committed downstream. Once any body byte is forwarded a
+// retry would double-deliver.
+bool ProxyTransaction::IsTrailersOnlyResponseShape() const {
+    return response_headers_seen_ &&
+           body_bytes_seen_ == 0 &&
+           !response_committed_;
+}
+
+// Decide and trigger a trailer-status retry on `grpc-status:
+// UNAVAILABLE`. Reads grpc-status from `kv` (either
+// response_head_.headers for Trailers-Only or the trailers vector for
+// DATA-then-trailers — the helper is shape-blind; the safety boundary
+// is IsTrailersOnlyResponseShape).
+//
+// Returns true iff a retry was actually scheduled by MaybeRetry; the
+// caller (OnHeaders / OnTrailers) MUST stop processing the current
+// response. False means "not applicable" or "retry declined" — the
+// caller falls through and forwards the upstream's actual response
+// verbatim. ReportBreakerOutcome still fires on the declined path via
+// MaybeRetry's GRPC_UNAVAILABLE denial branch so the breaker observes
+// the failure even when retry is off, budget-exhausted, or pushback
+// said terminal.
+bool ProxyTransaction::MaybeTriggerGrpcTrailerStatusRetry(
+    const std::vector<std::pair<std::string, std::string>>& kv) {
+    if (!IsTrailersOnlyResponseShape()) return false;
+
+    // Find grpc-status. Walks `kv` directly rather than reading the
+    // snapshot — obs_snapshot_ may be null when the request runs
+    // outside the observability middleware. Mirrors the parsing rules
+    // in ExtractGrpcStatusToSnapshot but skips the warn log on
+    // malformed values (the snapshot path already logged when it
+    // populated, and this helper just needs to know whether to retry).
+    int grpc_status = -1;
+    for (const auto& [k, v] : kv) {
+        if (k != "grpc-status") continue;
+        int parsed = 0;
+        const char* first = v.data();
+        const char* last  = v.data() + v.size();
+        const auto fc = std::from_chars(first, last, parsed);
+        if (fc.ec == std::errc{} && fc.ptr == last) {
+            grpc_status = parsed;
+        }
+        break;
+    }
+    if (grpc_status != GRPC_NAMESPACE::GrpcStatus::UNAVAILABLE) return false;
+
+    // gRFC A6 pushback tristate routed through `MaybeRetry` (or its
+    // deferred-dispatch sibling) so the breaker observes the failure
+    // even on Terminal — otherwise a misbehaving upstream sending
+    // repeated UNAVAILABLE + pushback=-1 would never trip the breaker.
+    const auto pushback = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+    const auto encoded = EncodePushbackForMaybeRetry(pushback);
+
+    // H2 path: OnTrailers fires from the H2 codec's frame-callback chain,
+    // NOT inside llhttp. Calling MaybeRetry directly is safe.
+    if (h2_path_) {
+        return MaybeRetry(RetryPolicy::RetryCondition::GRPC_UNAVAILABLE,
+                          encoded);
+    }
+
+    // H1 path: MaybeRetry → Cleanup → ResetForRetryAttempt →
+    // codec_->Reset() → llhttp_init() on the H1 parser. Invoking that
+    // from inside an llhttp callback (on_message_complete, which calls
+    // OnTrailers) corrupts the parser's internal state — fields like
+    // parser->data and parser->error are zeroed mid-callback, and
+    // response_.status_code falls to 0, so the outer on_message_complete
+    // then skips OnComplete(). Defer instead; OnUpstreamData dispatches
+    // the queued MaybeRetry after codec_->Parse() returns. Debug-level
+    // trace lets operators investigating retry cadence anomalies
+    // correlate the deferred path against their wire captures.
+    grpc_trailer_retry_pushback_ms_ = encoded;
+    grpc_trailer_retry_pending_ = true;
+    logging::Get()->debug(
+        "ProxyTransaction H1 gRPC trailer-status retry deferred until "
+        "Parse() returns client_fd={} service={} attempt={} pushback={}",
+        client_fd_, service_name_, attempt_,
+        GRPC_NAMESPACE::PushbackStateName(pushback.state));
+    return true;
 }
 
 // ====================================================

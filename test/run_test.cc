@@ -72,6 +72,7 @@
 #include "h2_trailer_test.h"
 #include "grpc_test.h"
 #include "grpc_proxy_test.h"
+#include "grpc_obs_test.h"
 #include "test_framework.h"
 #include <algorithm>
 #include <sys/resource.h>
@@ -357,6 +358,11 @@ void RunAllTest(){
     // classification. Real H2 sockets via TrailerAwareHttp2Client.
     GrpcProxyTests::RunAllTests();
 
+    // gRPC Phase 2 observability + trailer-status retry tests — OTel
+    // rpc.* attribute / histogram emission, rpc.method cardinality cap,
+    // GRPC UNAVAILABLE trailer-driven retry, pushback semantics.
+    GrpcObsTests::RunAllTests();
+
     std::cout << "====================================\n" << std::endl;
 }
 
@@ -472,6 +478,9 @@ void PrintUsage(const char* program_name) {
     std::cout << "  grpc_proxy             gRPC wire-level tests — buffered-trailer emit," << std::endl;
     std::cout << "                         Trailers-Only synthesis, classifier sentinel," << std::endl;
     std::cout << "                         grpc-web non-classification" << std::endl;
+    std::cout << "  grpc_obs               gRPC observability + trailer-status retry tests —" << std::endl;
+    std::cout << "                         rpc.* OTel attribute / histogram emission," << std::endl;
+    std::cout << "                         GRPC UNAVAILABLE retry, pushback semantics" << std::endl;
     std::cout << "  h2_trailer             H2 trailer sanitizer tests — IsForbiddenH2TrailerName," << std::endl;
     std::cout << "                         SanitizeHttp2TrailerField, outbound emit filtering," << std::endl;
     std::cout << "                         and trailing HEADERS integration (real H2 client)" << std::endl;
@@ -730,6 +739,9 @@ int main(int argc, char* argv[]) {
         // gRPC wire-level integration tests.
         }else if(mode == "grpc_proxy"){
             GrpcProxyTests::RunAllTests();
+        // gRPC Phase 2 observability + trailer-status retry tests.
+        }else if(mode == "grpc_obs"){
+            GrpcObsTests::RunAllTests();
         // Show help
         }else if(mode == "help" || mode == "-h" || mode == "--help"){
             PrintUsage(argv[0]);

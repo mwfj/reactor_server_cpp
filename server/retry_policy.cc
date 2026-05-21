@@ -48,6 +48,9 @@ bool RetryPolicy::ShouldRetry(int attempt, const std::string& method,
         case RetryCondition::UPSTREAM_DISCONNECT:
             condition_allowed = config_.retry_on_disconnect;
             break;
+        case RetryCondition::GRPC_UNAVAILABLE:
+            condition_allowed = config_.retry_on_grpc_unavailable;
+            break;
     }
 
     if (!condition_allowed) {
