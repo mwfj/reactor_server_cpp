@@ -2444,15 +2444,12 @@ void ProxyTransaction::OnUpstreamWriteComplete(
     // legitimate response would be capped at SEND_STALL_FALLBACK_MS
     // (30s), contradicting the documented "disabled" semantic.
     //
-    // gRPC routes: the response-wait deadline is owned by ArmGrpcDeadline
-    // (armed in Start() with min(client grpc-timeout, route timeout)).
-    // The generic ArmResponseTimeout would surface as
-    // RESULT_RESPONSE_TIMEOUT → grpc-status UNAVAILABLE, not
-    // DEADLINE_EXCEEDED. Clear the send-phase stall deadline and let
-    // the gRPC deadline closure own the timeout.
-    if (is_grpc_) {
-        ClearResponseTimeout();
-    } else if (config_.response_timeout_ms > 0) {
+    // gRPC routes: ArmGrpcDeadline (armed in Start() with
+    // min(client grpc-timeout, route timeout)) owns the response-wait
+    // deadline. The generic ArmResponseTimeout would surface as
+    // RESULT_RESPONSE_TIMEOUT → grpc-status UNAVAILABLE rather than
+    // DEADLINE_EXCEEDED, so the !is_grpc_ guard suppresses it.
+    if (!is_grpc_ && config_.response_timeout_ms > 0) {
         ArmResponseTimeout();
     } else {
         ClearResponseTimeout();
@@ -2581,10 +2578,7 @@ void ProxyTransaction::OnRequestSubmitted() {
         // ArmGrpcDeadline owns the response-wait deadline; the generic
         // timeout would mis-classify as UNAVAILABLE instead of
         // DEADLINE_EXCEEDED.
-        if (is_grpc_) {
-            ClearResponseTimeout();
-            h2_response_timeout_armed_ = false;
-        } else if (config_.response_timeout_ms > 0) {
+        if (!is_grpc_ && config_.response_timeout_ms > 0) {
             ArmResponseTimeout();
             h2_response_timeout_armed_ = true;
         } else {
