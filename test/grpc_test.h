@@ -125,15 +125,38 @@ void TestParseGrpcTimeout_SubMs() {
 }
 
 void TestParseGrpcTimeout_Invalid() {
-    std::cout << "\n[TEST] ParseGrpcTimeoutMs: Invalid forms" << std::endl;
+    std::cout << "\n[TEST] ParseGrpcTimeoutMs: Invalid forms (grammar violations only)"
+              << std::endl;
     int ms = 0;
     bool pass =
         GRPC_NAMESPACE::ParseGrpcTimeoutMs("2X", ms)        == ParseGrpcTimeoutResult::Invalid &&
         GRPC_NAMESPACE::ParseGrpcTimeoutMs("S", ms)         == ParseGrpcTimeoutResult::Invalid &&
         GRPC_NAMESPACE::ParseGrpcTimeoutMs("01", ms)        == ParseGrpcTimeoutResult::Invalid &&
-        GRPC_NAMESPACE::ParseGrpcTimeoutMs("999999999u", ms) == ParseGrpcTimeoutResult::Invalid &&
-        GRPC_NAMESPACE::ParseGrpcTimeoutMs("99999999H", ms) == ParseGrpcTimeoutResult::Invalid;
+        // 9 digits violates the grammar's 1*8DIGIT cap (regardless of unit).
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("999999999u", ms) == ParseGrpcTimeoutResult::Invalid;
     TestFramework::RecordTest("ParseGrpcTimeoutMs Invalid forms", pass, "");
+}
+
+void TestParseGrpcTimeout_LargeButGrammarValidIsValid() {
+    std::cout << "\n[TEST] ParseGrpcTimeoutMs: grammatically-valid > INT_MAX ms clamps to INT_MAX (NOT Invalid)"
+              << std::endl;
+    // Per the gRPC HTTP/2 grammar `TimeoutValue = 1*8DIGIT`, these are
+    // all spec-compliant. The prior 24h-cap-as-Invalid behavior was a
+    // parser/policy conflation that rejected valid client requests.
+    // Now: grammar OK → Valid; the resulting ms clamps to INT_MAX if
+    // it would otherwise overflow.
+    int ms = 0;
+    const int INT_MAX_LOCAL = std::numeric_limits<int>::max();
+    bool pass =
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("99999999H", ms) == ParseGrpcTimeoutResult::Valid &&
+        ms == INT_MAX_LOCAL;
+    ms = 0;
+    pass = pass &&
+        GRPC_NAMESPACE::ParseGrpcTimeoutMs("25H", ms) == ParseGrpcTimeoutResult::Valid &&
+        ms == 25 * 3600 * 1000;  // 25h fits in int ms (~24.8 days)
+    TestFramework::RecordTest(
+        "ParseGrpcTimeoutMs grammatically-valid large values → Valid (clamped to INT_MAX)",
+        pass, "ms=" + std::to_string(ms));
 }
 
 void TestParseGrpcTimeout_EmptyIsInvalid() {
@@ -160,19 +183,26 @@ void TestEncodeGrpcTimeout_RoundTripCommonUnits() {
     TestFramework::RecordTest("EncodeGrpcTimeout canonical units", pass, "");
 }
 
-void TestEncodeGrpcTimeout_ClampsAt24hCeiling() {
-    std::cout << "\n[TEST] EncodeGrpcTimeout: > 24h clamps to spec ceiling, never exceeds 8 digits"
+void TestEncodeGrpcTimeout_LargeValuesUseCoarserUnits() {
+    std::cout << "\n[TEST] EncodeGrpcTimeout: > 8-digit-ms values fall through to coarser units, never exceeds 8 digits"
               << std::endl;
-    // Inputs that would have produced > 8 digits before the clamp:
-    //   100_000_001 ms (~28h)  → would emit "100000001m" (9 digits)
-    //   86_400_001 ms (24h +1) → just over the 24h spec cap
-    //   INT_MAX (~24.8 days)   → 10-digit ms fallback
+    // Spec-compliant outputs (1*8DIGIT × unit) for values that don't
+    // fit in m's 99999999-cap. The encoder now picks the FINEST unit
+    // whose floor-divided count fits, rather than clamping the input
+    // at 24h (which previously misrepresented operator deadlines to
+    // upstreams).
     auto digits_ok = [](const std::string& s) {
-        // Strip the trailing unit letter; the remainder must be 1..8 digits.
         if (s.empty()) return false;
         const std::string num = s.substr(0, s.size() - 1);
         return !num.empty() && num.size() <= 8;
     };
+    // 100_000_001 ms (~28h, m's 9-digit count doesn't fit): floor-S = 100_000s.
+    // 86_400_001 ms (24h + 1ms): m's count 86400001 is 8 digits — FITS as m.
+    //                            The encoder picks the FINEST unit that fits;
+    //                            m is fine here so the encoder does NOT
+    //                            downgrade precision.
+    // INT_MAX  (~24.8 days, ~2.15e9 ms): m doesn't fit (10 digits); floor-S
+    //          = 2147483s (7 digits, fits).
     const std::string out_28h = GRPC_NAMESPACE::EncodeGrpcTimeout(100000001);
     const std::string out_24h_plus = GRPC_NAMESPACE::EncodeGrpcTimeout(86400001);
     const std::string out_maxint = GRPC_NAMESPACE::EncodeGrpcTimeout(
@@ -182,13 +212,12 @@ void TestEncodeGrpcTimeout_ClampsAt24hCeiling() {
         digits_ok(out_28h)      &&
         digits_ok(out_24h_plus) &&
         digits_ok(out_maxint)   &&
-        // 24h exact-fits to "24H" — the encoder should pick the coarsest
-        // exact-fitting unit after the clamp.
-        out_28h == "24H" &&
-        out_24h_plus == "24H" &&
-        out_maxint == "24H";
+        // Coarser unit ONLY when m's count exceeds 8 digits.
+        out_28h == "100000S" &&
+        out_24h_plus == "86400001m" &&
+        out_maxint == "2147483S";
     TestFramework::RecordTest(
-        "EncodeGrpcTimeout clamps > 24h to spec ceiling (1*8DIGIT)",
+        "EncodeGrpcTimeout > 99999999ms uses coarser unit (NOT clamped at 24H)",
         pass,
         pass ? std::string{} :
             std::string("28h='") + out_28h +
@@ -676,9 +705,10 @@ inline void RunAllTests() {
     TestParseGrpcTimeout_Valid();
     TestParseGrpcTimeout_SubMs();
     TestParseGrpcTimeout_Invalid();
+    TestParseGrpcTimeout_LargeButGrammarValidIsValid();
     TestParseGrpcTimeout_EmptyIsInvalid();
     TestEncodeGrpcTimeout_RoundTripCommonUnits();
-    TestEncodeGrpcTimeout_ClampsAt24hCeiling();
+    TestEncodeGrpcTimeout_LargeValuesUseCoarserUnits();
     TestPercentEncodeGrpcMessage_AsciiPrintablePassThrough();
     TestPercentEncodeGrpcMessage_EscapesPercent();
     TestPercentEncodeGrpcMessage_EscapesNonAscii();
