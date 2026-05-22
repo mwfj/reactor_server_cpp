@@ -545,16 +545,38 @@ void ObservabilityManager::OnFinalizeWinner(
             std::chrono::steady_clock::now() - snap.start_steady;
         const double duration_s =
             std::chrono::duration<double>(duration_ns).count();
-        // Empty grpc_response_status at SERVER finalize indicates a
-        // synthesis bug — every gRPC delivery path is contracted to
-        // populate it. Log + emit `__missing__` so dashboards stay
-        // distinct from a real UNKNOWN response.
+        // Empty grpc_response_status at SERVER finalize falls into
+        // two classes:
+        //   (a) legitimate pre-status failures (client_disconnect /
+        //       mid-handshake H2 abort / handler_threw before any
+        //       synthesis path ran) — effective_error IS populated by
+        //       the upstream finalize call; the pre-status fallback
+        //       branch below derives a canonical error.type from it.
+        //       Operator-visible signal is healthy; no error log.
+        //   (b) actual synthesis bugs — no gRPC status AND no
+        //       effective_error means a code path landed without
+        //       calling any of the synthesis sites that should have
+        //       populated either. Worth surfacing loudly so the
+        //       missing emit-site bug doesn't hide behind a
+        //       `__missing__` bucket on dashboards.
         if (!snap.grpc_response_status().has_value()) {
-            logging::Get()->error(
-                "grpc obs: snapshot.grpc_response_status is empty at "
-                "SERVER-span finalize (method={}, http.status={}) — "
-                "emitting `__missing__` for rpc.response.status_code",
-                snap.grpc_fully_qualified_method(), status_code);
+            if (effective_error.empty()) {
+                logging::Get()->error(
+                    "grpc obs: snapshot.grpc_response_status AND "
+                    "error_type both empty at SERVER-span finalize "
+                    "(method={}, http.status={}) — emitting "
+                    "`__missing__` for rpc.response.status_code; "
+                    "this indicates a synthesis bug",
+                    snap.grpc_fully_qualified_method(), status_code);
+            } else {
+                logging::Get()->debug(
+                    "grpc obs: pre-status gRPC SERVER finalize "
+                    "(method={}, http.status={}, error_type={}) — "
+                    "emitting `__missing__` for rpc.response.status_code; "
+                    "error.type derived from effective_error fallback",
+                    snap.grpc_fully_qualified_method(), status_code,
+                    effective_error);
+            }
         }
         // Pass `effective_error` (NOT raw `error_type`) so the gRPC
         // histogram's fallback error.type matches the HTTP histogram

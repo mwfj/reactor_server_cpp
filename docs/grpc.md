@@ -177,10 +177,16 @@ Both the inbound SERVER span and per-attempt CLIENT span carry:
 
 | Metric | Instrument | Labels | Emitted by |
 |--------|-----------|--------|-----------|
-| `rpc.server.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` (conditional, non-OK only) | `ObservabilityManager` at finalize (once per logical request) |
-| `rpc.client.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` (conditional, non-OK only) | `FinalizeAttemptSpan` (once per retry attempt) |
+| `rpc.server.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` (conditional — see below) | `ObservabilityManager` at finalize (once per logical request) |
+| `rpc.client.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` (conditional — see below), `server.address` (required per OTel RPC semconv), `server.port` (conditional, omitted if not 1-65535) | `FinalizeAttemptSpan` (once per retry attempt) |
 
-`error.type` is emitted as a conditional label per the OTel RPC metrics semconv — present only when the call ends with a non-OK gRPC status. Value matches `rpc.response.status_code` (canonical uppercase status name). `rpc.method` label cardinality is capped at 100 values; overflow rewrites to `__missing__` (when the status was not observed) or `__overflow__` (cardinality cap). The HTTP instrument `http.client.request.duration` continues to emit alongside `rpc.client.call.duration` so existing HTTP dashboards keep working.
+`error.type` follows OTel RPC semconv as a conditional label:
+
+- **On non-OK gRPC status**: emitted with the canonical uppercase status name (matches `rpc.response.status_code`).
+- **On pre-status failures** (call ended before a gRPC status was observed — connect failure, deadline expiry pre-headers, TLS handshake failure): `rpc.response.status_code` substitutes the `__missing__` sentinel; `error.type` is derived from the internal failure tag mapped through the canonical HTTP→gRPC table (e.g. `connect_failure` → `UNAVAILABLE`, `grpc_deadline_exceeded` → `DEADLINE_EXCEEDED`). This keeps dashboards joining on `error.type` consistent across observed-status and pre-status failure buckets.
+- **On OK / success**: label is absent.
+
+`rpc.method` label cardinality is capped at 100 values; overflow rewrites to `__overflow__`. `server.address` cardinality is bounded by upstream-host fan-out (typically a few dozen). The HTTP instrument `http.client.request.duration` continues to emit alongside `rpc.client.call.duration` so existing HTTP dashboards keep working.
 
 ## Circuit breaker classification
 

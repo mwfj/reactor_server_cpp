@@ -877,19 +877,24 @@ void TestO8_OtelGrpcResponseStatusMissingLogsBug() {
                                        /*wire_body_size=*/0,
                                        /*error_type=*/"");
 
+        // empty grpc_response_status AND empty error_type → synthesis
+        // bug bucket; error-level log MUST fire. Pre-status fallback
+        // paths (where error_type is non-empty) deliberately do NOT
+        // log at error level — operator noise reduction.
         bool saw_missing_log = false;
         for (const auto& msg : ring->last_formatted()) {
-            if (msg.find("snapshot.grpc_response_status is empty") !=
-                std::string::npos) {
+            if (msg.find("synthesis bug") != std::string::npos &&
+                msg.find("grpc_response_status AND") !=
+                    std::string::npos) {
                 saw_missing_log = true;
                 break;
             }
         }
         if (!saw_missing_log) {
             pass = false;
-            err += "expected `grpc_response_status is empty` error log "
-                   "from OnFinalizeWinner — production __missing__ "
-                   "signal absent; ";
+            err += "expected synthesis-bug error log from OnFinalizeWinner "
+                   "for nullopt grpc_response_status + empty error_type — "
+                   "production __missing__ signal absent; ";
         }
     } catch (const std::exception& e) {
         pass = false;
