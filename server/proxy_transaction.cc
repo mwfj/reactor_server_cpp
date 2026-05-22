@@ -550,6 +550,17 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
             const double elapsed = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() -
                 attempt_start_steady_).count();
+            // Mirror OnFinalizeWinner's SERVER-side fallback: for a
+            // bare 5xx attempt with no caller-supplied error_type,
+            // stringify the status code so the histogram still emits
+            // a meaningful error.type bucket. Computed once here and
+            // shared with both HTTP and gRPC histograms.
+            std::string effective_error = error_type;
+            if (effective_error.empty() && status_code >= 500
+                && status_code < 600) {
+                effective_error = std::to_string(status_code);
+            }
+
             if (cat.http_client_request_duration != nullptr) {
                 std::vector<std::pair<std::string, std::string>> labels;
                 labels.reserve(6);
@@ -563,8 +574,8 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
                     labels.emplace_back("http.response.status_code",
                                          std::to_string(status_code));
                 }
-                if (!error_type.empty()) {
-                    labels.emplace_back("error.type", error_type);
+                if (!effective_error.empty()) {
+                    labels.emplace_back("error.type", effective_error);
                 }
                 labels.emplace_back("reactor.upstream.service",
                                      service_name_);
@@ -575,15 +586,13 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
             // alongside the HTTP duration above so existing dashboards
             // keep working while gRPC-aware ones can use the dedicated
             // series. The label builder reads attempt_grpc_status_
-            // (per-attempt source-of-truth), NOT the request-scoped
-            // snapshot — a retried attempt that fails pre-response
-            // must not inherit the prior attempt's grpc-status, and
-            // the snapshot's value reflects the gateway's FINAL
-            // synthesis. Pre-headers transport failures (connect
-            // failure, deadline expiry, TLS handshake) leave
-            // attempt_grpc_status_ unset; the label builder emits
-            // `__missing__` for the histogram bucket so it stays
-            // distinct from a real UNKNOWN response.
+            // (per-attempt source-of-truth) and `effective_error` for
+            // the pre-status fallback — symmetric with the SERVER
+            // path. Pre-headers transport failures (connect failure,
+            // deadline expiry, TLS handshake) leave attempt_grpc_status_
+            // unset; the label builder emits `__missing__` for the
+            // status bucket and maps `effective_error` through
+            // `MapErrorTypeToGrpcCanonical` for the error.type bucket.
             if (is_grpc_ && obs_snapshot_ &&
                 cat.rpc_client_call_duration != nullptr) {
                 cat.rpc_client_call_duration->Record(
@@ -592,7 +601,7 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
                         *obs_snapshot_, attempt_grpc_status_,
                         upstream_host_,
                         upstream_port_,
-                        error_type));
+                        effective_error));
             }
 
             // Matching -1 for the +1 from SetupAttemptObservability.
@@ -646,27 +655,28 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
         }
     }
     if (!error_type.empty()) {
-        // For gRPC routes, the histogram emits `error.type` as the
-        // canonical UPPERCASE gRPC status name (via
-        // `MapErrorTypeToGrpcCanonical`). The span MUST agree so
-        // operator dashboards filtering by error.type can join span
-        // and metric records on the same value — otherwise pre-status
-        // failures (connect failure, deadline expiry pre-headers, TLS
-        // failure) land on span as lowercase `grpc_deadline_exceeded`
-        // and on histogram as uppercase `DEADLINE_EXCEEDED`, splitting
-        // the bucket. Non-gRPC routes keep the project's lowercase
-        // short-identifier convention.
-        const std::string& span_error_type =
-            is_grpc_
-                ? std::string(
-                      OBSERVABILITY_NAMESPACE::MapErrorTypeToGrpcCanonical(
-                          error_type))
-                : error_type;
-        span->SetStatus(OBSERVABILITY_NAMESPACE::SpanStatusCode::ERROR,
-                         span_error_type);
-        span->SetAttribute(
-            "error.type",
-            OBSERVABILITY_NAMESPACE::AttrValue(span_error_type));
+        // gRPC routes: histogram emits canonical UPPERCASE name via
+        // MapErrorTypeToGrpcCanonical; span MUST agree so dashboards
+        // joining on error.type don't split the bucket. Non-gRPC
+        // routes keep the project's lowercase convention. Branch by
+        // hand to avoid the ternary's common-type rule forcing a
+        // prvalue std::string construction on the non-gRPC path.
+        if (is_grpc_) {
+            const std::string span_error_type(
+                OBSERVABILITY_NAMESPACE::MapErrorTypeToGrpcCanonical(
+                    error_type));
+            span->SetStatus(OBSERVABILITY_NAMESPACE::SpanStatusCode::ERROR,
+                             span_error_type);
+            span->SetAttribute(
+                "error.type",
+                OBSERVABILITY_NAMESPACE::AttrValue(span_error_type));
+        } else {
+            span->SetStatus(OBSERVABILITY_NAMESPACE::SpanStatusCode::ERROR,
+                             error_type);
+            span->SetAttribute(
+                "error.type",
+                OBSERVABILITY_NAMESPACE::AttrValue(error_type));
+        }
     }
     // gRPC CLIENT-span finalize attributes via the shared helper.
     // Overwrites the HTTP-derived `error.type` on non-OK because the

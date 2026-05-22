@@ -239,30 +239,14 @@ ParseGrpcRetryPushbackResult ParseGrpcRetryPushback(
         if (k != "grpc-retry-pushback-ms") continue;
 
         // gRFC A6 grammar: signed 32-bit integer with no unnecessary
-        // leading zeros. Empty / sign-prefixed / leading-zero-prefixed
-        // / unparseable / overflow all map to Terminal ("do not retry").
-        //
-        // Sign prefix: any '-' means Terminal — the spec says negative
-        // values are Terminal, and "-0" (textually negative zero)
-        // signals operator intent of "do not retry" even though it
-        // would parse numerically to zero. Symmetric with the
-        // leading-zero gate that catches "-00" / "-05".
-        //
-        // Leading zeros: "00050" would be silently accepted by
-        // from_chars as 50, turning a non-conforming pushback into a
-        // permissive retry. Exactly "0" is valid (zero-length retry);
-        // "0" followed by more digits is not.
+        // leading zeros; empty / negative / unparseable / overflow /
+        // leading-zero-prefixed all map to Terminal ("do not retry").
+        // The '-' early-reject MUST run BEFORE from_chars to catch
+        // "-0" — from_chars would otherwise parse it as numeric 0
+        // (Delay/0ms = retry immediately) and silently turn an
+        // operator-intended "do not retry" into a permissive retry.
         const char* first = v.data();
         const char* last = v.data() + v.size();
-        // The '-' early-reject MUST run BEFORE from_chars below — it
-        // catches "-0", which from_chars would otherwise parse to
-        // numeric 0 (State::Delay/0ms = retry immediately) and silently
-        // turn an operator-intended "do not retry" into a permissive
-        // retry. The leading-zero gate at the next line handles "-00"
-        // and "-05" via from_chars's sign handling but does NOT catch
-        // bare "-0". Keep this early-return as the canonical
-        // sign-prefix rejection; do not drop it in a refactor that
-        // delegates sign handling to from_chars.
         if (first == last || *first == '-') {
             out.state = ParseGrpcRetryPushbackResult::State::Terminal;
             return out;
@@ -273,10 +257,6 @@ ParseGrpcRetryPushbackResult ParseGrpcRetryPushback(
         }
         int parsed = 0;
         const auto fc = std::from_chars(first, last, parsed);
-        // `from_chars` rejects '+' prefix, whitespace, trailing junk,
-        // and overflow. The negative-result check would be dead now
-        // (sign prefix already rejected) — kept as defense-in-depth
-        // for the unsigned-cast contract.
         if (fc.ec != std::errc{} || fc.ptr != last || parsed < 0) {
             out.state = ParseGrpcRetryPushbackResult::State::Terminal;
             return out;

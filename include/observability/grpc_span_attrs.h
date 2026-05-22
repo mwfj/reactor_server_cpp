@@ -38,59 +38,89 @@ inline bool IsGrpcServerErrorStatus(int code) noexcept {
     }
 }
 
-// Map an internal HTTP-style error tag (lowercase_snake produced by
-// ErrorTypeForResult — "connect_failure", "timeout", etc., or the
-// stringified HTTP status code "500"/"502"/...) to the canonical
-// UPPERCASE gRPC status name expected on the rpc.* metric
-// `error.type` label. Returns empty on empty input; non-empty input
-// always returns a non-empty canonical name (default "INTERNAL")
-// because the OTel RPC metric semconv contract is that `error.type`
-// is present on every failed call.
+// Map an internal HTTP-style error tag to the canonical UPPERCASE
+// gRPC status name expected on the rpc.* metric `error.type` label.
+// Returns empty on empty input; non-empty input always returns a
+// non-empty canonical name (default "UNKNOWN") because the OTel RPC
+// metric semconv contract is that `error.type` is present on every
+// failed call.
 //
-// Mapping uses the canonical HTTP→gRPC table (mirrors
-// `MapHttpToGrpcStatus` in `grpc_status.cc`) so that span / metric
-// emit sites share one mapping and a future addition only needs to
-// update both this helper AND the runtime mapper.
+// MUST stay byte-for-byte aligned with `MapProxyResultToGrpcStatus`
+// in `grpc_status.cc` so the metric label, the SetStatus description,
+// and the wire `grpc-status` ALL carry the same canonical bucket
+// (otherwise dashboards joining spans to metrics on `error.type`
+// split the bucket on the most important retry-targeted failure
+// modes). The cases below are grouped by canonical destination AND
+// commented with the corresponding RESULT_* code so a future
+// `ErrorTypeForResult` / `MapProxyResultToGrpcStatus` change only
+// needs to update both files in parallel. Stringified HTTP status
+// codes ("500"/"502"/...) are the effective_error fallback for bare
+// 5xx synthesis paths on a gRPC route — mirror `MapHttpToGrpcStatus`.
+// Validity is enforced by a consistency unit test that walks every
+// RESULT_* and asserts parity.
 inline std::string_view MapErrorTypeToGrpcCanonical(std::string_view tag) {
     if (tag.empty()) return {};
-    // Internal ErrorTypeForResult tags (lowercase_snake).
-    if (tag == "connect_failure" || tag == "upstream_disconnect" ||
-        tag == "upstream_truncated" || tag == "checkout_failed" ||
-        tag == "pool_exhausted" || tag == "circuit_open" ||
-        tag == "retry_budget_exhausted" || tag == "goaway_unprocessed" ||
-        tag == "goaway_maybe_processed" || tag == "h2_alpn_not_negotiated") {
+    // Wire UNAVAILABLE. Mirrors MapProxyResultToGrpcStatus:
+    //   RESULT_CHECKOUT_FAILED          → "connect_failure"
+    //   RESULT_RESPONSE_TIMEOUT         → "timeout"
+    //   RESULT_UPSTREAM_DISCONNECT      → "upstream_disconnect"
+    //   RESULT_POOL_EXHAUSTED           → "pool_exhausted"
+    //   RESULT_CIRCUIT_OPEN             → "circuit_open"
+    //   RESULT_RETRY_BUDGET_EXHAUSTED   → "retry_budget_exhausted"
+    //   RESULT_GOAWAY_UNPROCESSED       → "goaway_unprocessed"
+    //   RESULT_GOAWAY_MAYBE_PROCESSED   → "goaway_maybe_processed"
+    //   RESULT_H2_ALPN_NOT_NEGOTIATED   → "h2_alpn_not_negotiated"
+    if (tag == "connect_failure" || tag == "timeout" ||
+        tag == "upstream_disconnect" || tag == "pool_exhausted" ||
+        tag == "circuit_open" || tag == "retry_budget_exhausted" ||
+        tag == "goaway_unprocessed" || tag == "goaway_maybe_processed" ||
+        tag == "h2_alpn_not_negotiated") {
         return "UNAVAILABLE";
     }
-    if (tag == "timeout" || tag == "grpc_deadline_exceeded" ||
-        tag == "response_timeout") {
+    // Wire DEADLINE_EXCEEDED. Mirrors MapProxyResultToGrpcStatus:
+    //   RESULT_GRPC_DEADLINE_EXCEEDED   → "grpc_deadline_exceeded"
+    if (tag == "grpc_deadline_exceeded") {
         return "DEADLINE_EXCEEDED";
     }
-    if (tag == "client_disconnect" || tag == "cancelled") {
-        return "CANCELLED";
+    // Wire INTERNAL. Mirrors MapProxyResultToGrpcStatus:
+    //   RESULT_SEND_FAILED              → "send_failed"
+    //   RESULT_PARSE_ERROR              → "parse_error"
+    //   RESULT_RESPONSE_TOO_LARGE       → "response_too_large"
+    //   RESULT_TRUNCATED_RESPONSE       → "upstream_truncated"
+    //   RESULT_RETRY_DENIED_*           → "retry_denied_*"
+    if (tag == "send_failed" || tag == "parse_error" ||
+        tag == "response_too_large" || tag == "upstream_truncated" ||
+        tag == "retry_denied_streaming_source_consumed" ||
+        tag == "retry_denied_streaming_body_on_wire" ||
+        tag == "retry_denied_non_idempotent_headers_queued") {
+        return "INTERNAL";
     }
+    // Wire RESOURCE_EXHAUSTED. Mirrors MapProxyResultToGrpcStatus:
+    //   RESULT_REQUEST_BODY_LIMIT_EXCEEDED → "request_body_limit_exceeded"
     if (tag == "request_body_limit_exceeded") {
         return "RESOURCE_EXHAUSTED";
     }
+    // Wire UNIMPLEMENTED. Mirrors MapProxyResultToGrpcStatus:
+    //   RESULT_H2_METHOD_NOT_SUPPORTED  → "h2_method_not_supported"
     if (tag == "h2_method_not_supported") {
         return "UNIMPLEMENTED";
     }
     // Stringified HTTP status codes (effective_error fallback for
     // bare 5xx on a gRPC route — see observability_manager.cc).
     // Mirrors `MapHttpToGrpcStatus`.
-    if (tag == "500") return "INTERNAL";
-    if (tag == "502" || tag == "503" || tag == "504") return "UNAVAILABLE";
-    if (tag == "429")                                  return "UNAVAILABLE";
+    if (tag == "500" || tag == "400")                  return "INTERNAL";
+    if (tag == "502" || tag == "503" || tag == "504" ||
+        tag == "429")                                  return "UNAVAILABLE";
     if (tag == "401")                                  return "UNAUTHENTICATED";
     if (tag == "403")                                  return "PERMISSION_DENIED";
     if (tag == "404" || tag == "405")                  return "UNIMPLEMENTED";
     if (tag == "413")                                  return "RESOURCE_EXHAUSTED";
-    if (tag == "400")                                  return "INTERNAL";
-    // Unknown / unmapped tags (parse_error, send_failed,
-    // response_too_large, truncated_response, etc.) surface as
-    // INTERNAL — the generic "something went wrong server-side"
-    // bucket. Non-empty always returns non-empty so the caller can
-    // emit without a separate gate.
-    return "INTERNAL";
+    // Default mirrors `MapProxyResultToGrpcStatus`'s default —
+    // unrecognized tag means an unknown failure class. "upstream_error"
+    // (ErrorTypeForResult's default for unhandled RESULT_*) lands here.
+    // UNKNOWN matches the wire's catchall and lets dashboards detect
+    // mapper drift.
+    return "UNKNOWN";
 }
 
 // Stamp identity attrs (`rpc.system.name` canonical + legacy

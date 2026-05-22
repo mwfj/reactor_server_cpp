@@ -3100,19 +3100,17 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
                     idx + " ('" + u.name +
                     "'): proxy.protocol must be one of auto|grpc|rest");
             }
-            // `retry_on_grpc_unavailable` only applies on gRPC routes.
-            // Warn on non-gRPC routes — the runtime gate at
-            // proxy_handler.cc forces the flag to false when
-            // protocol != "grpc", so the config snapshot stays faithful
-            // to what the operator wrote but the trailer-status retry
-            // path is never armed for non-gRPC traffic.
+            // `retry_on_grpc_unavailable` applies to runtime-gRPC
+            // routes — protocol "grpc" (forced) OR "auto" (classified
+            // per-request from content-type). Only protocol "rest"
+            // (explicit opt-out) silently ignores the flag.
             if (u.proxy.retry.retry_on_grpc_unavailable &&
-                u.proxy.protocol != "grpc") {
+                u.proxy.protocol == "rest") {
                 logging::Get()->warn(
                     "{} ('{}'): proxy.retry.retry_on_grpc_unavailable "
-                    "ignored — applies only when proxy.protocol == \"grpc\" "
-                    "(current value: \"{}\")",
-                    idx, u.name, u.proxy.protocol);
+                    "ignored — proxy.protocol = \"rest\" suppresses "
+                    "gRPC classification regardless of content-type",
+                    idx, u.name);
             }
             // `retry_on_grpc_unavailable` + default (auto) buffering
             // can miss the OnTrailers defensive retry path: streaming
