@@ -33,8 +33,7 @@ public:
     // forces the can-retry gate to false, fires ReportBreakerOutcome, and
     // returns false WITHOUT calling DeliverTerminalError so the caller
     // can forward the upstream's actual Trailers-Only response verbatim.
-    static constexpr int PUSHBACK_TERMINAL_SENTINEL =
-        std::numeric_limits<int>::min();
+    static constexpr int PUSHBACK_TERMINAL_SENTINEL = std::numeric_limits<int>::min();
 
     explicit RetryPolicy(const Config& config);
 

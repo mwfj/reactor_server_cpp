@@ -158,11 +158,14 @@ inline void StampGrpcSpanIdentityAttrs(Span& span,
     }
 }
 
-// Internal helper: stamp identity-independent response attrs that are
-// the same for SERVER and CLIENT (rpc.response.status_code +
+// Internal helper: stamp identity-independent response attrs that
+// are the same for SERVER and CLIENT (rpc.response.status_code +
 // rpc.grpc.status_code). Returns the parsed code when present.
-namespace detail {
-inline std::optional<int> StampGrpcResponseStatusAttrs(
+// `Internal*` prefix marks the helper as implementation-only — the
+// project's namespace convention is UPPER_SNAKE_CASE only, so a
+// nested lowercase `detail::` would violate it; the prefix is the
+// header-inline equivalent of an anonymous namespace in .cc.
+inline std::optional<int> InternalStampGrpcResponseStatusAttrs(
     Span& span, std::optional<int> grpc_status_opt) {
     if (!grpc_status_opt.has_value()) return std::nullopt;
     const int code = *grpc_status_opt;
@@ -173,7 +176,6 @@ inline std::optional<int> StampGrpcResponseStatusAttrs(
                       AttrValue(static_cast<int64_t>(code)));
     return code;
 }
-}  // namespace detail
 
 // SERVER-side response stamp: rpc.response.status_code +
 // rpc.grpc.status_code always; error.type + SpanStatusCode::ERROR ONLY
@@ -181,7 +183,8 @@ inline std::optional<int> StampGrpcResponseStatusAttrs(
 // when a status was supplied.
 inline bool StampGrpcServerSpanResponseAttrs(
     Span& span, std::optional<int> grpc_status_opt) {
-    const auto code_opt = detail::StampGrpcResponseStatusAttrs(span, grpc_status_opt);
+    const auto code_opt =
+        InternalStampGrpcResponseStatusAttrs(span, grpc_status_opt);
     if (!code_opt.has_value()) return false;
     const int code = *code_opt;
     if (IsGrpcServerErrorStatus(code)) {
@@ -200,7 +203,8 @@ inline bool StampGrpcServerSpanResponseAttrs(
 // supplied.
 inline bool StampGrpcClientSpanResponseAttrs(
     Span& span, std::optional<int> grpc_status_opt) {
-    const auto code_opt = detail::StampGrpcResponseStatusAttrs(span, grpc_status_opt);
+    const auto code_opt =
+        InternalStampGrpcResponseStatusAttrs(span, grpc_status_opt);
     if (!code_opt.has_value()) return false;
     const int code = *code_opt;
     if (code != GRPC_NAMESPACE::GrpcStatus::OK) {
@@ -214,11 +218,11 @@ inline bool StampGrpcClientSpanResponseAttrs(
     return true;
 }
 
-namespace detail {
-// Shared label-vector base: rpc.system.name + rpc.method (with
-// __missing__ substitution). Both SERVER and CLIENT histograms emit
-// these unconditionally.
-inline void AppendGrpcBaseLabels(
+// Internal helper: shared label-vector base (rpc.system.name +
+// rpc.method with __missing__ substitution). Both SERVER and CLIENT
+// histograms emit these unconditionally. `Internal*` prefix — see
+// `InternalStampGrpcResponseStatusAttrs` rationale above.
+inline void InternalAppendGrpcBaseLabels(
     std::vector<std::pair<std::string, std::string>>& labels,
     const ObservabilitySnapshot& snap) {
     labels.emplace_back(std::string(SEMCONV_NAMESPACE::kRpcSystemName),
@@ -230,15 +234,15 @@ inline void AppendGrpcBaseLabels(
             : snap.grpc_fully_qualified_method());
 }
 
-// Emit rpc.response.status_code + (conditional) error.type given the
-// gRPC status, kind-specific error predicate, and HTTP-style fallback
-// tag (for pre-status failures). Centralizes the canonical-uppercase
-// contract — fallback tag is mapped to a canonical gRPC name BEFORE
-// emit so error.type stays in a single bucket regardless of whether
-// the failure was observed as a gRPC trailer or a pre-status transport
-// fault.
+// Internal helper: emit rpc.response.status_code + (conditional)
+// error.type given the gRPC status, kind-specific error predicate,
+// and HTTP-style fallback tag (for pre-status failures). Centralizes
+// the canonical-uppercase contract — fallback tag is mapped to a
+// canonical gRPC name BEFORE emit so error.type stays in a single
+// bucket regardless of whether the failure was observed as a gRPC
+// trailer or a pre-status transport fault.
 template <typename ErrorPredicate>
-void AppendGrpcStatusLabels(
+void InternalAppendGrpcStatusLabels(
     std::vector<std::pair<std::string, std::string>>& labels,
     std::optional<int> grpc_status_opt,
     ErrorPredicate is_error,
@@ -266,7 +270,6 @@ void AppendGrpcStatusLabels(
             std::string(MapErrorTypeToGrpcCanonical(fallback_error_type)));
     }
 }
-}  // namespace detail
 
 // Build the canonical label vector for `rpc.server.call.duration`.
 // Labels: rpc.system.name (always "grpc"), rpc.method (or
@@ -281,8 +284,8 @@ BuildGrpcServerDurationLabels(const ObservabilitySnapshot& snap,
                               std::string_view fallback_error_type = {}) {
     std::vector<std::pair<std::string, std::string>> labels;
     labels.reserve(4);
-    detail::AppendGrpcBaseLabels(labels, snap);
-    detail::AppendGrpcStatusLabels(labels, grpc_status_opt,
+    InternalAppendGrpcBaseLabels(labels, snap);
+    InternalAppendGrpcStatusLabels(labels, grpc_status_opt,
                                     IsGrpcServerErrorStatus,
                                     fallback_error_type);
     return labels;
@@ -311,8 +314,8 @@ BuildGrpcClientDurationLabels(const ObservabilitySnapshot& snap,
                               std::string_view fallback_error_type = {}) {
     std::vector<std::pair<std::string, std::string>> labels;
     labels.reserve(6);
-    detail::AppendGrpcBaseLabels(labels, snap);
-    detail::AppendGrpcStatusLabels(
+    InternalAppendGrpcBaseLabels(labels, snap);
+    InternalAppendGrpcStatusLabels(
         labels, grpc_status_opt,
         [](int code) {
             return code != GRPC_NAMESPACE::GrpcStatus::OK;

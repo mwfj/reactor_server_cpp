@@ -543,8 +543,7 @@ void ObservabilityManager::OnFinalizeWinner(
     if (snap.is_grpc() && catalog_.rpc_server_call_duration != nullptr) {
         const auto duration_ns =
             std::chrono::steady_clock::now() - snap.start_steady;
-        const double duration_s =
-            std::chrono::duration<double>(duration_ns).count();
+        const double duration_s = std::chrono::duration<double>(duration_ns).count();
         // Empty grpc_response_status at SERVER finalize falls into
         // two classes:
         //   (a) legitimate pre-status failures (client_disconnect /
@@ -651,16 +650,15 @@ void ObservabilityManager::OnFinalizeWinner(
             }
         }
 
-        // gRPC SERVER-span attributes. SERVER finalize reads the
-        // request-scoped snapshot status (the FINAL delivered status,
-        // post-synthesis); the helper sets error.type +
-        // SpanStatusCode::ERROR ONLY for the OTel SERVER-error
-        // restricted set. Pre-status failures (client_disconnect /
-        // mid-handshake H2 abort / handler_threw before any synthesis
-        // path ran) leave grpc_response_status_ unset — without a
-        // fallback the SERVER span would carry no error.type at all
-        // (the HTTP-derived block above is gated on !is_grpc()). For
-        // those, derive a canonical error.type from effective_error
+        // gRPC SERVER-span attributes. SERVER finalize reads the request-scoped snapshot status 
+        // (the FINAL delivered status, post-synthesis); 
+        // the helper sets error.type + SpanStatusCode::ERROR ONLY for the OTel SERVER-error
+        // restricted set. 
+        // Pre-status failures (client_disconnect / mid-handshake H2 abort / handler_threw before any synthesis
+        // path ran) leave grpc_response_status_ unset — without a fallback 
+        // the SERVER span would carry no error.type at all
+        // (the HTTP-derived block above is gated on !is_grpc()). 
+        // For those, derive a canonical error.type from effective_error
         // via the same mapper the histogram fallback uses, and set
         // SpanStatusCode::ERROR when the canonical name is itself in
         // the OTel SERVER-error set (UNAVAILABLE / DEADLINE_EXCEEDED /
@@ -670,8 +668,7 @@ void ObservabilityManager::OnFinalizeWinner(
             StampGrpcSpanIdentityAttrs(*snap.inbound_span, snap);
             if (!snap.grpc_response_status().has_value() &&
                 !effective_error.empty()) {
-                const auto canonical =
-                    MapErrorTypeToGrpcCanonical(effective_error);
+                const auto canonical = MapErrorTypeToGrpcCanonical(effective_error);
                 if (!canonical.empty()) {
                     const std::string canonical_str(canonical);
                     snap.inbound_span->SetAttribute(
@@ -683,8 +680,7 @@ void ObservabilityManager::OnFinalizeWinner(
                     }
                 }
             }
-            StampGrpcServerSpanResponseAttrs(
-                *snap.inbound_span, snap.grpc_response_status());
+            StampGrpcServerSpanResponseAttrs(*snap.inbound_span, snap.grpc_response_status());
         }
 
         // Idempotent + dispatcher-thread-only. The shutdown kill path

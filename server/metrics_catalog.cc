@@ -168,22 +168,17 @@ void MetricsCatalog::Build(ObservabilityManager& manager, MetricsCatalog& out) {
                       {"outcome", 8}}));
 
     // RPC / gRPC -----------------------------------------------------
-    // `rpc.method` is high-cardinality (fully-qualified
-    // service/method); cap at 100 to bound exposition + OTLP load while
-    // leaving room for a typical microservice surface. Overflow rewrites
-    // to `__overflow__`. `rpc.system.name` and `rpc.response.status_code`
-    // are bounded by the protocol (`"grpc"` only today; 17 grpc-status
-    // names) — no explicit cap needed beyond kDefaultGenericCap.
+    // `rpc.method` is high-cardinality (fully-qualified service/method); 
+    // cap at 100 to bound exposition + OTLP load while leaving room for a typical microservice surface. 
+    //Overflow rewrites to `__overflow__`. `rpc.system.name` and `rpc.response.status_code`
+    // are bounded by the protocol (`"grpc"` only today; 17 grpc-status names) — no explicit cap needed beyond kDefaultGenericCap.
     constexpr size_t kRpcMethodCap = 100;
-    // SERVER and CLIENT RPC histograms have DIFFERENT label sets per
-    // OTel RPC metrics semconv: server.address/server.port are
-    // REQUIRED on rpc.client.call.duration and ABSENT from
-    // rpc.server.call.duration (the gateway IS the server — its own
-    // address is uninteresting for analysis). `error.type` is a
-    // CONDITIONAL label on both (cap defaults to kDefaultGenericCap;
-    // 17 canonical grpc status names + a couple sentinels stay well
-    // under it). `server.address` capped at kDefaultGenericCap, which
-    // bounds upstream-host cardinality; production deployments
+    // SERVER and CLIENT RPC histograms have DIFFERENT label sets per OTel RPC metrics semconv: 
+    // server.address/server.port are REQUIRED on rpc.client.call.duration and ABSENT from
+    // rpc.server.call.duration (the gateway IS the server — its own address is uninteresting for analysis). 
+    // `error.type` is a CONDITIONAL label on both (cap defaults to kDefaultGenericCap;
+    // 17 canonical grpc status names + a couple sentinels stay well under it). 
+    // `server.address` capped at kDefaultGenericCap, which bounds upstream-host cardinality; production deployments
     // typically have at most a few dozen distinct upstreams.
     const auto kRpcServerDurationCatalog =
         MakeCatalog({std::string(SEMCONV_NAMESPACE::kRpcSystemName),

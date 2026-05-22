@@ -2354,8 +2354,8 @@ bool ProxyTransaction::OnHeaders(
     // at upstream_h2_connection.cc:1216 to debug for already-detached
     // streams.
     if (h2_path_ && is_grpc_ &&
-        head.framing ==
-            UPSTREAM_CALLBACKS_NAMESPACE::UpstreamResponseHead::Framing::NO_BODY) {
+        head.framing == UPSTREAM_CALLBACKS_NAMESPACE::UpstreamResponseHead::Framing::NO_BODY) {
+            
         if (MaybeTriggerGrpcTrailerStatusRetry(head.headers)) {
             return false;
         }

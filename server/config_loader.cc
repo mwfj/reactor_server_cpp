@@ -880,8 +880,7 @@ ServerConfig ConfigLoader::LoadFromString(const std::string& json_str) {
                     upstream.proxy.retry.retry_on_timeout = r.value("retry_on_timeout", false);
                     upstream.proxy.retry.retry_on_disconnect = r.value("retry_on_disconnect", true);
                     upstream.proxy.retry.retry_non_idempotent = r.value("retry_non_idempotent", false);
-                    upstream.proxy.retry.retry_on_grpc_unavailable =
-                        r.value("retry_on_grpc_unavailable", false);
+                    upstream.proxy.retry.retry_on_grpc_unavailable = r.value("retry_on_grpc_unavailable", false);
                 }
 
                 // Inline per-proxy auth policy. `applies_to` is derived from
