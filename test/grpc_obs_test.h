@@ -2918,6 +2918,153 @@ void TestX6_DeadlineSurvivesAcceptedRetry() {
 }
 
 // ---------------------------------------------------------------------------
+// X7: gRPC deadline fires DURING retry backoff sleep + stale backoff
+//     callback does NOT dispatch a stray upstream attempt.
+//
+//     Setup: client grpc-timeout = 200ms. Attempt 1 returns Trailers-Only
+//     UNAVAILABLE + grpc-retry-pushback-ms: 800 (longer than remaining
+//     budget). Expected sequence:
+//       - Gateway accepts the retry, schedules the backoff callback for
+//         ~800ms via EnQueueDelayed.
+//       - ResetForRetryAttempt re-arms the gRPC deadline with remaining
+//         budget (~199ms).
+//       - Deadline expires at ~200ms total → LocalAbortAndDeliver
+//         synthesizes DEADLINE_EXCEEDED to the client.
+//       - At ~800ms, the backoff callback finally fires. WITHOUT the
+//         terminal-state gate (complete_cb_invoked_), it would call
+//         AttemptCheckout and dispatch a stray request to the upstream
+//         AFTER the client already received DEADLINE_EXCEEDED.
+//
+//     Asserts:
+//       - Wire grpc-status: 4 (DEADLINE_EXCEEDED) — NOT 14.
+//       - Elapsed ~200ms (NOT ~800ms — deadline fires BEFORE pushback).
+//       - backend_hits == 1 (no stray attempt 2 dispatched).
+// ---------------------------------------------------------------------------
+void TestX7_PushbackBeyondDeadlineNoStrayRetry() {
+    std::cout << "\n[TEST] X7: pushback > remaining deadline → DEADLINE_EXCEEDED + no stray retry..."
+              << std::endl;
+    try {
+        std::atomic<int> backend_hits{0};
+        HttpServer backend(MakeBackendConfig());
+        backend.PostAsync(
+            "/x.Svc/X7",
+            [&backend_hits](
+                const HttpRequest&,
+                HttpRouter::InterimResponseSender,
+                HttpRouter::ResourcePusher,
+                HttpRouter::StreamingResponseSender stream_sender,
+                HttpRouter::AsyncCompletionCallback) {
+                ++backend_hits;
+                HttpResponse head;
+                head.Status(200).Header("content-type", "application/grpc")
+                    // Declare BOTH trailers — RFC 7230 §4.4 drops
+                    // undeclared trailers from H1 senders (the test
+                    // backend is H1), so without this the gateway
+                    // never sees grpc-retry-pushback-ms.
+                    .Header("Trailer",
+                            "grpc-status, grpc-retry-pushback-ms");
+                if (stream_sender.SendHeaders(head) < 0) return;
+                // UNAVAILABLE + pushback well past the client's
+                // 200ms grpc-timeout, so the deadline fires during
+                // the backoff sleep.
+                (void)stream_sender.End({
+                    {"grpc-status",            "14"},
+                    {"grpc-retry-pushback-ms", "800"},
+                });
+            });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        ServerConfig gw_cfg = MakeObsTestConfig();
+        auto upstream_cfg = MakeGrpcUpstreamConfig(
+            "127.0.0.1", backend_runner.GetPort(),
+            "/x.Svc/X7",
+            /*max_retries=*/2,
+            /*retry_on_grpc_unavailable=*/true);
+        upstream_cfg.proxy.response_timeout_ms = 10000;
+        gw_cfg.upstreams.push_back(upstream_cfg);
+        HttpServer gw(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gw);
+
+        bool pass = true;
+        std::string err;
+        std::chrono::steady_clock::duration elapsed{};
+        std::string r_grpc_status;
+        {
+            TrailerAwareHttp2Client client;
+            if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
+                pass = false; err = "connect failed";
+            } else {
+                const auto t0 = std::chrono::steady_clock::now();
+                auto resp = client.SendRequest(
+                    "POST", "/x.Svc/X7", "",
+                    {{"content-type", "application/grpc"},
+                     {"te", "trailers"},
+                     {"grpc-timeout", "200m"}});
+                elapsed = std::chrono::steady_clock::now() - t0;
+                if (resp.error) { pass = false; err += "client error; "; }
+                auto find_kv = [](const auto& kvs,
+                                   const std::string& key) -> std::string {
+                    for (const auto& [k, v] : kvs) {
+                        if (k == key) return v;
+                    }
+                    return {};
+                };
+                r_grpc_status = find_kv(resp.headers, "grpc-status");
+                if (r_grpc_status.empty()) {
+                    r_grpc_status = find_kv(resp.trailers, "grpc-status");
+                }
+            }
+            client.Disconnect();
+        }
+        // Wait past the 800ms pushback so the backoff callback would
+        // have fired by now. Without the terminal gate, this is where
+        // a stray AttemptCheckout would race in.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)
+                .count();
+        if (r_grpc_status != "4") {
+            pass = false;
+            err += "grpc-status='" + r_grpc_status +
+                   "' (expected '4' DEADLINE_EXCEEDED — deadline must "
+                   "fire BEFORE the 800ms pushback elapses); ";
+        }
+        // Deadline fires at ~200ms (client-supplied grpc-timeout).
+        // Lower bound: 80ms catches premature deadline. Upper bound:
+        // 600ms catches the case where the deadline got extended by
+        // the pushback or never re-armed.
+        if (elapsed_ms < 80 || elapsed_ms > 600) {
+            pass = false;
+            err += "elapsed_ms=" + std::to_string(elapsed_ms) +
+                   " (expected ~200ms; <80ms = deadline fired too "
+                   "early; >600ms = deadline didn't fire and we waited "
+                   "for the 800ms pushback); ";
+        }
+        // backend_hits MUST be 1 — only the initial UNAVAILABLE attempt.
+        // The stale backoff callback firing AttemptCheckout after the
+        // deadline-driven LocalAbortAndDeliver would produce a second
+        // backend hit.
+        const int hits = backend_hits.load();
+        if (hits != 1) {
+            pass = false;
+            err += "backend_hits=" + std::to_string(hits) +
+                   " (expected 1 — only attempt 1; if hits=2 the stale "
+                   "backoff callback dispatched a stray upstream request "
+                   "after the deadline already delivered DEADLINE_EXCEEDED "
+                   "to the client); ";
+        }
+        TestFramework::RecordTest(
+            "gRPC obs X7: pushback > remaining deadline — no stray retry after DEADLINE_EXCEEDED",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "gRPC obs X7: pushback > remaining deadline — no stray retry after DEADLINE_EXCEEDED",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 inline void RunAllTests() {
@@ -2961,6 +3108,7 @@ inline void RunAllTests() {
     TestX4_AcceptedRetryStillFeedsBreaker();
     TestX5_AutoProtocolGrpcRetry();
     TestX6_DeadlineSurvivesAcceptedRetry();
+    TestX7_PushbackBeyondDeadlineNoStrayRetry();
 }
 
 }  // namespace GrpcObsTests

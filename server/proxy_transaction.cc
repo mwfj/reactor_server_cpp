@@ -3250,6 +3250,21 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
             bool enqueued = dispatcher_->EnQueueDelayed(
                 [self]() {
                     if (self->cancelled_) return;
+                    // Terminal-state gates: the backoff sleep can
+                    // overlap with any abort path (gRPC deadline
+                    // expiry via LocalAbortAndDeliver, kill-loop
+                    // drain, dtor-backstop). Without these checks,
+                    // AttemptCheckout would overwrite the
+                    // terminal state and — on a reusable H2 session
+                    // — dispatch a stray upstream request AFTER the
+                    // client already received DEADLINE_EXCEEDED.
+                    // Mirrors the gate set on the deadline closure
+                    // in ArmGrpcDeadline.
+                    if (self->IsKilledForShutdown()) return;
+                    if (self->complete_cb_invoked_.load(
+                            std::memory_order_acquire)) {
+                        return;
+                    }
                     if (self->holding_retryable_5xx_response_) {
                         self->BeginRetryAttemptFromHeld5xx();
                         return;
