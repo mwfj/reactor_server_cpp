@@ -10,17 +10,22 @@
 //     O4  rpc.client.call.duration histogram emitted on proxy attempt
 //     O5  rpc.service project-local label present on SERVER span
 //     O6  rpc.response.status_code populated from snapshot grpc_response_status_
-//     O7  Middleware-reject snapshots the synthesized gRPC status (UNAUTHENTICATED)
-//     O8  (skipped — grpc_response_status_ always set by production paths;
-//          exercising "__missing__" log path without surgery is infeasible)
+//     O7  Middleware-reject snapshots the synthesized gRPC status
+//         (UNAUTHENTICATED) AND asserts error.type is ABSENT on the
+//         SERVER span (UNAUTHENTICATED is not in the OTel server-error set)
+//     O8  __missing__ label substitution for nullopt grpc_response_status_
+//         AND OnFinalizeWinner error-logs the synthesis-bug case (empty
+//         grpc_response_status + empty error_type) via spdlog ringbuffer
 //     O9  CLIENT (per-attempt) span carries rpc.method + rpc.system.name
+//     O9b CLIENT spans on a retried chain carry per-attempt grpc-status
+//         (no leakage from the request-scoped snapshot)
 //     O10 Service + method extracted from /<pkg.Svc>/<Method> path
 //     O11 rpc.grpc.status_code (int) + rpc.response.status_code (string) both set
 //     O12 rpc.server.call.duration histogram unit is "s"
 //     O13 rpc.client.call.duration histogram count increments per attempt
 //     O14 rpc.method cardinality-cap overflow rewrites to __overflow__
 //
-//   Trailer-status retry (TestR1-TestR12):
+//   Trailer-status retry (TestR1-TestR11):
 //     R1  UNAVAILABLE trailers + retry_on_grpc_unavailable=true retries once
 //     R2  UNAVAILABLE trailers (no body) via buffered relay also retries
 //     R3  pushback header with exact delay is honored (Delay state)
@@ -31,13 +36,21 @@
 //     R8  retry budget exhaustion stops further retries
 //     R9  max_retries=1 stops after one retry attempt
 //     R10 retry is denied when body bytes have been forwarded (data on wire)
-//     R11 (skipped — constructing response_committed_=true before trailers
-//          arrive via a real proxy chain without surgery is infeasible)
+//     R11 streaming-commit blocks retry but breaker observes + opens at threshold;
+//         third request hits open circuit and is synthesized as UNAVAILABLE
 //
-//   Auxiliary (TestX1-TestX3):
-//     X1  rpc.system.name present (canonical OTel RPC key, value = "grpc")
-//     X2  legacy rpc.system key dual-emitted alongside rpc.system.name
+//   Auxiliary (TestX3-TestX7):
 //     X3  circuit-breaker counts GRPC UNAVAILABLE as RESPONSE_5XX failure
+//     X4  accepted retry on UNAVAILABLE still feeds breaker (decoupled from
+//         retry eligibility — fires regardless of accepted/denied)
+//     X5  protocol="auto" + content-type=application/grpc trailer-status retry
+//         (runtime is_grpc_ gate engages even when route protocol is not "grpc")
+//     X6  gRPC deadline survives an accepted trailer-status retry
+//         (ResetForRetryAttempt re-arms with remaining budget)
+//     X7  pushback > remaining deadline → DEADLINE_EXCEEDED + stale backoff
+//         callback does NOT dispatch a stray upstream attempt
+//     (TestX1 + TestX2 folded into TestO1's combined SERVER+CLIENT
+//      rpc.system.name + legacy rpc.system dual-emit assertion)
 
 #include "test_framework.h"
 #include "test_server_runner.h"
