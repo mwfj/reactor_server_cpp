@@ -33,7 +33,19 @@ ProxyHandler::ProxyHandler(
           config.retry.retry_on_5xx,
           config.retry.retry_on_timeout,
           config.retry.retry_on_disconnect,
-          config.retry.retry_non_idempotent
+          config.retry.retry_non_idempotent,
+          // `retry_on_grpc_unavailable` applies on routes that classify
+          // as gRPC at runtime — either explicit `protocol: "grpc"`
+          // OR `protocol: "auto"` where the classifier accepts
+          // application/grpc traffic via grpc_synthesis.cc::
+          // ClassifyRequest. The actual per-request gate is
+          // ProxyTransaction::is_grpc_ (set by the classifier); this
+          // config-time field only force-disables the policy when the
+          // operator has explicitly opted OUT of gRPC handling via
+          // protocol: "rest". REST routes never reach the gRPC retry
+          // hook regardless of this flag, but disabling it here makes
+          // the config snapshot accurately reflect the runtime gate.
+          config.protocol != "rest" && config.retry.retry_on_grpc_unavailable
       })
 {
     // Precompute static_prefix for strip_prefix path rewriting.

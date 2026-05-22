@@ -9,6 +9,7 @@
 #include "http/http_request.h"
 #include "http/http_response.h"
 #include "http/route_options.h"
+#include "observability/grpc_span_attrs.h"
 #include "upstream/proxy_transaction.h"
 
 #include <iostream>
@@ -609,6 +610,205 @@ void TestParseGrpcRetryPushback_UnparseableTerminal() {
                                "");
 }
 
+void TestParseGrpcRetryPushback_LeadingZeroTerminal() {
+    std::cout << "\n[TEST] ParseGrpcRetryPushback: edge cases → Terminal" << std::endl;
+    bool pass = true;
+    std::string err;
+    // Each entry MUST parse to Terminal. Covers:
+    //   leading zeros:      "00050", "01", "0123", "00"
+    //   sign prefix:        "-05", "-00", "-0" (negative-zero intent),
+    //                       "-5" (negative duration), "+50" (sign forbidden)
+    //   whitespace:         " 50", "50 "
+    //   non-digit tail:     "50ms", "abc"
+    //   overflow / huge:    "9999999999999" (exceeds int32 max)
+    //   empty:              ""
+    for (const char* v : {
+            "00050", "01", "0123", "00",
+            "-05", "-00", "-0", "-5", "+50",
+            " 50", "50 ",
+            "50ms", "abc",
+            "9999999999999",
+            ""}) {
+        std::vector<std::pair<std::string, std::string>> kv;
+        kv.emplace_back("grpc-retry-pushback-ms", v);
+        const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+        if (out.state != ParseGrpcRetryPushbackResult::State::Terminal) {
+            pass = false;
+            err += std::string("'") + v + "' parsed as state " +
+                   std::to_string(static_cast<int>(out.state)) +
+                   " (expected Terminal); ";
+        }
+    }
+    // Sanity: exactly "0" is valid (zero-length retry — Delay with 0ms).
+    {
+        std::vector<std::pair<std::string, std::string>> kv;
+        kv.emplace_back("grpc-retry-pushback-ms", "0");
+        const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+        if (out.state != ParseGrpcRetryPushbackResult::State::Delay ||
+            out.delay_ms != 0) {
+            pass = false;
+            err += "'0' must be Delay/0ms; ";
+        }
+    }
+    TestFramework::RecordTest(
+        "ParseGrpcRetryPushback rejects sign/whitespace/leading-zero/overflow per gRFC A6 grammar",
+        pass, err);
+}
+
+// ===== MapErrorTypeToGrpcCanonical wire-mapping parity =====
+
+void TestMapErrorTypeToGrpcCanonical_WireMappingParity() {
+    std::cout << "\n[TEST] MapErrorTypeToGrpcCanonical: wire-mapping parity"
+              << std::endl;
+    // Each entry pairs an ErrorTypeForResult tag (produced by the
+    // proxy transaction's lowercase_snake table) with its canonical
+    // UPPERCASE gRPC status name. The canonical MUST equal what
+    // GrpcStatusName produces for the wire mapping of the
+    // corresponding RESULT_* code — drift between the metric label
+    // and the wire status splits dashboard buckets on join-by-error.type
+    // queries (the precise pitfall this helper was added to fix).
+    struct Case {
+        std::string_view tag;
+        std::string_view expected_canonical;
+        int wire_result_code;  // -999 = no corresponding RESULT_*
+    };
+    using PT = ProxyTransaction;
+    const std::vector<Case> cases = {
+        {"connect_failure",                            "UNAVAILABLE",        PT::RESULT_CHECKOUT_FAILED},
+        {"send_failed",                                "INTERNAL",           PT::RESULT_SEND_FAILED},
+        {"parse_error",                                "INTERNAL",           PT::RESULT_PARSE_ERROR},
+        {"timeout",                                    "UNAVAILABLE",        PT::RESULT_RESPONSE_TIMEOUT},
+        {"upstream_disconnect",                        "UNAVAILABLE",        PT::RESULT_UPSTREAM_DISCONNECT},
+        {"pool_exhausted",                             "UNAVAILABLE",        PT::RESULT_POOL_EXHAUSTED},
+        {"response_too_large",                         "INTERNAL",           PT::RESULT_RESPONSE_TOO_LARGE},
+        {"circuit_open",                               "UNAVAILABLE",        PT::RESULT_CIRCUIT_OPEN},
+        {"retry_budget_exhausted",                     "UNAVAILABLE",        PT::RESULT_RETRY_BUDGET_EXHAUSTED},
+        {"upstream_truncated",                         "INTERNAL",           PT::RESULT_TRUNCATED_RESPONSE},
+        {"goaway_unprocessed",                         "UNAVAILABLE",        PT::RESULT_GOAWAY_UNPROCESSED},
+        {"goaway_maybe_processed",                     "UNAVAILABLE",        PT::RESULT_GOAWAY_MAYBE_PROCESSED},
+        {"h2_method_not_supported",                    "UNIMPLEMENTED",      PT::RESULT_H2_METHOD_NOT_SUPPORTED},
+        {"h2_alpn_not_negotiated",                     "UNAVAILABLE",        PT::RESULT_H2_ALPN_NOT_NEGOTIATED},
+        {"retry_denied_streaming_source_consumed",     "INTERNAL",           PT::RESULT_RETRY_DENIED_STREAMING_SOURCE_CONSUMED},
+        {"retry_denied_streaming_body_on_wire",        "INTERNAL",           PT::RESULT_RETRY_DENIED_STREAMING_BODY_ON_WIRE},
+        {"retry_denied_non_idempotent_headers_queued", "INTERNAL",           PT::RESULT_RETRY_DENIED_NON_IDEMPOTENT_HEADERS_QUEUED},
+        {"request_body_limit_exceeded",                "RESOURCE_EXHAUSTED", PT::RESULT_REQUEST_BODY_LIMIT_EXCEEDED},
+        {"grpc_deadline_exceeded",                     "DEADLINE_EXCEEDED",  PT::RESULT_GRPC_DEADLINE_EXCEEDED},
+        // ErrorTypeForResult's default fallback for unhandled codes.
+        {"upstream_error",                             "UNKNOWN",            -999},
+    };
+    bool pass = true;
+    std::string err;
+    for (const auto& c : cases) {
+        const auto actual =
+            OBSERVABILITY_NAMESPACE::MapErrorTypeToGrpcCanonical(c.tag);
+        if (actual != c.expected_canonical) {
+            pass = false;
+            err += std::string("MapErrorTypeToGrpcCanonical('") +
+                   std::string(c.tag) + "')='" + std::string(actual) +
+                   "' (expected '" + std::string(c.expected_canonical) + "'); ";
+        }
+        if (c.wire_result_code != -999) {
+            const int wire_status =
+                GRPC_NAMESPACE::MapProxyResultToGrpcStatus(c.wire_result_code);
+            const auto wire_name = GRPC_NAMESPACE::GrpcStatusName(wire_status);
+            if (wire_name != c.expected_canonical) {
+                pass = false;
+                err += std::string("WIRE-DRIFT: ") + std::string(c.tag) +
+                       " expects '" + std::string(c.expected_canonical) +
+                       "' but MapProxyResultToGrpcStatus(" +
+                       std::to_string(c.wire_result_code) + ") = '" +
+                       std::string(wire_name) + "'; ";
+            }
+        }
+    }
+    // HTTP status string fallbacks (effective_error path).
+    const std::vector<std::pair<std::string_view, std::string_view>>
+        http_cases = {
+            {"400", "INTERNAL"},
+            {"401", "UNAUTHENTICATED"},
+            {"403", "PERMISSION_DENIED"},
+            {"404", "UNIMPLEMENTED"},
+            {"405", "UNIMPLEMENTED"},
+            {"413", "RESOURCE_EXHAUSTED"},
+            {"429", "UNAVAILABLE"},
+            {"500", "INTERNAL"},
+            {"502", "UNAVAILABLE"},
+            {"503", "UNAVAILABLE"},
+            {"504", "UNAVAILABLE"},
+        };
+    for (const auto& [tag, expected] : http_cases) {
+        const auto actual =
+            OBSERVABILITY_NAMESPACE::MapErrorTypeToGrpcCanonical(tag);
+        if (actual != expected) {
+            pass = false;
+            err += std::string("MapErrorTypeToGrpcCanonical('") +
+                   std::string(tag) + "')='" + std::string(actual) +
+                   "' (expected '" + std::string(expected) + "'); ";
+        }
+    }
+    // Empty input must return empty (caller skips the label).
+    if (!OBSERVABILITY_NAMESPACE::MapErrorTypeToGrpcCanonical("").empty()) {
+        pass = false;
+        err += "MapErrorTypeToGrpcCanonical('') must be empty; ";
+    }
+    // Truly unknown tag MUST default to UNKNOWN to match wire's
+    // default; emits a distinct dashboard bucket so operators can
+    // detect mapper drift.
+    if (OBSERVABILITY_NAMESPACE::MapErrorTypeToGrpcCanonical(
+            "xyz_no_such_tag") != "UNKNOWN") {
+        pass = false;
+        err += "default fallback must be UNKNOWN; ";
+    }
+    TestFramework::RecordTest(
+        "MapErrorTypeToGrpcCanonical wire-mapping parity (mirrors MapProxyResultToGrpcStatus)",
+        pass, err);
+}
+
+// ===== IsGrpcServerErrorStatus matches OTel gRPC SERVER semconv =====
+
+void TestIsGrpcServerErrorStatus_Semconv() {
+    std::cout << "\n[TEST] IsGrpcServerErrorStatus: OTel gRPC SERVER semconv set"
+              << std::endl;
+    // Per OTel gRPC semconv: SERVER side flags ONLY UNKNOWN,
+    // DEADLINE_EXCEEDED, UNIMPLEMENTED, INTERNAL, UNAVAILABLE,
+    // DATA_LOSS as errors. Application outcomes (UNAUTHENTICATED,
+    // PERMISSION_DENIED, INVALID_ARGUMENT, etc.) are normal responses.
+    bool pass = true;
+    std::string err;
+    auto check = [&](int code, bool expected, const char* name) {
+        const bool actual =
+            OBSERVABILITY_NAMESPACE::IsGrpcServerErrorStatus(code);
+        if (actual != expected) {
+            pass = false;
+            err += std::string(name) + ": got " +
+                   (actual ? "true" : "false") + ", expected " +
+                   (expected ? "true" : "false") + "; ";
+        }
+    };
+    // SERVER-error set (true).
+    check(GrpcStatus::UNKNOWN,           true, "UNKNOWN");
+    check(GrpcStatus::DEADLINE_EXCEEDED, true, "DEADLINE_EXCEEDED");
+    check(GrpcStatus::UNIMPLEMENTED,     true, "UNIMPLEMENTED");
+    check(GrpcStatus::INTERNAL,          true, "INTERNAL");
+    check(GrpcStatus::UNAVAILABLE,       true, "UNAVAILABLE");
+    check(GrpcStatus::DATA_LOSS,         true, "DATA_LOSS");
+    // NOT errors on SERVER (application / client-attributable).
+    check(GrpcStatus::OK,                  false, "OK");
+    check(GrpcStatus::CANCELLED,           false, "CANCELLED");
+    check(GrpcStatus::INVALID_ARGUMENT,    false, "INVALID_ARGUMENT");
+    check(GrpcStatus::NOT_FOUND,           false, "NOT_FOUND");
+    check(GrpcStatus::ALREADY_EXISTS,      false, "ALREADY_EXISTS");
+    check(GrpcStatus::PERMISSION_DENIED,   false, "PERMISSION_DENIED");
+    check(GrpcStatus::RESOURCE_EXHAUSTED,  false, "RESOURCE_EXHAUSTED");
+    check(GrpcStatus::FAILED_PRECONDITION, false, "FAILED_PRECONDITION");
+    check(GrpcStatus::ABORTED,             false, "ABORTED");
+    check(GrpcStatus::OUT_OF_RANGE,        false, "OUT_OF_RANGE");
+    check(GrpcStatus::UNAUTHENTICATED,     false, "UNAUTHENTICATED");
+    TestFramework::RecordTest(
+        "IsGrpcServerErrorStatus matches OTel gRPC SERVER semconv",
+        pass, err);
+}
+
 // ===== MakeGrpcErrorResponse static factory =====
 
 void TestMakeGrpcErrorResponse_DeadlineExceeded() {
@@ -734,6 +934,9 @@ inline void RunAllTests() {
     TestParseGrpcRetryPushback_Delay();
     TestParseGrpcRetryPushback_NegativeTerminal();
     TestParseGrpcRetryPushback_UnparseableTerminal();
+    TestParseGrpcRetryPushback_LeadingZeroTerminal();
+    TestMapErrorTypeToGrpcCanonical_WireMappingParity();
+    TestIsGrpcServerErrorStatus_Semconv();
     TestMakeGrpcErrorResponse_DeadlineExceeded();
     TestMakeGrpcErrorResponse_CheckoutFailed();
     TestHttpResponseTrailerAccessor();

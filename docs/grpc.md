@@ -1,6 +1,6 @@
-# gRPC Proxying (Phase 1)
+# gRPC Proxying
 
-Operator guide for forwarding gRPC traffic through the gateway. Phase 1 ships HTTP/2-native gRPC proxying with full Trailers-Only synthesis, `grpc-timeout` deadline enforcement, and HTTP→gRPC status translation at every error surface. Phase 2 (trailer-status retry, OTel `rpc.*` emission) and Phase 3 (gRPC-Web bridge for HTTP/1.x clients) are deferred.
+Operator guide for forwarding gRPC traffic through the gateway. The gateway ships HTTP/2-native gRPC proxying with full Trailers-Only synthesis, `grpc-timeout` deadline enforcement, HTTP→gRPC status translation at every error surface, trailer-status retry with gRFC A6 pushback support, and OpenTelemetry `rpc.*` attribute + metric emission. A gRPC-Web bridge for HTTP/1.x clients is not currently supported.
 
 For the internal as-built reference see [`.claude/documents/features/GRPC_PROXYING.md`](../.claude/documents/features/GRPC_PROXYING.md); for the signed-off design see [`.claude/documents/design/GRPC_PROXYING_DESIGN.md`](../.claude/documents/design/GRPC_PROXYING_DESIGN.md).
 
@@ -47,6 +47,20 @@ Key points:
 - **`proxy.protocol: "grpc"`** — explicit intent. For multiplexed routes that serve both REST and gRPC, use `auto`.
 - **`strip_prefix: false`** — gRPC paths are `/Service/Method` and the backend expects them verbatim. Stripping breaks routing.
 
+To enable trailer-status retry (optional):
+
+```json
+"proxy": {
+  "route_prefix": "/users.UserService/",
+  "protocol": "grpc",
+  "response_timeout_ms": 30000,
+  "retry": {
+    "max_retries": 2,
+    "retry_on_grpc_unavailable": true
+  }
+}
+```
+
 ## Per-route `proxy.protocol` field
 
 | Value | Behaviour |
@@ -75,14 +89,14 @@ A Trailers-Only response is a single HTTP/2 HEADERS frame with `END_STREAM` cont
 
 | Error source | Synthesizes to |
 |--------------|----------------|
-| Middleware deny (auth, rate-limit) | Mapped per HTTP→gRPC table (401 → `UNAUTHENTICATED`, 403 → `PERMISSION_DENIED`, 429 → `RESOURCE_EXHAUSTED`) |
+| Middleware deny (auth, rate-limit) | Mapped per HTTP→gRPC table (401 → `UNAUTHENTICATED`, 403 → `PERMISSION_DENIED`, 429 → `UNAVAILABLE`) |
 | Route not found (404) | `UNIMPLEMENTED` |
 | Method not allowed (405) | `UNIMPLEMENTED` |
 | Body size limit exceeded (413) | `RESOURCE_EXHAUSTED` |
 | Upstream connect failure | `UNAVAILABLE` |
 | Upstream disconnect | `UNAVAILABLE` |
 | Upstream 5xx (502/503/504) | `UNAVAILABLE` |
-| Response deadline expiry | `DEADLINE_EXCEEDED` (Phase 1 enforces locally via `ArmGrpcDeadline` — distinct from generic `RESPONSE_TIMEOUT`) |
+| Response deadline expiry | `DEADLINE_EXCEEDED` (enforced locally via `ArmGrpcDeadline` — distinct from generic `RESPONSE_TIMEOUT`) |
 | Circuit breaker open | `UNAVAILABLE` |
 | Retry budget exhausted | `UNAVAILABLE` |
 | Internal gateway error (500, malformed `grpc-timeout`, etc.) | `INTERNAL` |
@@ -92,7 +106,7 @@ The mapping follows the canonical [http-grpc-status-mapping](https://github.com/
 ### On happy-path responses
 
 - **Upstream's `grpc-status` / `grpc-message` / `*-bin` Custom-Metadata in trailers**: forwarded to the client unconditionally, overriding the operator's `forward_trailers` setting. gRPC clients depend on these trailers to know whether the call succeeded.
-- **Upstream's `grpc-status` is also captured for observability** (per-attempt CLIENT span; Phase 1 stores it on the snapshot but does not yet emit `rpc.*` attributes — that's Phase 2).
+- **Upstream's `grpc-status` is captured for observability**: written to the per-request snapshot and emitted on both the inbound SERVER span and per-attempt CLIENT span (see [OTel emission](#opentelemetry-rpc-emission) below).
 
 ## Deadline behavior
 
@@ -109,6 +123,71 @@ gRPC routes use a dedicated deadline path (`ArmGrpcDeadline`) instead of the gen
 
 The send-phase stall protection (`h1_stall_budget_ms_` / `h2_stall_budget_ms_`) is separate and always enforced regardless of `is_grpc_` — that's the pre-submit "wedged upstream" guard, distinct from the response-wait deadline.
 
+## Trailer-status retry
+
+When `proxy.retry.retry_on_grpc_unavailable: true`, the gateway retries a request when the upstream responds with `grpc-status: UNAVAILABLE` in its trailers — even though the HTTP status is 200. This covers the common case where a gRPC backend sheds load by returning UNAVAILABLE instead of refusing the TCP connection.
+
+### Requirements
+
+- `proxy.protocol` must be `"grpc"` (forced classification) OR `"auto"` (per-request classification from `content-type: application/grpc`). The flag is a no-op on `"rest"` routes; the gateway warns at startup when set with `"rest"`.
+- `proxy.retry.max_retries` must be ≥ 1.
+- The upstream response must be a **Trailers-Only shape** — zero body bytes forwarded, headers seen but not committed. DATA-then-trailers responses with body bytes are not retried (the body was already forwarded to the client; retry would double-deliver).
+
+### gRFC A6 pushback
+
+The gateway reads `grpc-retry-pushback-ms` from the upstream's trailers:
+
+| Trailer value | Effect |
+|---------------|--------|
+| Absent | Use the policy's jitter schedule (exponential with full jitter) |
+| Non-negative integer (e.g. `"100"`) | Wait exactly N ms before the retry attempt |
+| Negative integer or non-numeric | "Do not retry" — forward the upstream's UNAVAILABLE response verbatim |
+
+### Retry budget
+
+`retry_on_grpc_unavailable` shares the same `RetryBudget` as other retry conditions. A budget-exhausted denial forwards the upstream's UNAVAILABLE response verbatim (does NOT synthesize a new UNAVAILABLE) and counts as a circuit-breaker failure.
+
+### Streaming requests
+
+Streaming request bodies are not retried if any body bytes were written to the upstream. A streaming request where zero body bytes were sent (e.g. HEADERS-only at admission time) can still be retried.
+
+## OpenTelemetry rpc.* emission
+
+The gateway emits OTel attributes and metrics following the [RPC semantic conventions](https://opentelemetry.io/docs/specs/semconv/rpc/).
+
+### Span attributes
+
+Both the inbound SERVER span and per-attempt CLIENT span carry:
+
+| Attribute | Type | Value |
+|-----------|------|-------|
+| `rpc.system.name` | string | `"grpc"` |
+| `rpc.system` | string | `"grpc"` (legacy alias, dual-emitted) |
+| `rpc.method` | string | Fully-qualified service/method: `"package.ServiceName/MethodName"` |
+| `rpc.service` | string | Service component: `"package.ServiceName"` |
+| `rpc.grpc.method` | string | Method component: `"MethodName"` |
+| `rpc.response.status_code` | string | gRPC status name: `"OK"`, `"UNAVAILABLE"`, `"DEADLINE_EXCEEDED"`, … |
+| `rpc.grpc.status_code` | int | Numeric gRPC status: 0, 14, 4, … |
+| `error.type` | string | Canonical status name (uppercase per OTel RPC semconv): `"UNAVAILABLE"`, `"DEADLINE_EXCEEDED"`, …. **CLIENT spans**: emitted on every non-OK gRPC status. **SERVER spans**: emitted ONLY for the OTel SERVER-error restricted set (`UNKNOWN`, `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE`, `DATA_LOSS`); application outcomes like `UNAUTHENTICATED` / `PERMISSION_DENIED` / `INVALID_ARGUMENT` are NOT server errors and carry no `error.type`. Pre-status failures (connect failure, deadline expiry pre-headers) on SERVER spans fall back to the canonical mapping of the HTTP-level error tag. |
+
+`rpc.method` is absent when the `:path` was not a valid `/Service/Method` form (classifier did not populate it).
+`rpc.response.status_code` and related fields are absent when the gateway terminates the request before receiving any upstream response (connect failure, deadline expiry pre-headers).
+
+### Metrics
+
+| Metric | Instrument | Labels | Emitted by |
+|--------|-----------|--------|-----------|
+| `rpc.server.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` (conditional — see below) | `ObservabilityManager` at finalize (once per logical request) |
+| `rpc.client.call.duration` | Histogram (seconds) | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` (conditional — see below), `server.address` (required per OTel RPC semconv), `server.port` (conditional, omitted if not 1-65535) | `FinalizeAttemptSpan` (once per retry attempt) |
+
+`error.type` follows OTel RPC semconv as a conditional label:
+
+- **On non-OK gRPC status**: emitted with the canonical uppercase status name (matches `rpc.response.status_code`).
+- **On pre-status failures** (call ended before a gRPC status was observed — connect failure, deadline expiry pre-headers, TLS handshake failure): `rpc.response.status_code` substitutes the `__missing__` sentinel; `error.type` is derived from the internal failure tag mapped through the canonical HTTP→gRPC table (e.g. `connect_failure` → `UNAVAILABLE`, `grpc_deadline_exceeded` → `DEADLINE_EXCEEDED`). This keeps dashboards joining on `error.type` consistent across observed-status and pre-status failure buckets.
+- **On OK / success**: label is absent.
+
+`rpc.method` label cardinality is capped at 100 values; overflow rewrites to `__overflow__`. `server.address` cardinality is bounded by upstream-host fan-out (typically a few dozen). The HTTP instrument `http.client.request.duration` continues to emit alongside `rpc.client.call.duration` so existing HTTP dashboards keep working.
+
 ## Circuit breaker classification
 
 `RESULT_GRPC_DEADLINE_EXCEEDED` is distinct from `RESULT_RESPONSE_TIMEOUT` in the breaker's internal classification, but both fold into `FailureKind::RESPONSE_TIMEOUT` for breaker-state accounting. The dedicated code preserves the wire-level semantic (the client sees `DEADLINE_EXCEEDED`, not `UNAVAILABLE`) without distorting breaker metrics.
@@ -120,13 +199,13 @@ The send-phase stall protection (`h1_stall_budget_ms_` / `h2_stall_budget_ms_`) 
 - **`grpc-message` is best-effort, human-readable** — useful for logs, not for control flow. Status-code-driven retry / fallback should key off `grpc-status` only.
 - **Deadline is enforced even if the upstream does not honor `grpc-timeout`** — the gateway's own `ArmGrpcDeadline` closure will fire `DEADLINE_EXCEEDED` regardless of upstream behavior.
 
-## Phase 1 limitations
+## Current limitations
 
 | Limitation | Workaround |
 |------------|------------|
-| No retry on upstream `grpc-status: UNAVAILABLE` trailers | The retry policy fires on HTTP-level signals (5xx, disconnect, timeout); trailer-status retry is Phase 2. |
-| No OTel `rpc.*` attribute emission | Snapshot owns the data (`grpc_service_`, `grpc_method_`, `grpc_response_status_`); emission is Phase 2. The HTTP attributes (`http.method`, `http.status_code`, etc.) are emitted today. |
-| No gRPC-Web bridge | HTTP/1.x clients carrying `application/grpc-web` are not translated. Deploy a dedicated gRPC-Web proxy (Envoy, `grpcwebproxy`) in front of the gateway. Phase 3. |
+| Trailer-status retry requires `proxy.protocol: "grpc"` or `"auto"` (not `"rest"`) | `"rest"` explicitly opts out of gRPC classification regardless of content-type. |
+| Trailer-status retry only for Trailers-Only shape (zero body bytes) | DATA-then-trailers with body forwarded cannot be retried — body was already sent to client. |
+| No gRPC-Web bridge | HTTP/1.x clients carrying `application/grpc-web` are not translated. Deploy a dedicated gRPC-Web proxy (Envoy, `grpcwebproxy`) in front of the gateway. |
 | Trailer forwarding overrides operator `forward_trailers` knob | By design — gRPC requires trailers regardless. Non-gRPC routes still respect the operator setting. |
 | `proxy.protocol` change requires restart | Live SIGHUP cannot toggle the mode for an already-registered route. The "restart required" warning fires on the affected fields. |
 
@@ -134,7 +213,21 @@ The send-phase stall protection (`h1_stall_budget_ms_` / `h2_stall_budget_ms_`) 
 
 ### Client sees `UNKNOWN` or `INTERNAL` instead of the expected status
 
-Most often this means a path in the gateway delivered a non-Trailers-Only response (raw HTTP 5xx). Check the logs for any error that DID NOT route through `MakeGrpcErrorResponse` / `MaybeSynthesizeGrpcRejectFromHttpStatus` — Phase 1 wired every known emission site, but a custom middleware injected via embedder code may bypass the wrap.
+Most often this means a path in the gateway delivered a non-Trailers-Only response (raw HTTP 5xx). Check the logs for any error that DID NOT route through `MakeGrpcErrorResponse` / `MaybeSynthesizeGrpcRejectFromHttpStatus`. Custom middleware injected via embedder code must call `MaybeSynthesizeGrpcRejectFromHttpStatus` on its response.
+
+### Retry does not fire despite `retry_on_grpc_unavailable: true`
+
+Check that:
+1. `proxy.protocol` is `"grpc"` (forced) OR `"auto"` (content-type sniff) — the flag is silently ignored on `"rest"` routes (a warn is logged at config load).
+2. `proxy.retry.max_retries` ≥ 1.
+3. The upstream returned `grpc-status: UNAVAILABLE` in its trailers — other statuses are not retried.
+4. The host-level retry budget is not exhausted — see [circuit_breaker.md](circuit_breaker.md) for `circuit_breaker.retry_budget_percent` / `circuit_breaker.retry_budget_min_concurrency`, the per-host cap that bounds in-flight retries against non-retry traffic.
+5. The upstream did not include `grpc-retry-pushback-ms` with a negative value (Terminal pushback = "do not retry").
+6. The response shape is Trailers-Only (HEADERS+END_STREAM with `grpc-status` in headers) OR `proxy.buffering=always` is set — with the default `buffering=auto`, streaming relay commits response headers eagerly on HEADERS, which blocks the OnTrailers defensive retry path for HEADERS-then-TRAILERS shapes. A warn is logged at config load if this combination is detected.
+
+### `rpc.response.status_code` shows `__missing__` in dashboards
+
+This means the gateway terminated the request before receiving `grpc-status` from the upstream (e.g. connect failure, deadline expiry before headers, TLS failure). These outcomes carry their classification in `error.type` on the CLIENT span instead. If `__missing__` appears on a request that should have had a response, check for a missing `set_grpc_response_status` call in the synthesis chain and report as a bug.
 
 ### Client times out earlier than `response_timeout_ms`
 
@@ -154,7 +247,7 @@ By design — on gRPC routes the gateway overrides the operator knob and always 
 
 ## See also
 
-- [`docs/configuration.md`](configuration.md) — full `proxy.*` field reference including `protocol`.
+- [`docs/configuration.md`](configuration.md) — full `proxy.*` field reference including `protocol` and `retry.*`.
 - [`docs/http2_upstream.md`](http2_upstream.md) — HTTP/2 upstream client tuning (`prefer`, ALPN, session settings).
-- [`docs/observability.md`](observability.md) — span / metric emission; Phase 1 captures gRPC identity on the snapshot, Phase 2 will emit it.
-- [`docs/circuit_breaker.md`](circuit_breaker.md) — breaker policy; `RESULT_GRPC_DEADLINE_EXCEEDED` folds into `FailureKind::RESPONSE_TIMEOUT`.
+- [`docs/observability.md`](observability.md) — span / metric emission; `rpc.*` attributes and `rpc.server/client.call.duration` metrics.
+- [`docs/circuit_breaker.md`](circuit_breaker.md) — breaker policy; `RESULT_GRPC_DEADLINE_EXCEEDED` folds into `FailureKind::RESPONSE_TIMEOUT`; UNAVAILABLE on a non-retrying route still counts as a breaker failure.

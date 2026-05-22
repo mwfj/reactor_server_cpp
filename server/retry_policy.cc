@@ -48,14 +48,27 @@ bool RetryPolicy::ShouldRetry(int attempt, const std::string& method,
         case RetryCondition::UPSTREAM_DISCONNECT:
             condition_allowed = config_.retry_on_disconnect;
             break;
+        case RetryCondition::GRPC_UNAVAILABLE:
+            condition_allowed = config_.retry_on_grpc_unavailable;
+            break;
     }
 
     if (!condition_allowed) {
         return false;
     }
 
-    // Non-idempotent methods require explicit opt-in
-    if (!IsIdempotent(method) && !config_.retry_non_idempotent) {
+    // Non-idempotent methods require explicit opt-in for transport
+    // / response-status retry conditions. GRPC_UNAVAILABLE bypasses
+    // this gate because gRPC-over-HTTP/2 always uses POST and the
+    // gRPC contract on `UNAVAILABLE` is that the server demonstrably
+    // did NOT process the request (gRFC A6) — replay is safe. The
+    // route-level opt-in via retry_on_grpc_unavailable is the
+    // explicit operator acknowledgment; requiring retry_non_idempotent
+    // on top would surprise operators (gRPC always-POST is invisible
+    // at the HTTP layer) and would also open every other retry
+    // condition to non-idempotent replay, which is rarely intended.
+    if (condition != RetryCondition::GRPC_UNAVAILABLE &&
+        !IsIdempotent(method) && !config_.retry_non_idempotent) {
         return false;
     }
 

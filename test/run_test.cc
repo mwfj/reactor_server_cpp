@@ -72,6 +72,7 @@
 #include "h2_trailer_test.h"
 #include "grpc_test.h"
 #include "grpc_proxy_test.h"
+#include "grpc_obs_test.h"
 #include "test_framework.h"
 #include <algorithm>
 #include <sys/resource.h>
@@ -348,14 +349,19 @@ void RunAllTest(){
     // verifying trailing HEADERS frames reach a real H2 client.
     H2TrailerTests::RunAllH2TrailerTests();
 
-    // gRPC Phase 1 unit tests — status / timeout / synthesis / classifier
-    // pure-logic helpers. No I/O, no fixtures.
+    // gRPC pure-logic unit tests — status / timeout / synthesis /
+    // classifier helpers. No I/O, no fixtures.
     GrpcTests::RunAllTests();
 
     // gRPC proxy wire-level tests — buffered-trailer emit, Trailers-Only
     // synthesis, classifier sentinel short-circuit, grpc-web non-
     // classification. Real H2 sockets via TrailerAwareHttp2Client.
     GrpcProxyTests::RunAllTests();
+
+    // gRPC observability + trailer-status retry tests — OTel rpc.*
+    // attribute / histogram emission, rpc.method cardinality cap,
+    // GRPC UNAVAILABLE trailer-driven retry, pushback semantics.
+    GrpcObsTests::RunAllTests();
 
     std::cout << "====================================\n" << std::endl;
 }
@@ -467,11 +473,14 @@ void PrintUsage(const char* program_name) {
     std::cout << "                         unit tests (Push/Read, watermarks, WaitForData, Abort)," << std::endl;
     std::cout << "                         RetryPolicy idempotency gate, and Streaming-mode" << std::endl;
     std::cout << "                         route handler integration tests (H1 client)" << std::endl;
-    std::cout << "  grpc                   gRPC Phase 1 unit tests — status mapping / timeout" << std::endl;
-    std::cout << "                         parser / synthesis helpers / classifier" << std::endl;
+    std::cout << "  grpc                   gRPC pure-logic unit tests — status mapping /" << std::endl;
+    std::cout << "                         timeout parser / synthesis helpers / classifier" << std::endl;
     std::cout << "  grpc_proxy             gRPC wire-level tests — buffered-trailer emit," << std::endl;
     std::cout << "                         Trailers-Only synthesis, classifier sentinel," << std::endl;
     std::cout << "                         grpc-web non-classification" << std::endl;
+    std::cout << "  grpc_obs               gRPC observability + trailer-status retry tests —" << std::endl;
+    std::cout << "                         rpc.* OTel attribute / histogram emission," << std::endl;
+    std::cout << "                         GRPC UNAVAILABLE retry, pushback semantics" << std::endl;
     std::cout << "  h2_trailer             H2 trailer sanitizer tests — IsForbiddenH2TrailerName," << std::endl;
     std::cout << "                         SanitizeHttp2TrailerField, outbound emit filtering," << std::endl;
     std::cout << "                         and trailing HEADERS integration (real H2 client)" << std::endl;
@@ -724,12 +733,15 @@ int main(int argc, char* argv[]) {
         // H2 trailer sanitizer — per-field classification + integration.
         }else if(mode == "h2_trailer"){
             H2TrailerTests::RunAllH2TrailerTests();
-        // gRPC Phase 1 unit tests.
+        // gRPC pure-logic unit tests.
         }else if(mode == "grpc"){
             GrpcTests::RunAllTests();
         // gRPC wire-level integration tests.
         }else if(mode == "grpc_proxy"){
             GrpcProxyTests::RunAllTests();
+        // gRPC observability + trailer-status retry tests.
+        }else if(mode == "grpc_obs"){
+            GrpcObsTests::RunAllTests();
         // Show help
         }else if(mode == "help" || mode == "-h" || mode == "--help"){
             PrintUsage(argv[0]);

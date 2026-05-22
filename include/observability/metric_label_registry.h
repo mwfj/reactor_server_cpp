@@ -30,6 +30,12 @@ class ObservabilityManager;
 // Operators see this in /metrics + OTLP as a structured overflow signal.
 inline constexpr std::string_view kOverflowSentinel = "__overflow__";
 
+// Sentinel value emitted when a label SHOULD have been populated by the
+// emitter but wasn't — signals a code-path bug (some synthesis branch
+// forgot to populate the snapshot the finalize site reads). Distinct
+// from `kOverflowSentinel`, which signals cardinality cap reached.
+inline constexpr std::string_view kMissingSentinel = "__missing__";
+
 // Default per-key cardinality caps used when a Catalog entry omits one.
 inline constexpr size_t kDefaultRouteCap   = 256;
 inline constexpr size_t kDefaultUrlPathCap = 1000;

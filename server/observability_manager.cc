@@ -1,6 +1,7 @@
 #include "observability/observability_manager.h"
 
 #include "observability/batch_span_processor.h"
+#include "observability/grpc_span_attrs.h"
 #include "observability/periodic_metric_reader.h"
 #include "observability/sampler.h"
 #include "observability/semantic_conventions.h"
@@ -532,6 +533,64 @@ void ObservabilityManager::OnFinalizeWinner(
         http_server_request_duration_->Record(duration_s, labels);
     }
 
+    // gRPC-only `rpc.server.call.duration` histogram. Emits ALONGSIDE
+    // (not instead of) the HTTP server-duration histogram so existing
+    // HTTP dashboards still see gRPC traffic on `http.server.request.
+    // duration`, while gRPC-aware dashboards can use the dedicated
+    // instrument. Labels follow the catalog allowlist: canonical
+    // `rpc.system.name`, fully-qualified `rpc.method`, and
+    // `rpc.response.status_code` as the string form.
+    if (snap.is_grpc() && catalog_.rpc_server_call_duration != nullptr) {
+        const auto duration_ns =
+            std::chrono::steady_clock::now() - snap.start_steady;
+        const double duration_s = std::chrono::duration<double>(duration_ns).count();
+        // Empty grpc_response_status at SERVER finalize falls into
+        // two classes:
+        //   (a) legitimate pre-status failures (client_disconnect /
+        //       mid-handshake H2 abort / handler_threw before any
+        //       synthesis path ran) — effective_error IS populated by
+        //       the upstream finalize call; the pre-status fallback
+        //       branch below derives a canonical error.type from it.
+        //       Operator-visible signal is healthy; no error log.
+        //   (b) actual synthesis bugs — no gRPC status AND no
+        //       effective_error means a code path landed without
+        //       calling any of the synthesis sites that should have
+        //       populated either. Worth surfacing loudly so the
+        //       missing emit-site bug doesn't hide behind a
+        //       `__missing__` bucket on dashboards.
+        if (!snap.grpc_response_status().has_value()) {
+            if (effective_error.empty()) {
+                logging::Get()->error(
+                    "grpc obs: snapshot.grpc_response_status AND "
+                    "error_type both empty at SERVER-span finalize "
+                    "(method={}, http.status={}) — emitting "
+                    "`__missing__` for rpc.response.status_code; "
+                    "this indicates a synthesis bug",
+                    snap.grpc_fully_qualified_method(), status_code);
+            } else {
+                logging::Get()->debug(
+                    "grpc obs: pre-status gRPC SERVER finalize "
+                    "(method={}, http.status={}, error_type={}) — "
+                    "emitting `__missing__` for rpc.response.status_code; "
+                    "error.type derived from effective_error fallback",
+                    snap.grpc_fully_qualified_method(), status_code,
+                    effective_error);
+            }
+        }
+        // Pass `effective_error` (NOT raw `error_type`) so the gRPC
+        // histogram's fallback error.type matches the HTTP histogram
+        // for bare 5xx with no caller-supplied reason. Without this,
+        // a synthesized 5xx on a gRPC route emits error.type="500" on
+        // the HTTP histogram but no error.type on the gRPC histogram —
+        // dashboards joining across the two miss the failure on the
+        // gRPC side. MapErrorTypeToGrpcCanonical inside the builder
+        // routes "500" → "INTERNAL" per the canonical HTTP→gRPC table.
+        catalog_.rpc_server_call_duration->Record(
+            duration_s,
+            BuildGrpcServerDurationLabels(
+                snap, snap.grpc_response_status(), effective_error));
+    }
+
     // §7.1 server body-size histograms. Same gate as the duration
     // histogram above — the instruments are null only when Init()
     // never ran. Labels follow the catalog's allowed_keys.
@@ -557,13 +616,15 @@ void ObservabilityManager::OnFinalizeWinner(
             MakeActiveRequestsLabels(snap.method, snap.route_pattern));
     }
 
-    // Attach response-side attributes before ending:
-    //   http.response.status_code, http.server.response.body.size,
-    //   error.type. 5xx maps to SpanStatusCode::ERROR; 4xx stays UNSET
-    //   (client misuse is not a server-side error). The same
-    //   effective_error is applied as the span attribute and the
-    //   ERROR status description so span ↔ histogram correlations
-    //   carry the identical value.
+    // Attach response-side attributes before ending. For gRPC routes
+    // the gRPC SERVER helper owns the error.type + SpanStatusCode
+    // contract (per OTel gRPC SERVER semconv: only UNKNOWN/
+    // DEADLINE_EXCEEDED/UNIMPLEMENTED/INTERNAL/UNAVAILABLE/DATA_LOSS
+    // are errors). Application outcomes like UNAUTHENTICATED /
+    // PERMISSION_DENIED / INVALID_ARGUMENT must NOT carry the
+    // HTTP-derived error.type, so the HTTP-level error.type +
+    // ERROR-status block is gated on !is_grpc(). The gRPC helper
+    // below runs unconditionally on gRPC routes.
     if (snap.inbound_span) {
         if (status_code > 0) {
             snap.inbound_span->SetAttribute(
@@ -573,20 +634,13 @@ void ObservabilityManager::OnFinalizeWinner(
         snap.inbound_span->SetAttribute(
             std::string(SEMCONV_NAMESPACE::kHttpServerResponseBodySize),
             AttrValue(static_cast<int64_t>(wire_body_size)));
-        if (!effective_error.empty()) {
+        if (!effective_error.empty() && !snap.is_grpc()) {
+            // Non-gRPC routes: HTTP-derived error.type is the source
+            // of truth. 5xx + transport-aborts map to ERROR; 4xx
+            // stays UNSET (client misuse, not a server fault).
             snap.inbound_span->SetAttribute(
                 std::string(SEMCONV_NAMESPACE::kErrorType),
                 AttrValue(effective_error));
-            // OTel HTTP semconv: server-side 4xx maps to Status=UNSET
-            // (client misuse, not a server fault). ERROR is reserved
-            // for 5xx and transport-level aborts (status_code <= 0
-            // means the response never reached the wire — covers
-            // client_disconnect / server_timeout / handler_threw /
-            // ws_upgrade_handler_threw / async_route_warmup_unavailable
-            // / rejected_by_*_middleware-on-disconnect). Without this
-            // gate, 4xx auth/validation rejections would inflate
-            // server-error span telemetry even though the metric
-            // already correctly carries error.type=…
             const bool is_server_error =
                 (status_code >= 500 && status_code < 600) ||
                 status_code <= 0;
@@ -595,6 +649,40 @@ void ObservabilityManager::OnFinalizeWinner(
                                               effective_error);
             }
         }
+
+        // gRPC SERVER-span attributes. SERVER finalize reads the request-scoped snapshot status 
+        // (the FINAL delivered status, post-synthesis); 
+        // the helper sets error.type + SpanStatusCode::ERROR ONLY for the OTel SERVER-error
+        // restricted set. 
+        // Pre-status failures (client_disconnect / mid-handshake H2 abort / handler_threw before any synthesis
+        // path ran) leave grpc_response_status_ unset — without a fallback 
+        // the SERVER span would carry no error.type at all
+        // (the HTTP-derived block above is gated on !is_grpc()). 
+        // For those, derive a canonical error.type from effective_error
+        // via the same mapper the histogram fallback uses, and set
+        // SpanStatusCode::ERROR when the canonical name is itself in
+        // the OTel SERVER-error set (UNAVAILABLE / DEADLINE_EXCEEDED /
+        // INTERNAL / UNIMPLEMENTED / UNKNOWN / DATA_LOSS — but NOT
+        // CANCELLED / RESOURCE_EXHAUSTED / etc.).
+        if (snap.is_grpc()) {
+            StampGrpcSpanIdentityAttrs(*snap.inbound_span, snap);
+            if (!snap.grpc_response_status().has_value() &&
+                !effective_error.empty()) {
+                const auto canonical = MapErrorTypeToGrpcCanonical(effective_error);
+                if (!canonical.empty()) {
+                    const std::string canonical_str(canonical);
+                    snap.inbound_span->SetAttribute(
+                        std::string(SEMCONV_NAMESPACE::kErrorType),
+                        AttrValue(canonical_str));
+                    if (IsGrpcServerErrorCanonicalName(canonical_str)) {
+                        snap.inbound_span->SetStatus(
+                            SpanStatusCode::ERROR, canonical_str);
+                    }
+                }
+            }
+            StampGrpcServerSpanResponseAttrs(*snap.inbound_span, snap.grpc_response_status());
+        }
+
         // Idempotent + dispatcher-thread-only. The shutdown kill path
         // takes a different code route via KillOutstandingSnapshots.
         snap.inbound_span->End();

@@ -880,6 +880,7 @@ ServerConfig ConfigLoader::LoadFromString(const std::string& json_str) {
                     upstream.proxy.retry.retry_on_timeout = r.value("retry_on_timeout", false);
                     upstream.proxy.retry.retry_on_disconnect = r.value("retry_on_disconnect", true);
                     upstream.proxy.retry.retry_non_idempotent = r.value("retry_non_idempotent", false);
+                    upstream.proxy.retry.retry_on_grpc_unavailable = r.value("retry_on_grpc_unavailable", false);
                 }
 
                 // Inline per-proxy auth policy. `applies_to` is derived from
@@ -3098,6 +3099,62 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
                     idx + " ('" + u.name +
                     "'): proxy.protocol must be one of auto|grpc|rest");
             }
+            // `retry_on_grpc_unavailable` applies to runtime-gRPC
+            // routes — protocol "grpc" (forced) OR "auto" (classified
+            // per-request from content-type). Only protocol "rest"
+            // (explicit opt-out) silently ignores the flag.
+            if (u.proxy.retry.retry_on_grpc_unavailable &&
+                u.proxy.protocol == "rest") {
+                logging::Get()->warn(
+                    "{} ('{}'): proxy.retry.retry_on_grpc_unavailable "
+                    "ignored — proxy.protocol = \"rest\" suppresses "
+                    "gRPC classification regardless of content-type",
+                    idx, u.name);
+            }
+            // `retry_on_grpc_unavailable` + default (auto) buffering
+            // can miss the OnTrailers defensive retry path: streaming
+            // relay commits response headers eagerly on HEADERS, which
+            // sets response_committed_=true; by the time TRAILERS
+            // arrive carrying grpc-status=14, IsTrailersOnlyResponseShape
+            // returns false and the helper short-circuits. The primary
+            // OnHeaders path (HEADERS+END_STREAM Trailers-Only) is
+            // unaffected because framing=NO_BODY responses bypass the
+            // streaming commit. Operators wanting full coverage of
+            // both shapes should explicitly set proxy.buffering=always.
+            // Same gate as ProxyHandler's runtime gate
+            // (protocol != "rest"): "grpc" forces classification,
+            // "auto" classifies per-request from content-type. Only
+            // "rest" suppresses the flag entirely. Warnings below
+            // apply to both eligible protocol modes.
+            const bool grpc_eligible =
+                u.proxy.retry.retry_on_grpc_unavailable &&
+                u.proxy.protocol != "rest";
+            if (grpc_eligible && u.proxy.buffering != "always") {
+                logging::Get()->warn(
+                    "{} ('{}'): proxy.retry.retry_on_grpc_unavailable=true "
+                    "with proxy.buffering=\"{}\" (not \"always\") — "
+                    "trailer-status retry will catch HEADERS+END_STREAM "
+                    "Trailers-Only responses but may miss "
+                    "HEADERS-then-TRAILERS shapes once the streaming "
+                    "relay commits headers downstream. Set buffering "
+                    "to \"always\" for full coverage.",
+                    idx, u.name, u.proxy.buffering);
+            }
+            if (grpc_eligible &&
+                u.request_mode == http::RouteRequestMode::Streaming) {
+                logging::Get()->warn(
+                    "{} ('{}'): proxy.retry.retry_on_grpc_unavailable=true "
+                    "with request_mode=\"streaming\" — the streaming "
+                    "request mode forwards body bytes to the upstream "
+                    "without buffering, so a unary gRPC retry cannot "
+                    "replay the request body once it's been consumed. "
+                    "Retries will be denied at the streaming-source-"
+                    "consumed / body-on-wire / non-idempotent-HEADERS-"
+                    "queued guards in MaybeRetry. Set request_mode to "
+                    "\"buffered\" so the body is replayable across "
+                    "retry attempts.",
+                    idx, u.name);
+            }
             if (u.proxy.h10_streaming != "close" &&
                 u.proxy.h10_streaming != "buffer") {
                 throw std::invalid_argument(
@@ -4294,6 +4351,7 @@ std::string ConfigLoader::ToJson(const ServerConfig& config) {
             rj["retry_on_timeout"] = u.proxy.retry.retry_on_timeout;
             rj["retry_on_disconnect"] = u.proxy.retry.retry_on_disconnect;
             rj["retry_non_idempotent"] = u.proxy.retry.retry_non_idempotent;
+            rj["retry_on_grpc_unavailable"] = u.proxy.retry.retry_on_grpc_unavailable;
             pj["retry"] = rj;
 
             // Inline per-proxy auth policy. Only emitted when differs from

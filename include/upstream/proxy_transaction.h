@@ -263,6 +263,25 @@ public:
     static HttpResponse MakeGrpcErrorResponse(int result_code);
 
 private:
+    // Synthetic result-code sentinel routed through `ReportBreakerOutcome`
+    // to record a `FailureKind::RESPONSE_5XX` outcome WITHOUT exposing a
+    // wire-level RESULT_* code (the callers — OnResponseComplete and the
+    // GRPC_UNAVAILABLE retry-denial branches in MaybeRetry — already have
+    // the upstream's actual response in hand and don't need to synthesize
+    // a terminal error). Negative-valued so it cannot collide with a real
+    // upstream HTTP status code.
+    static constexpr int BREAKER_OUTCOME_RESPONSE_5XX_SENTINEL = -1000;
+
+    // Shared denial path for the GRPC_UNAVAILABLE retry contract: log
+    // at info level with the supplied `reason`, fire ReportBreakerOutcome
+    // so the breaker observes the failure even on Terminal pushback /
+    // budget-exhausted / dispatcher-unavailable, and return false so the
+    // caller (in OnHeaders / OnTrailers via MaybeTriggerGrpcTrailerStatusRetry,
+    // or in MaybeRetry's enqueue-failure fallback paths) forwards the
+    // upstream's actual Trailers-Only response verbatim. Always returns
+    // false so callers can `return HandleGrpcUnavailableDenial(...)`.
+    bool HandleGrpcUnavailableDenial(const char* reason);
+
     // Allowlist for H2-path retries from OnError. H1 retries from
     // OnUpstreamData; H2 retries flow through OnError because the H2
     // codec surfaces every transport-level failure via sink->OnError
@@ -679,6 +698,28 @@ private:
     bool response_committed_ = false;
     bool body_complete_ = false;
     bool retry_from_headers_pending_ = false;
+    // Deferred gRPC-trailer-status retry: set by MaybeTriggerGrpcTrailerStatusRetry
+    // when called from inside the H1 codec's on_message_complete callback. The
+    // actual MaybeRetry + codec_->Reset() must not run until after
+    // codec_->Parse() returns — calling llhttp_init from inside an llhttp
+    // callback corrupts the parser state and produces spurious protocol errors.
+    // Cleared and dispatched in OnUpstreamData after Parse() returns.
+    bool grpc_trailer_retry_pending_ = false;
+    // Encoded pushback: PUSHBACK_TERMINAL_SENTINEL, a non-negative delay in ms,
+    // or empty (Absent — use policy jitter). Mirrors the explicit_pushback_ms
+    // parameter of MaybeRetry.
+    std::optional<int> grpc_trailer_retry_pushback_ms_;
+    // Per-attempt gRPC response status, populated by OnHeaders /
+    // OnTrailers when the peer emits a `grpc-status`. Distinct from the
+    // observability snapshot's request-scoped grpc_response_status_
+    // (which carries the FINAL response delivered to the client and is
+    // overwritten by every synthesis path) — this attempt-local field
+    // is the source-of-truth for the per-attempt CLIENT-span finalize
+    // (rpc.response.status_code / rpc.grpc.status_code attributes +
+    // rpc.client.call.duration histogram labels), so a retried attempt
+    // that fails pre-response doesn't inherit the previous attempt's
+    // grpc-status. Reset in ResetForRetryAttempt.
+    std::optional<int> attempt_grpc_status_;
     UPSTREAM_CALLBACKS_NAMESPACE::UpstreamResponseHead response_head_;
     std::vector<std::pair<std::string, std::string>> response_trailers_;
     std::string response_body_;
@@ -765,7 +806,26 @@ private:
     void OnUpstreamData(std::shared_ptr<ConnectionHandler> conn, std::string& data);
     void OnUpstreamWriteComplete(std::shared_ptr<ConnectionHandler> conn);
     void OnResponseComplete();
-    void MaybeRetry(RetryPolicy::RetryCondition condition);
+    // Decide whether to retry. Returns true when a retry was actually
+    // scheduled (the caller MUST stop processing the current
+    // response/error). Returns false when no retry happened — for most
+    // conditions the caller can rely on this path having already
+    // delivered a terminal response via DeliverTerminalError. The
+    // exception is `RetryCondition::GRPC_UNAVAILABLE`: on denial we
+    // skip DeliverTerminalError so the caller (a trailer-status retry
+    // hook in OnHeaders / OnTrailers) can forward the upstream's actual
+    // Trailers-Only response verbatim. ReportBreakerOutcome still fires
+    // for GRPC_UNAVAILABLE so the breaker observes the failure either
+    // way.
+    //
+    // `explicit_pushback_ms` overrides the computed jittered backoff:
+    // `std::nullopt` keeps the existing exponential schedule, a
+    // non-negative value picks that exact delay, and the sentinel
+    // `RetryPolicy::PUSHBACK_TERMINAL_SENTINEL` forces the can-retry
+    // gate to false (gRFC A6 "do not retry") and routes through the
+    // GRPC_UNAVAILABLE denial branch.
+    bool MaybeRetry(RetryPolicy::RetryCondition condition,
+                    std::optional<int> explicit_pushback_ms = std::nullopt);
     // RST_STREAM the in-flight H2 stream (or MarkClosing on H1) when a
     // pre-body retry is permitted. Enqueues a deferred walker run on the
     // H2 path so the stream slot frees promptly without waiting for the
@@ -959,5 +1019,46 @@ private:
     // `obs_snapshot_`; callers own those side effects.
     void EmitGrpcTrailersOrAbort(int grpc_status,
                                  const std::string& grpc_message);
+
+    // True once any upstream response body byte has been observed
+    // across BUFFERED or STREAMING relay modes. Used by
+    // IsTrailersOnlyResponseShape() to gate the gRPC trailer-status
+    // retry hook — once any body byte has been forwarded downstream a
+    // retry would double-deliver. Flipped in OnBodyChunk on the first
+    // non-empty chunk (only for gRPC requests — non-gRPC traffic pays
+    // no per-chunk overhead). Reset in Cleanup alongside the other
+    // per-attempt fields. The only consumer checks `==0` / `!set`, so
+    // a bool carries the same signal as a counter without the
+    // accumulate-into-zero footgun.
+    bool body_bytes_seen_ = false;
+
+    // True when the upstream response is a candidate for trailer-status
+    // retry — response headers were observed, zero body bytes have been
+    // forwarded downstream, and the response is not yet committed.
+    bool IsTrailersOnlyResponseShape() const;
+
+    // Parse `grpc-status` from `kv` (a HEADERS or TRAILERS vector) and
+    // publish the result to BOTH the per-attempt local
+    // (attempt_grpc_status_; source-of-truth for the per-attempt
+    // CLIENT-span finalize) AND the request-scoped observability
+    // snapshot (source-of-truth for the SERVER-span finalize). Called
+    // from OnHeaders and OnTrailers when `is_grpc_` is true. No-ops on
+    // malformed / absent / out-of-range grpc-status (ParseGrpcStatusFromKv
+    // handles the warn log). The "always publish to both targets
+    // together" invariant lives here so future call sites pick up the
+    // contract automatically.
+    void CaptureGrpcStatusFromKv(
+        const std::vector<std::pair<std::string, std::string>>& kv);
+
+    // Decide whether to retry on `grpc-status: UNAVAILABLE` observed in
+    // `kv` (either response_head_.headers for Trailers-Only responses or
+    // the trailers vector for DATA-then-trailers). Returns true when a
+    // retry was scheduled (caller MUST stop processing the current
+    // response). False on every other outcome — including the declined
+    // path where the caller should fall through and forward the
+    // upstream's actual response verbatim. Honors gRFC A6
+    // `grpc-retry-pushback-ms` via ParseGrpcRetryPushback's tristate.
+    bool MaybeTriggerGrpcTrailerStatusRetry(
+        const std::vector<std::pair<std::string, std::string>>& kv);
     // ===================================================
 };

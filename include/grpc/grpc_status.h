@@ -37,7 +37,10 @@ int MapHttpToGrpcStatus(int http_status) noexcept;
 // new addition (→ DEADLINE_EXCEEDED, NOT UNAVAILABLE).
 int MapProxyResultToGrpcStatus(int result_code) noexcept;
 
-// Human-readable name for log + grpc-message default. NOT for the wire
+// Human-readable name for log + grpc-message default. Also used as
+// the canonical value for OTel `rpc.response.status_code` and
+// `error.type` attributes per the current OTel RPC semconv ("UNAVAILABLE"
+// / "DEADLINE_EXCEEDED" / etc. — UPPERCASE per spec). NOT for the wire
 // (grpc-message is operator-controlled).
 std::string_view GrpcStatusName(int grpc_status) noexcept;
 

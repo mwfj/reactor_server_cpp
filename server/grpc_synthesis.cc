@@ -153,7 +153,7 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
     // gRPC requires HTTP/2 (RFC PROTOCOL-HTTP2). Suppress classification on
     // H1 regardless of content-type — H1 with `application/grpc` is a
     // protocol violation. gRPC-Web bridging for HTTP/1.x clients is a
-    // separate future surface (Phase 3) outside this gate.
+    // separate future surface outside this gate.
     if (req.http_major != 2) {
         return;
     }
@@ -238,14 +238,24 @@ ParseGrpcRetryPushbackResult ParseGrpcRetryPushback(
         // Trailer keys are HPACK-lowercased on the wire.
         if (k != "grpc-retry-pushback-ms") continue;
 
-        // from_chars rejects trailing junk, signed overflow, and empty
-        // input without touching locale — matches the contract used by
-        // ExtractGrpcStatusToSnapshot in proxy_transaction.cc. Per
-        // gRFC A6: empty / negative / unparseable / overflow all map
-        // to Terminal ("do not retry").
-        int parsed = 0;
+        // gRFC A6 grammar: signed 32-bit integer with no unnecessary
+        // leading zeros; empty / negative / unparseable / overflow /
+        // leading-zero-prefixed all map to Terminal ("do not retry").
+        // The '-' early-reject MUST run BEFORE from_chars to catch
+        // "-0" — from_chars would otherwise parse it as numeric 0
+        // (Delay/0ms = retry immediately) and silently turn an
+        // operator-intended "do not retry" into a permissive retry.
         const char* first = v.data();
         const char* last = v.data() + v.size();
+        if (first == last || *first == '-') {
+            out.state = ParseGrpcRetryPushbackResult::State::Terminal;
+            return out;
+        }
+        if (*first == '0' && (last - first) > 1) {
+            out.state = ParseGrpcRetryPushbackResult::State::Terminal;
+            return out;
+        }
+        int parsed = 0;
         const auto fc = std::from_chars(first, last, parsed);
         if (fc.ec != std::errc{} || fc.ptr != last || parsed < 0) {
             out.state = ParseGrpcRetryPushbackResult::State::Terminal;
@@ -266,6 +276,16 @@ http::RouteProtocol RouteProtocolFromConfigString(const std::string& s) {
             "RouteProtocolFromConfigString: unknown value '{}', defaulting to Auto", s);
     }
     return http::RouteProtocol::Auto;
+}
+
+std::string_view PushbackStateName(
+    ParseGrpcRetryPushbackResult::State state) noexcept {
+    switch (state) {
+        case ParseGrpcRetryPushbackResult::State::Absent:   return "absent";
+        case ParseGrpcRetryPushbackResult::State::Terminal: return "terminal";
+        case ParseGrpcRetryPushbackResult::State::Delay:    return "delay";
+    }
+    return "unknown";
 }
 
 }  // namespace GRPC_NAMESPACE

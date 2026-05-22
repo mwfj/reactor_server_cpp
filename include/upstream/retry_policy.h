@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include <limits>
 // <string>, <chrono> provided by common.h
 
 class RetryPolicy {
@@ -12,6 +13,7 @@ public:
         bool retry_on_timeout = false;          // Retry on response timeout
         bool retry_on_disconnect = true;        // Retry when upstream closes mid-response
         bool retry_non_idempotent = false;      // Retry POST/PATCH/DELETE (dangerous)
+        bool retry_on_grpc_unavailable = false; // Retry on trailer grpc-status=UNAVAILABLE
         // Retry conditions are ORed -- any matching condition triggers a retry.
     };
 
@@ -20,8 +22,18 @@ public:
         CONNECT_FAILURE,      // Upstream connect failed or refused
         RESPONSE_5XX,         // Upstream returned 5xx status
         RESPONSE_TIMEOUT,     // Response not received within timeout
-        UPSTREAM_DISCONNECT   // Upstream closed connection before full response
+        UPSTREAM_DISCONNECT,  // Upstream closed connection before full response
+        GRPC_UNAVAILABLE      // Terminal grpc-status=UNAVAILABLE from upstream
     };
+
+    // Sentinel passed to ProxyTransaction::MaybeRetry's
+    // `explicit_pushback_ms` when the upstream's grpc-retry-pushback-ms
+    // trailer says "do not retry" (negative or unparseable per gRFC A6).
+    // MaybeRetry's GRPC_UNAVAILABLE denial branch recognizes this value,
+    // forces the can-retry gate to false, fires ReportBreakerOutcome, and
+    // returns false WITHOUT calling DeliverTerminalError so the caller
+    // can forward the upstream's actual Trailers-Only response verbatim.
+    static constexpr int PUSHBACK_TERMINAL_SENTINEL = std::numeric_limits<int>::min();
 
     explicit RetryPolicy(const Config& config);
 

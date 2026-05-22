@@ -48,6 +48,31 @@ inline constexpr std::string_view kClientPort    = "client.port";
 // ---- Error semconv ----
 inline constexpr std::string_view kErrorType = "error.type";
 
+// ---- RPC / gRPC semconv ----
+// `kRpcSystemName` is the canonical attribute per current OTel RPC
+// semconv. `kRpcSystem` is the legacy form; both are dual-emitted while
+// downstream consumers migrate. `kRpcMethod` carries the FULLY-QUALIFIED
+// "service/method" identifier (e.g. "package.UserService/GetUser"), NOT
+// just the method-name. `kRpcResponseStatusCode` is the string form
+// ("OK" / "UNAVAILABLE" / ...). The project-local
+// `kRpcService` / `kRpcGrpcMethod` / `kRpcGrpcStatusCode` keys are
+// non-canonical conveniences retained for dashboards that want the
+// split-component or numeric forms; they ride on spans only (not
+// metric labels — `kRpcMethod` already encodes the cardinality).
+inline constexpr std::string_view kRpcSystemName        = "rpc.system.name";
+inline constexpr std::string_view kRpcSystem            = "rpc.system";   // legacy
+inline constexpr std::string_view kRpcMethod            = "rpc.method";
+inline constexpr std::string_view kRpcService           = "rpc.service";
+inline constexpr std::string_view kRpcGrpcMethod        = "rpc.grpc.method";
+inline constexpr std::string_view kRpcResponseStatusCode = "rpc.response.status_code";
+inline constexpr std::string_view kRpcGrpcStatusCode    = "rpc.grpc.status_code";
+
+// Canonical value for the `rpc.system.name` + legacy `rpc.system`
+// attributes whenever the underlying RPC protocol is gRPC. A future
+// gRPC-Web bridge may add a sibling `kRpcSystemGrpcWeb`; until then
+// this is the only valid value emit sites should use.
+inline constexpr std::string_view kRpcSystemGrpc = "grpc";
+
 // ---- User-agent ----
 inline constexpr std::string_view kUserAgentOriginal = "user_agent.original";
 
