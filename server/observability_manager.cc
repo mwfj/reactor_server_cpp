@@ -556,10 +556,18 @@ void ObservabilityManager::OnFinalizeWinner(
                 "emitting `__missing__` for rpc.response.status_code",
                 snap.grpc_fully_qualified_method(), status_code);
         }
+        // Pass `effective_error` (NOT raw `error_type`) so the gRPC
+        // histogram's fallback error.type matches the HTTP histogram
+        // for bare 5xx with no caller-supplied reason. Without this,
+        // a synthesized 5xx on a gRPC route emits error.type="500" on
+        // the HTTP histogram but no error.type on the gRPC histogram —
+        // dashboards joining across the two miss the failure on the
+        // gRPC side. MapErrorTypeToGrpcCanonical inside the builder
+        // routes "500" → "INTERNAL" per the canonical HTTP→gRPC table.
         catalog_.rpc_server_call_duration->Record(
             duration_s,
-            BuildGrpcDurationLabels(snap, snap.grpc_response_status(),
-                                    error_type));
+            BuildGrpcServerDurationLabels(
+                snap, snap.grpc_response_status(), effective_error));
     }
 
     // §7.1 server body-size histograms. Same gate as the duration
@@ -626,19 +634,19 @@ void ObservabilityManager::OnFinalizeWinner(
             }
         }
 
-        // gRPC SERVER-span attributes via the shared helper. Canonical
-        // `rpc.system.name` + legacy `rpc.system` dual-emit + fully-
-        // qualified `rpc.method` + project-local `rpc.service` /
-        // `rpc.grpc.method` for identity; `rpc.response.status_code` +
-        // `rpc.grpc.status_code` + `error.type` (uppercase canonical
-        // status name, overrides the HTTP-derived value because a
-        // non-OK gRPC response can ride on HTTP 200) for response
-        // state. SERVER finalize reads the request-scoped snapshot
-        // status (the FINAL delivered status, post-synthesis).
+        // gRPC SERVER-span attributes. SERVER and CLIENT classify
+        // errors differently per OTel gRPC semconv — SERVER only flags
+        // UNKNOWN / DEADLINE_EXCEEDED / UNIMPLEMENTED / INTERNAL /
+        // UNAVAILABLE / DATA_LOSS as errors; application outcomes
+        // (UNAUTHENTICATED, PERMISSION_DENIED, INVALID_ARGUMENT, etc.)
+        // are normal server-side responses. SERVER finalize reads the
+        // request-scoped snapshot status (the FINAL delivered status,
+        // post-synthesis); the helper sets SpanStatusCode::ERROR on
+        // the restricted set.
         if (snap.is_grpc()) {
             StampGrpcSpanIdentityAttrs(*snap.inbound_span, snap);
-            StampGrpcSpanResponseAttrs(*snap.inbound_span,
-                                       snap.grpc_response_status());
+            StampGrpcServerSpanResponseAttrs(
+                *snap.inbound_span, snap.grpc_response_status());
         }
 
         // Idempotent + dispatcher-thread-only. The shutdown kill path

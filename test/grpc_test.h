@@ -610,12 +610,24 @@ void TestParseGrpcRetryPushback_UnparseableTerminal() {
 }
 
 void TestParseGrpcRetryPushback_LeadingZeroTerminal() {
-    std::cout << "\n[TEST] ParseGrpcRetryPushback: leading zeros → Terminal" << std::endl;
+    std::cout << "\n[TEST] ParseGrpcRetryPushback: edge cases → Terminal" << std::endl;
     bool pass = true;
     std::string err;
-    // gRFC A6 grammar forbids unnecessary leading zeros. "00050" is
-    // non-conforming and MUST be treated as Terminal.
-    for (const char* v : {"00050", "01", "0123", "-05", "-00", "00"}) {
+    // Each entry MUST parse to Terminal. Covers:
+    //   leading zeros:      "00050", "01", "0123", "00"
+    //   sign prefix:        "-05", "-00", "-0" (negative-zero intent),
+    //                       "-5" (negative duration), "+50" (sign forbidden)
+    //   whitespace:         " 50", "50 "
+    //   non-digit tail:     "50ms", "abc"
+    //   overflow / huge:    "9999999999999" (exceeds int32 max)
+    //   empty:              ""
+    for (const char* v : {
+            "00050", "01", "0123", "00",
+            "-05", "-00", "-0", "-5", "+50",
+            " 50", "50 ",
+            "50ms", "abc",
+            "9999999999999",
+            ""}) {
         std::vector<std::pair<std::string, std::string>> kv;
         kv.emplace_back("grpc-retry-pushback-ms", v);
         const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
@@ -638,7 +650,7 @@ void TestParseGrpcRetryPushback_LeadingZeroTerminal() {
         }
     }
     TestFramework::RecordTest(
-        "ParseGrpcRetryPushback rejects leading zeros (gRFC A6 grammar)",
+        "ParseGrpcRetryPushback rejects sign/whitespace/leading-zero/overflow per gRFC A6 grammar",
         pass, err);
 }
 

@@ -175,21 +175,30 @@ void MetricsCatalog::Build(ObservabilityManager& manager, MetricsCatalog& out) {
     // are bounded by the protocol (`"grpc"` only today; 17 grpc-status
     // names) — no explicit cap needed beyond kDefaultGenericCap.
     constexpr size_t kRpcMethodCap = 100;
-    // Both rpc.server and rpc.client histograms share the same label
-    // set and cardinality contract. Hoist into a local so a typo in
-    // one can't silently drift the cap on the other. Keys reference
-    // the semconv constants directly so a future semconv-version
-    // rename propagates here AND at every emit site simultaneously.
-    // `error.type` is a CONDITIONAL label per OTel RPC metrics semconv
-    // (present only on failed calls) — listed in allowed_keys so the
-    // label-builder can emit it on non-OK statuses; cap defaults to
-    // kDefaultGenericCap (16 grpc status names + a couple of
-    // sentinels stay well under the cap).
-    const auto kRpcDurationCatalog =
+    // SERVER and CLIENT RPC histograms have DIFFERENT label sets per
+    // OTel RPC metrics semconv: server.address/server.port are
+    // REQUIRED on rpc.client.call.duration and ABSENT from
+    // rpc.server.call.duration (the gateway IS the server — its own
+    // address is uninteresting for analysis). `error.type` is a
+    // CONDITIONAL label on both (cap defaults to kDefaultGenericCap;
+    // 17 canonical grpc status names + a couple sentinels stay well
+    // under it). `server.address` capped at kDefaultGenericCap, which
+    // bounds upstream-host cardinality; production deployments
+    // typically have at most a few dozen distinct upstreams.
+    const auto kRpcServerDurationCatalog =
         MakeCatalog({std::string(SEMCONV_NAMESPACE::kRpcSystemName),
                      std::string(SEMCONV_NAMESPACE::kRpcMethod),
                      std::string(SEMCONV_NAMESPACE::kRpcResponseStatusCode),
                      std::string(SEMCONV_NAMESPACE::kErrorType)},
+                    {{std::string(SEMCONV_NAMESPACE::kRpcMethod),
+                      kRpcMethodCap}});
+    const auto kRpcClientDurationCatalog =
+        MakeCatalog({std::string(SEMCONV_NAMESPACE::kRpcSystemName),
+                     std::string(SEMCONV_NAMESPACE::kRpcMethod),
+                     std::string(SEMCONV_NAMESPACE::kRpcResponseStatusCode),
+                     std::string(SEMCONV_NAMESPACE::kErrorType),
+                     std::string(SEMCONV_NAMESPACE::kServerAddress),
+                     std::string(SEMCONV_NAMESPACE::kServerPort)},
                     {{std::string(SEMCONV_NAMESPACE::kRpcMethod),
                       kRpcMethodCap}});
     out.rpc_server_call_duration = meter->GetHistogram(
@@ -197,14 +206,14 @@ void MetricsCatalog::Build(ObservabilityManager& manager, MetricsCatalog& out) {
         "Duration of inbound RPC calls served by this gateway in seconds",
         "s",
         ToVec(kLatencyBuckets),
-        kRpcDurationCatalog);
+        kRpcServerDurationCatalog);
 
     out.rpc_client_call_duration = meter->GetHistogram(
         "rpc.client.call.duration",
         "Duration of outbound RPC calls from this gateway to upstream in seconds",
         "s",
         ToVec(kLatencyBuckets),
-        kRpcDurationCatalog);
+        kRpcClientDurationCatalog);
 
     // Middleware (auth + rate limit + circuit breaker + ws) ---------
     // `issuer` values are operator-config-bounded (issuer names from

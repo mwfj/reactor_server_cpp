@@ -783,8 +783,13 @@ void TestO8_OtelGrpcResponseStatusMissingLogsBug() {
         snap.grpc_method_ = "Missing";
         snap.grpc_fully_qualified_method_ = "x.Svc/Missing";
 
+        // SERVER variant exercises the nullopt-status path identically
+        // to CLIENT for the base + status labels; SERVER doesn't carry
+        // server.address/server.port (those are CLIENT-only per OTel
+        // RPC metrics semconv).
         const auto labels =
-            OBSERVABILITY_NAMESPACE::BuildGrpcDurationLabels(snap, std::nullopt);
+            OBSERVABILITY_NAMESPACE::BuildGrpcServerDurationLabels(
+                snap, std::nullopt);
 
         std::string status_label, method_label, system_label;
         bool saw_error_type = false;

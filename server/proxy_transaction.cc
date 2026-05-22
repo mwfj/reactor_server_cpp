@@ -588,8 +588,10 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
                 cat.rpc_client_call_duration != nullptr) {
                 cat.rpc_client_call_duration->Record(
                     elapsed,
-                    OBSERVABILITY_NAMESPACE::BuildGrpcDurationLabels(
+                    OBSERVABILITY_NAMESPACE::BuildGrpcClientDurationLabels(
                         *obs_snapshot_, attempt_grpc_status_,
+                        upstream_host_,
+                        upstream_port_,
                         error_type));
             }
 
@@ -644,24 +646,39 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
         }
     }
     if (!error_type.empty()) {
+        // For gRPC routes, the histogram emits `error.type` as the
+        // canonical UPPERCASE gRPC status name (via
+        // `MapErrorTypeToGrpcCanonical`). The span MUST agree so
+        // operator dashboards filtering by error.type can join span
+        // and metric records on the same value — otherwise pre-status
+        // failures (connect failure, deadline expiry pre-headers, TLS
+        // failure) land on span as lowercase `grpc_deadline_exceeded`
+        // and on histogram as uppercase `DEADLINE_EXCEEDED`, splitting
+        // the bucket. Non-gRPC routes keep the project's lowercase
+        // short-identifier convention.
+        const std::string& span_error_type =
+            is_grpc_
+                ? std::string(
+                      OBSERVABILITY_NAMESPACE::MapErrorTypeToGrpcCanonical(
+                          error_type))
+                : error_type;
         span->SetStatus(OBSERVABILITY_NAMESPACE::SpanStatusCode::ERROR,
-                         error_type);
+                         span_error_type);
         span->SetAttribute(
             "error.type",
-            OBSERVABILITY_NAMESPACE::AttrValue(error_type));
+            OBSERVABILITY_NAMESPACE::AttrValue(span_error_type));
     }
     // gRPC CLIENT-span finalize attributes via the shared helper.
     // Overwrites the HTTP-derived `error.type` on non-OK because the
     // gRPC outcome is more meaningful than an HTTP-200-wrapped
     // UNAVAILABLE. No `__missing__` branch here — an attempt that
-    // ended before status was observed (connect failure, mid-write
-    // disconnect) already gets a meaningful `error.type` via the path
-    // above (ErrorTypeForResult mapping). Read attempt_grpc_status_
-    // (per-attempt local) rather than the snapshot — the snapshot is
-    // request-scoped and may carry a synthesized status that's
-    // unrelated to THIS attempt.
+    // ended before status was observed already had its error.type set
+    // above via the canonical-mapped HTTP fallback. Read
+    // attempt_grpc_status_ (per-attempt local) rather than the
+    // snapshot — the snapshot is request-scoped and may carry a
+    // synthesized status that's unrelated to THIS attempt.
     if (is_grpc_ &&
-        OBSERVABILITY_NAMESPACE::StampGrpcSpanResponseAttrs(
+        OBSERVABILITY_NAMESPACE::StampGrpcClientSpanResponseAttrs(
             *span, attempt_grpc_status_)) {
         const int code = *attempt_grpc_status_;
         if (code != GRPC_NAMESPACE::GrpcStatus::OK) {
@@ -2496,23 +2513,33 @@ void ProxyTransaction::OnTrailers(
         CaptureGrpcStatusFromKv(trailers);
     }
 
-    // gRPC trailer-status retry hook on the trailer path. Fires for the
-    // HEADERS+DATA(0 frames)+TRAILERS shape that's semantically
-    // Trailers-Only (zero body bytes forwarded), and for any future
-    // dispatch change that routes Trailers-Only frames through
-    // OnTrailers instead of OnHeaders. The IsTrailersOnlyResponseShape
-    // gate inside the helper bails out for DATA-then-trailers responses
-    // (body_bytes_seen_ > 0 → false).
+    // gRPC trailer-status retry hook on the trailer path. Fires for
+    // the HEADERS+DATA(0 frames)+TRAILERS shape that's semantically
+    // Trailers-Only (zero body bytes forwarded — `body_bytes_seen_`
+    // is a bool flag flipped to true on the first non-empty DATA
+    // chunk and reset per attempt; false means no DATA frames carried
+    // payload, true means at least one byte of body was observed).
     //
-    // When the retry hook sets grpc_trailer_retry_pending_, execution falls
-    // through to the trailer-storage block below so response_trailers_ is
-    // populated before OnComplete is called. If a retry actually fires
-    // (MaybeRetry returns true), ResetForRetryAttempt() clears
-    // response_trailers_. If retry is declined (Terminal pushback, budget
-    // exhausted), the stored trailers flow through to the client when
-    // OnResponseComplete fires from the deferred dispatch in OnUpstreamData.
-    if (is_grpc_) {
-        MaybeTriggerGrpcTrailerStatusRetry(trailers);
+    // H2 inline retry: helper runs MaybeRetry → Cleanup →
+    // ResetForRetryAttempt (which detaches sink + clears
+    // response_trailers_ + spins up the next attempt). After the
+    // helper returns true on H2, falling through to the trailer-store
+    // below would re-populate response_trailers_ on the freshly-reset
+    // state — short-circuit instead. The H2 OLD stream's sink is
+    // already detached so no further callbacks on this txn fire from
+    // the OLD stream.
+    //
+    // H1 deferred retry: helper sets grpc_trailer_retry_pending_ +
+    // returns true WITHOUT running MaybeRetry (calling
+    // codec_->Reset() / llhttp_init from inside on_message_complete
+    // corrupts parser state). The deferred dispatch in
+    // OnUpstreamData runs MaybeRetry after Parse() returns; if
+    // declined, the stored response_trailers_ flow through to
+    // OnResponseComplete and the upstream's verbatim trailers reach
+    // the client. So H1 MUST fall through to populate
+    // response_trailers_ — only H2's inline retry path early-returns.
+    if (is_grpc_ && MaybeTriggerGrpcTrailerStatusRetry(trailers)) {
+        if (h2_path_) return;
     }
 
     // gRPC requires the upstream's trailers (`grpc-status` + `grpc-message`
@@ -2947,16 +2974,28 @@ void ProxyTransaction::DeliverTerminalError(int result_code,
 bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
                                    std::optional<int> explicit_pushback_ms) {
     // Short-circuit on cancellation — no point retrying against a
-    // disconnected client.
-    if (cancelled_) return false;
+    // disconnected client. Also short-circuit on shutdown kill —
+    // most callers gate on both before invoking, but the H1 deferred
+    // dispatch in OnUpstreamData calls into MaybeRetry after Parse()
+    // returns; if shutdown won the race between the outer entry gate
+    // and this point, scheduling a delayed retry would either fire
+    // post-shutdown (UAF risk on this txn) or be silently dropped by
+    // the stopping dispatcher. Defense-in-depth at the boundary
+    // covers every caller path uniformly.
+    if (cancelled_ || IsKilledForShutdown()) return false;
 
     // gRFC A6 "do not retry" pushback from the upstream's
     // grpc-retry-pushback-ms trailer. Sentinel-encoded by
     // MaybeTriggerGrpcTrailerStatusRetry; honored only for
-    // GRPC_UNAVAILABLE. Forces ShouldRetry to false so the denial branch
-    // below runs (still reports the breaker, still returns false without
-    // synthesizing a terminal error so the caller forwards the upstream
-    // response verbatim).
+    // GRPC_UNAVAILABLE. Forces ShouldRetry to false so the denial
+    // branch below runs (returns false without synthesizing a
+    // terminal error so the caller forwards the upstream response
+    // verbatim). Breaker reporting is owned by
+    // MaybeTriggerGrpcTrailerStatusRetry — it fires unconditionally
+    // BEFORE MaybeRetry is called, so the denial branch here does NOT
+    // re-report; any new direct caller of MaybeRetry(GRPC_UNAVAILABLE)
+    // that bypasses MaybeTriggerGrpcTrailerStatusRetry MUST report
+    // the breaker itself.
     const bool terminal_pushback =
         (explicit_pushback_ms.has_value() &&
          *explicit_pushback_ms == RetryPolicy::PUSHBACK_TERMINAL_SENTINEL);
@@ -3815,6 +3854,16 @@ void ProxyTransaction::ResetForRetryAttempt() {
     grpc_trailer_retry_pending_ = false;
     grpc_trailer_retry_pushback_ms_.reset();
     attempt_grpc_status_.reset();
+    // body_bytes_seen_ is canonically reset in Cleanup(), but the
+    // held-retryable-5xx retry path (BeginRetryAttemptFromHeld5xx)
+    // intentionally skips Cleanup — it transfers the held transport +
+    // saved fallback response to the fresh attempt rather than tearing
+    // down. Without resetting here, a stale true from the prior 5xx
+    // attempt would make IsTrailersOnlyResponseShape() falsely return
+    // false on the new attempt's Trailers-Only UNAVAILABLE response,
+    // silently denying retry_on_grpc_unavailable on the 5xx→UNAVAILABLE
+    // sequence.
+    body_bytes_seen_ = false;
     response_head_ = {};
     response_body_.clear();
     response_trailers_.clear();
