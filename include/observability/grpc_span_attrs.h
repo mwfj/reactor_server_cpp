@@ -259,10 +259,8 @@ void AppendGrpcStatusLabels(
         std::string(kMissingSentinel));
     if (!fallback_error_type.empty()) {
         // MapErrorTypeToGrpcCanonical always returns non-empty for
-        // non-empty input (defaults to "INTERNAL" for unmapped tags),
-        // so the secondary empty-check that used to live here was
-        // dead code that masked drift between ErrorTypeForResult's
-        // tag set and the helper's allowlist.
+        // non-empty input (defaults to "UNKNOWN" for unmapped tags
+        // to match the wire's MapProxyResultToGrpcStatus default).
         labels.emplace_back(
             std::string(SEMCONV_NAMESPACE::kErrorType),
             std::string(MapErrorTypeToGrpcCanonical(fallback_error_type)));

@@ -3925,6 +3925,20 @@ void ProxyTransaction::ResetForRetryAttempt() {
     h1_streaming_send_complete_ = false;
     h1_request_fully_sent_ = false;
     request_headers_submitted_ = false;
+
+    // Re-arm the request-scoped gRPC deadline. Cleanup() above
+    // invalidated the prior closure via `++grpc_deadline_generation_`
+    // — without re-arming here the retried attempt has no local
+    // deadline at all (generic ArmResponseTimeout is suppressed on
+    // gRPC routes), so an upstream that hangs after the trailer-
+    // status retry never returns DEADLINE_EXCEEDED and the client
+    // request hangs past its grpc-timeout. ArmGrpcDeadline computes
+    // REMAINING budget from start_time_, so the absolute deadline is
+    // preserved across the retry chain rather than extended by the
+    // full original budget on each retry.
+    if (is_grpc_ && grpc_deadline_ms_ > 0) {
+        ArmGrpcDeadline();
+    }
 }
 
 void ProxyTransaction::ClearPendingRetryable5xxResponse() {
@@ -5023,6 +5037,29 @@ HttpResponse ProxyTransaction::MakeGrpcErrorResponse(int result_code) {
 void ProxyTransaction::ArmGrpcDeadline() {
     if (grpc_deadline_ms_ <= 0 || dispatcher_ == nullptr) return;
 
+    // Compute REMAINING budget from start_time_ rather than scheduling
+    // for the full original `grpc_deadline_ms_`. This makes the helper
+    // safe to call from both Start() (elapsed=0 → remaining=grpc_deadline_ms_,
+    // matches original behavior) AND from ResetForRetryAttempt
+    // (elapsed>0 → remaining<grpc_deadline_ms_, preserving the
+    // absolute deadline across retries). Without this, a retry
+    // re-arm would extend the deadline by the full original budget
+    // from retry-time, violating the operator/client's grpc-timeout
+    // contract.
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start_time_).count();
+    const int64_t remaining =
+        static_cast<int64_t>(grpc_deadline_ms_) - elapsed_ms;
+    // Negative or zero remaining means the deadline already expired —
+    // schedule with delay=0 so the closure fires on the next dispatcher
+    // iteration (safer than calling OnGrpcTimeoutExpired synchronously,
+    // which would re-enter inside the caller's stack — e.g. Cleanup +
+    // ResetForRetryAttempt could spiral through DeliverTerminalError).
+    const auto delay =
+        remaining > 0 ? std::chrono::milliseconds(remaining)
+                       : std::chrono::milliseconds(0);
+
     ++grpc_deadline_generation_;
     const uint64_t gen = grpc_deadline_generation_;
     std::weak_ptr<ProxyTransaction> self_w = weak_from_this();
@@ -5037,7 +5074,7 @@ void ProxyTransaction::ArmGrpcDeadline() {
             if (self->complete_cb_invoked_.load(std::memory_order_acquire)) return;
             self->OnGrpcTimeoutExpired();
         },
-        std::chrono::milliseconds(grpc_deadline_ms_));
+        delay);
 }
 
 void ProxyTransaction::ClearGrpcDeadline() {

@@ -774,12 +774,11 @@ void TestO7_OtelGrpcResponseStatusFromSnapshotMiddlewareReject() {
 }
 
 // ---------------------------------------------------------------------------
-// O8: Skipped — driving grpc_response_status_ to remain unset at SERVER-span
-//     finalize requires forcing a code path that bypasses all synthesis sites.
-//     All natural production paths (upstream trailers, middleware-reject,
-//     deadline expiry, classifier reject) populate the snapshot before finalize.
-//     Testing the "__missing__" log path would require injecting a half-
-//     synthesized response that production code never produces.
+// O8: BuildGrpcServerDurationLabels(nullopt) substitutes __missing__ AND
+//     OnFinalizeWinner error-logs the synthesis-bug case (empty
+//     grpc_response_status AND empty error_type). Part A unit-tests the
+//     label builder; Part B drives the production path with a synthetic
+//     snapshot + spdlog ringbuffer to verify the error log fires.
 // ---------------------------------------------------------------------------
 void TestO8_OtelGrpcResponseStatusMissingLogsBug() {
     std::cout << "\n[TEST] O8: __missing__ label substitution + error-log "
@@ -2783,6 +2782,142 @@ void TestX5_AutoProtocolGrpcRetry() {
 }
 
 // ---------------------------------------------------------------------------
+// X6: gRPC deadline survives an accepted trailer-status retry.
+//     Cleanup() invalidates the prior deadline closure on retry
+//     acceptance; ResetForRetryAttempt() must re-arm so the request-
+//     scoped grpc-timeout is honored even when a hung upstream serves
+//     the retry. Regression guard for the Phase 1 deadline contract
+//     across a Phase 2 retry path: client sets grpc-timeout=400ms,
+//     attempt 1 returns Trailers-Only UNAVAILABLE quickly, retry
+//     fires against an upstream that hangs, gateway must synthesize
+//     DEADLINE_EXCEEDED at ~400ms total — not allow the request to
+//     hang indefinitely.
+// ---------------------------------------------------------------------------
+void TestX6_DeadlineSurvivesAcceptedRetry() {
+    std::cout << "\n[TEST] X6: gRPC deadline survives accepted retry (re-armed for remaining budget)..."
+              << std::endl;
+    try {
+        std::atomic<int> backend_hits{0};
+        HttpServer backend(MakeBackendConfig());
+        backend.PostAsync(
+            "/x.Svc/X6",
+            [&backend_hits](
+                const HttpRequest&,
+                HttpRouter::InterimResponseSender,
+                HttpRouter::ResourcePusher,
+                HttpRouter::StreamingResponseSender stream_sender,
+                HttpRouter::AsyncCompletionCallback complete_cb) {
+                const int hit = backend_hits.fetch_add(1);
+                HttpResponse head;
+                head.Status(200).Header("content-type", "application/grpc")
+                    .Header("Trailer", "grpc-status");
+                if (stream_sender.SendHeaders(head) < 0) return;
+                if (hit == 0) {
+                    // Attempt 1: quick Trailers-Only UNAVAILABLE.
+                    (void)stream_sender.End({{"grpc-status", "14"}});
+                    return;
+                }
+                // Attempt 2+: hang past the client's grpc-timeout.
+                // Deliberately never call End() — the dispatcher's
+                // deadline closure on the gateway side MUST fire and
+                // synthesize DEADLINE_EXCEEDED, terminating the
+                // stream from the gateway end. complete_cb is held
+                // (intentionally leaks for the test duration) so the
+                // server hangs the response.
+                (void)complete_cb;
+            });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        ServerConfig gw_cfg = MakeObsTestConfig();
+        auto upstream_cfg = MakeGrpcUpstreamConfig(
+            "127.0.0.1", backend_runner.GetPort(),
+            "/x.Svc/X6",
+            /*max_retries=*/2,
+            /*retry_on_grpc_unavailable=*/true);
+        // Generous route response_timeout so it doesn't preempt the
+        // gRPC deadline — we want the deadline to be the authoritative
+        // failure trigger for this test.
+        upstream_cfg.proxy.response_timeout_ms = 10000;
+        gw_cfg.upstreams.push_back(upstream_cfg);
+        HttpServer gw(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gw);
+
+        bool pass = true;
+        std::string err;
+        std::chrono::steady_clock::duration elapsed{};
+        std::string r_grpc_status;
+        {
+            TrailerAwareHttp2Client client;
+            if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
+                pass = false; err = "connect failed";
+            } else {
+                // grpc-timeout: 400m (milliseconds per gRFC grammar).
+                const auto t0 = std::chrono::steady_clock::now();
+                auto resp = client.SendRequest(
+                    "POST", "/x.Svc/X6", "",
+                    {{"content-type", "application/grpc"},
+                     {"te", "trailers"},
+                     {"grpc-timeout", "400m"}});
+                elapsed = std::chrono::steady_clock::now() - t0;
+                if (resp.error) { pass = false; err += "client error; "; }
+                auto find_kv = [](const auto& kvs,
+                                   const std::string& key) -> std::string {
+                    for (const auto& [k, v] : kvs) {
+                        if (k == key) return v;
+                    }
+                    return {};
+                };
+                r_grpc_status = find_kv(resp.headers, "grpc-status");
+                if (r_grpc_status.empty()) {
+                    r_grpc_status = find_kv(resp.trailers, "grpc-status");
+                }
+            }
+            client.Disconnect();
+        }
+
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)
+                .count();
+        // Expect DEADLINE_EXCEEDED (4) on the wire, NOT UNAVAILABLE
+        // (14 — what the upstream returned on attempt 1) and NOT a
+        // hung connection. Elapsed must be near 400ms with generous
+        // CI jitter slack (lower bound 200ms catches premature fire,
+        // upper bound 2000ms catches "no deadline fired at all").
+        if (r_grpc_status != "4") {
+            pass = false;
+            err += "grpc-status='" + r_grpc_status +
+                   "' (expected '4' DEADLINE_EXCEEDED from re-armed "
+                   "deadline; '14' would mean the deadline didn't "
+                   "re-arm and we forwarded the upstream's UNAVAILABLE "
+                   "instead); ";
+        }
+        if (elapsed_ms < 200 || elapsed_ms > 2000) {
+            pass = false;
+            err += "elapsed_ms=" + std::to_string(elapsed_ms) +
+                   " (expected ~400ms; <200ms = deadline fired too early, "
+                   ">2000ms = deadline didn't re-arm and request hung); ";
+        }
+        // backend_hits should be 2: attempt 1 returned UNAVAILABLE
+        // (1 hit), attempt 2 hung (another hit). If we see 1, the
+        // retry didn't fire at all (different bug); if we see 3+,
+        // the deadline fired AFTER a third attempt started.
+        const int hits = backend_hits.load();
+        if (hits != 2) {
+            pass = false;
+            err += "backend_hits=" + std::to_string(hits) +
+                   " (expected 2 — attempt 1 UNAVAILABLE + attempt 2 hangs); ";
+        }
+        TestFramework::RecordTest(
+            "gRPC obs X6: deadline re-armed across accepted trailer-status retry",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "gRPC obs X6: deadline re-armed across accepted trailer-status retry",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 inline void RunAllTests() {
@@ -2825,6 +2960,7 @@ inline void RunAllTests() {
     TestX3_BreakerCountsGrpcUnavailableAsFailure();
     TestX4_AcceptedRetryStillFeedsBreaker();
     TestX5_AutoProtocolGrpcRetry();
+    TestX6_DeadlineSurvivesAcceptedRetry();
 }
 
 }  // namespace GrpcObsTests
