@@ -129,7 +129,7 @@ When `proxy.retry.retry_on_grpc_unavailable: true`, the gateway retries a reques
 
 ### Requirements
 
-- `proxy.protocol` must be `"grpc"` (the flag is a no-op on `"auto"` or `"rest"` routes; the gateway warns at startup).
+- `proxy.protocol` must be `"grpc"` (forced classification) OR `"auto"` (per-request classification from `content-type: application/grpc`). The flag is a no-op on `"rest"` routes; the gateway warns at startup when set with `"rest"`.
 - `proxy.retry.max_retries` must be ≥ 1.
 - The upstream response must be a **Trailers-Only shape** — zero body bytes forwarded, headers seen but not committed. DATA-then-trailers responses with body bytes are not retried (the body was already forwarded to the client; retry would double-deliver).
 
@@ -197,7 +197,7 @@ Both the inbound SERVER span and per-attempt CLIENT span carry:
 
 | Limitation | Workaround |
 |------------|------------|
-| Trailer-status retry requires `proxy.protocol: "grpc"` (not `"auto"`) | Set explicit protocol on routes intended for gRPC retry. |
+| Trailer-status retry requires `proxy.protocol: "grpc"` or `"auto"` (not `"rest"`) | `"rest"` explicitly opts out of gRPC classification regardless of content-type. |
 | Trailer-status retry only for Trailers-Only shape (zero body bytes) | DATA-then-trailers with body forwarded cannot be retried — body was already sent to client. |
 | No gRPC-Web bridge | HTTP/1.x clients carrying `application/grpc-web` are not translated. Deploy a dedicated gRPC-Web proxy (Envoy, `grpcwebproxy`) in front of the gateway. |
 | Trailer forwarding overrides operator `forward_trailers` knob | By design — gRPC requires trailers regardless. Non-gRPC routes still respect the operator setting. |
@@ -212,7 +212,7 @@ Most often this means a path in the gateway delivered a non-Trailers-Only respon
 ### Retry does not fire despite `retry_on_grpc_unavailable: true`
 
 Check that:
-1. `proxy.protocol` is `"grpc"` (not `"auto"`) — the flag is silently ignored on non-gRPC routes (a warn is logged at config load).
+1. `proxy.protocol` is `"grpc"` (forced) OR `"auto"` (content-type sniff) — the flag is silently ignored on `"rest"` routes (a warn is logged at config load).
 2. `proxy.retry.max_retries` ≥ 1.
 3. The upstream returned `grpc-status: UNAVAILABLE` in its trailers — other statuses are not retried.
 4. The host-level retry budget is not exhausted — see [circuit_breaker.md](circuit_breaker.md) for `circuit_breaker.retry_budget_percent` / `circuit_breaker.retry_budget_min_concurrency`, the per-host cap that bounds in-flight retries against non-retry traffic.

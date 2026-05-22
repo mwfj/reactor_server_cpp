@@ -3122,9 +3122,15 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
             // unaffected because framing=NO_BODY responses bypass the
             // streaming commit. Operators wanting full coverage of
             // both shapes should explicitly set proxy.buffering=always.
-            if (u.proxy.retry.retry_on_grpc_unavailable &&
-                u.proxy.protocol == "grpc" &&
-                u.proxy.buffering != "always") {
+            // Same gate as ProxyHandler's runtime gate
+            // (protocol != "rest"): "grpc" forces classification,
+            // "auto" classifies per-request from content-type. Only
+            // "rest" suppresses the flag entirely. Warnings below
+            // apply to both eligible protocol modes.
+            const bool grpc_eligible =
+                u.proxy.retry.retry_on_grpc_unavailable &&
+                u.proxy.protocol != "rest";
+            if (grpc_eligible && u.proxy.buffering != "always") {
                 logging::Get()->warn(
                     "{} ('{}'): proxy.retry.retry_on_grpc_unavailable=true "
                     "with proxy.buffering=\"{}\" (not \"always\") — "
@@ -3135,8 +3141,7 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
                     "to \"always\" for full coverage.",
                     idx, u.name, u.proxy.buffering);
             }
-            if (u.proxy.retry.retry_on_grpc_unavailable &&
-                u.proxy.protocol == "grpc" &&
+            if (grpc_eligible &&
                 u.request_mode == http::RouteRequestMode::Streaming) {
                 logging::Get()->warn(
                     "{} ('{}'): proxy.retry.retry_on_grpc_unavailable=true "

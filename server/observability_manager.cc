@@ -595,13 +595,15 @@ void ObservabilityManager::OnFinalizeWinner(
             MakeActiveRequestsLabels(snap.method, snap.route_pattern));
     }
 
-    // Attach response-side attributes before ending:
-    //   http.response.status_code, http.server.response.body.size,
-    //   error.type. 5xx maps to SpanStatusCode::ERROR; 4xx stays UNSET
-    //   (client misuse is not a server-side error). The same
-    //   effective_error is applied as the span attribute and the
-    //   ERROR status description so span ↔ histogram correlations
-    //   carry the identical value.
+    // Attach response-side attributes before ending. For gRPC routes
+    // the gRPC SERVER helper owns the error.type + SpanStatusCode
+    // contract (per OTel gRPC SERVER semconv: only UNKNOWN/
+    // DEADLINE_EXCEEDED/UNIMPLEMENTED/INTERNAL/UNAVAILABLE/DATA_LOSS
+    // are errors). Application outcomes like UNAUTHENTICATED /
+    // PERMISSION_DENIED / INVALID_ARGUMENT must NOT carry the
+    // HTTP-derived error.type, so the HTTP-level error.type +
+    // ERROR-status block is gated on !is_grpc(). The gRPC helper
+    // below runs unconditionally on gRPC routes.
     if (snap.inbound_span) {
         if (status_code > 0) {
             snap.inbound_span->SetAttribute(
@@ -611,20 +613,13 @@ void ObservabilityManager::OnFinalizeWinner(
         snap.inbound_span->SetAttribute(
             std::string(SEMCONV_NAMESPACE::kHttpServerResponseBodySize),
             AttrValue(static_cast<int64_t>(wire_body_size)));
-        if (!effective_error.empty()) {
+        if (!effective_error.empty() && !snap.is_grpc()) {
+            // Non-gRPC routes: HTTP-derived error.type is the source
+            // of truth. 5xx + transport-aborts map to ERROR; 4xx
+            // stays UNSET (client misuse, not a server fault).
             snap.inbound_span->SetAttribute(
                 std::string(SEMCONV_NAMESPACE::kErrorType),
                 AttrValue(effective_error));
-            // OTel HTTP semconv: server-side 4xx maps to Status=UNSET
-            // (client misuse, not a server fault). ERROR is reserved
-            // for 5xx and transport-level aborts (status_code <= 0
-            // means the response never reached the wire — covers
-            // client_disconnect / server_timeout / handler_threw /
-            // ws_upgrade_handler_threw / async_route_warmup_unavailable
-            // / rejected_by_*_middleware-on-disconnect). Without this
-            // gate, 4xx auth/validation rejections would inflate
-            // server-error span telemetry even though the metric
-            // already correctly carries error.type=…
             const bool is_server_error =
                 (status_code >= 500 && status_code < 600) ||
                 status_code <= 0;
@@ -634,15 +629,13 @@ void ObservabilityManager::OnFinalizeWinner(
             }
         }
 
-        // gRPC SERVER-span attributes. SERVER and CLIENT classify
-        // errors differently per OTel gRPC semconv — SERVER only flags
-        // UNKNOWN / DEADLINE_EXCEEDED / UNIMPLEMENTED / INTERNAL /
-        // UNAVAILABLE / DATA_LOSS as errors; application outcomes
-        // (UNAUTHENTICATED, PERMISSION_DENIED, INVALID_ARGUMENT, etc.)
-        // are normal server-side responses. SERVER finalize reads the
+        // gRPC SERVER-span attributes. SERVER finalize reads the
         // request-scoped snapshot status (the FINAL delivered status,
-        // post-synthesis); the helper sets SpanStatusCode::ERROR on
-        // the restricted set.
+        // post-synthesis); the helper sets error.type +
+        // SpanStatusCode::ERROR ONLY for the OTel SERVER-error
+        // restricted set. Synthesis paths on gRPC routes always set
+        // grpc_response_status_ before delivery, so reading it here
+        // is the authoritative outcome.
         if (snap.is_grpc()) {
             StampGrpcSpanIdentityAttrs(*snap.inbound_span, snap);
             StampGrpcServerSpanResponseAttrs(

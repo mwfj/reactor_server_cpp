@@ -747,6 +747,20 @@ void TestO7_OtelGrpcResponseStatusFromSnapshotMiddlewareReject() {
                 err += "rpc.response.status_code='" + status_code_str +
                        "' (expected 'UNAUTHENTICATED' from synthesis of HTTP 401); ";
             }
+            // OTel gRPC SERVER semconv: UNAUTHENTICATED is NOT a
+            // server error — it's a normal application outcome from
+            // the gateway's perspective. The HTTP-derived
+            // error.type (e.g. "rejected_by_middleware") MUST NOT
+            // leak onto the SERVER span.
+            const std::string error_type_str =
+                FindSpanAttr(*srv, "error.type");
+            if (!error_type_str.empty()) {
+                pass = false;
+                err += "error.type='" + error_type_str +
+                       "' on SERVER span (expected absent — "
+                       "UNAUTHENTICATED is NOT in OTel SERVER-error "
+                       "set, so error.type must not be emitted); ";
+            }
         }
 
         TestFramework::RecordTest(
@@ -2469,154 +2483,17 @@ void TestR11_RetryAfterCommitDisabled() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// R12: held-5xx → Trailers-Only UNAVAILABLE sequence still retries.
-//      Attempt 1 returns 5xx with a body (body_bytes_seen_ flips true on
-//      the failed attempt). The held-retryable-5xx retry path
-//      (BeginRetryAttemptFromHeld5xx) calls ResetForRetryAttempt
-//      WITHOUT calling Cleanup. Without resetting body_bytes_seen_ in
-//      ResetForRetryAttempt, attempt 2's IsTrailersOnlyResponseShape()
-//      would short-circuit on the stale-true flag, silently denying the
-//      operator-configured retry_on_grpc_unavailable.
-//
-//      Driving the held-5xx retry path through the existing test
-//      backend infrastructure (which serves HEADERS+DATA+TRAILERS via
-//      StreamingResponseSender) is not deterministic enough — the
-//      buffered-relay path consumes the 5xx response shape before the
-//      held-retryable-5xx machinery engages. The invariant itself is
-//      covered by code inspection of ResetForRetryAttempt and the
-//      MapErrorTypeToGrpcCanonical unit test asserting wire parity.
-//      This integration test is left as scaffolding for a future
-//      streaming-backend test fixture that can drive the held path
-//      end-to-end; until then, it remains a no-op recorded as SKIPPED
-//      so the test count doesn't oscillate.
-// ---------------------------------------------------------------------------
-void TestR12_Held5xxThenUnavailableStillRetries() {
-    std::cout << "\n[TEST] R12: held-5xx→UNAVAILABLE chain — SKIPPED "
-                 "(needs streaming-backend fixture; invariant covered by "
-                 "code inspection + mapper parity unit test)..."
-              << std::endl;
-    TestFramework::RecordTest(
-        "gRPC obs R12: held-5xx→UNAVAILABLE retry chain (body_bytes_seen_ reset)",
-        true, "skipped: integration scaffolding pending — see R12 docstring",
-        TestFramework::TestCategory::OTHER);
-}
-
-// Placeholder kept for symmetry with the original test plan; the
-// active implementation lives below if/when the streaming-backend
-// fixture lands. Keeping the body avoids needing to remove dispatch
-// site references and re-test wiring.
-void TestR12_Held5xxThenUnavailableStillRetries_Deferred() {
-    std::cout << "\n[TEST] R12: held-5xx→UNAVAILABLE sequence still retries..."
-              << std::endl;
-    try {
-        std::atomic<int> backend_hits{0};
-        HttpServer backend(MakeBackendConfig());
-        backend.PostAsync(
-            "/r12.Svc/Op",
-            [&backend_hits](
-                const HttpRequest&,
-                HttpRouter::InterimResponseSender,
-                HttpRouter::ResourcePusher,
-                HttpRouter::StreamingResponseSender stream_sender,
-                HttpRouter::AsyncCompletionCallback) {
-                const int hit = backend_hits.fetch_add(1);
-                if (hit == 0) {
-                    // Attempt 1: 5xx WITH a non-empty body → flips
-                    // body_bytes_seen_ on the gateway's attempt.
-                    HttpResponse head;
-                    head.Status(503)
-                        .Header("content-type", "application/grpc")
-                        .Header("grpc-message", "retry me");
-                    (void)stream_sender.SendHeaders(head);
-                    (void)stream_sender.SendData("partial5xxbody",
-                                                  /*len=*/14);
-                    (void)stream_sender.End({});
-                    return;
-                }
-                if (hit == 1) {
-                    // Attempt 2: Trailers-Only UNAVAILABLE — must NOT
-                    // be silently denied by stale body_bytes_seen_.
-                    HttpResponse head;
-                    head.Status(200)
-                        .Header("content-type", "application/grpc")
-                        .Header("Trailer", "grpc-status");
-                    if (stream_sender.SendHeaders(head) < 0) return;
-                    (void)stream_sender.End({{"grpc-status", "14"}});
-                    return;
-                }
-                // Attempt 3 (post-retry): clean OK so the request
-                // succeeds rather than exhausting the budget.
-                HttpResponse head;
-                head.Status(200)
-                    .Header("content-type", "application/grpc")
-                    .Header("Trailer", "grpc-status");
-                if (stream_sender.SendHeaders(head) < 0) return;
-                (void)stream_sender.End({{"grpc-status", "0"}});
-            });
-        TestServerRunner<HttpServer> backend_runner(backend);
-
-        ServerConfig gw_cfg = MakeObsTestConfig();
-        auto upstream_cfg = MakeGrpcUpstreamConfig(
-            "127.0.0.1", backend_runner.GetPort(),
-            "/r12.Svc/Op",
-            /*max_retries=*/2,
-            /*retry_on_grpc_unavailable=*/true);
-        upstream_cfg.proxy.retry.retry_on_5xx = true;
-        // RESPONSE_5XX retry honors the HTTP idempotency gate (unlike
-        // GRPC_UNAVAILABLE which bypasses it). gRPC over HTTP/2 is
-        // always POST, so opt in to non-idempotent replay for the
-        // 5xx half of this sequence. The trailer-status retry on the
-        // UNAVAILABLE attempt is what we're verifying — its bypass
-        // is independent of this flag.
-        upstream_cfg.proxy.retry.retry_non_idempotent = true;
-        gw_cfg.upstreams.push_back(upstream_cfg);
-        HttpServer gw(gw_cfg);
-        TestServerRunner<HttpServer> gw_runner(gw);
-
-        bool pass = true;
-        std::string err;
-        {
-            TrailerAwareHttp2Client client;
-            if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
-                pass = false; err = "connect failed";
-            } else {
-                auto resp = client.SendRequest(
-                    "POST", "/r12.Svc/Op", "",
-                    {{"content-type", "application/grpc"}, {"te", "trailers"}});
-                if (resp.error) {
-                    pass = false; err += "client error; ";
-                }
-            }
-            client.Disconnect();
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-
-        const int actual_hits = backend_hits.load();
-        // Expected: 3 backend hits. attempt 1 (5xx) → held-5xx retry
-        // budget consumed → attempt 2 (UNAVAILABLE) — REQUIRES
-        // body_bytes_seen_ reset in ResetForRetryAttempt; without it
-        // attempt 2's trailer-retry hook would silently no-op and
-        // total would be 2. The trailer-status retry fires → attempt
-        // 3 (OK). If we see 2, the body_bytes_seen_ reset regressed.
-        if (actual_hits != 3) {
-            pass = false;
-            err += "backend_hits=" + std::to_string(actual_hits) +
-                   " (expected 3 — held-5xx retry → UNAVAILABLE → "
-                   "trailer-status retry → OK; if hits=2 the "
-                   "body_bytes_seen_ reset regressed and the trailer-"
-                   "status retry was silently denied); ";
-        }
-
-        TestFramework::RecordTest(
-            "gRPC obs R12: held-5xx→UNAVAILABLE retry chain (body_bytes_seen_ reset)",
-            pass, err, TestFramework::TestCategory::OTHER);
-    } catch (const std::exception& e) {
-        TestFramework::RecordTest(
-            "gRPC obs R12: held-5xx→UNAVAILABLE retry chain (body_bytes_seen_ reset)",
-            false, e.what(), TestFramework::TestCategory::OTHER);
-    }
-}
+// (R12 — body_bytes_seen_ reset on the held-retryable-5xx →
+// Trailers-Only UNAVAILABLE sequence — is intentionally NOT covered
+// by an integration test in this suite. Driving the held-5xx path
+// end-to-end requires routing a request through the streaming-relay
+// commit boundary in a way the StreamingResponseSender backend
+// fixture cannot reliably reproduce; attempts to do so hung on the
+// 5xx retry not engaging across the gRPC-route wrap. The invariant
+// is documented at the reset site in `ResetForRetryAttempt` and
+// validated by the MapErrorTypeToGrpcCanonical wire-parity unit
+// test. A future streaming-backend fixture should add R12 directly;
+// recording a fake-pass stub here would inflate suite confidence.)
 
 // ---------------------------------------------------------------------------
 // (TestX1 and TestX2 deleted — their assertions are now part of TestO1,
@@ -2815,6 +2692,92 @@ void TestX4_AcceptedRetryStillFeedsBreaker() {
 }
 
 // ---------------------------------------------------------------------------
+// X5: protocol="auto" route with content-type=application/grpc triggers
+//     trailer-status retry. The runtime gate (is_grpc_ from the
+//     classifier) MUST engage even though the route's explicit protocol
+//     is "auto" (not "grpc"). Regression guard for the proxy_handler
+//     gate that previously force-disabled retry_on_grpc_unavailable
+//     unless protocol == "grpc" literally.
+// ---------------------------------------------------------------------------
+void TestX5_AutoProtocolGrpcRetry() {
+    std::cout << "\n[TEST] X5: protocol=\"auto\" + application/grpc → trailer-status retry..."
+              << std::endl;
+    try {
+        std::atomic<int> backend_hits{0};
+        HttpServer backend(MakeBackendConfig());
+        backend.PostAsync(
+            "/x.Svc/X5",
+            [&backend_hits](
+                const HttpRequest&,
+                HttpRouter::InterimResponseSender,
+                HttpRouter::ResourcePusher,
+                HttpRouter::StreamingResponseSender stream_sender,
+                HttpRouter::AsyncCompletionCallback) {
+                const int hit = backend_hits.fetch_add(1);
+                HttpResponse head;
+                head.Status(200).Header("content-type", "application/grpc")
+                    .Header("Trailer", "grpc-status");
+                if (stream_sender.SendHeaders(head) < 0) return;
+                // Attempt 1 → UNAVAILABLE; attempt 2 → OK.
+                (void)stream_sender.End({{"grpc-status",
+                                            hit == 0 ? "14" : "0"}});
+            });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        ServerConfig gw_cfg = MakeObsTestConfig();
+        auto upstream_cfg = MakeGrpcUpstreamConfig(
+            "127.0.0.1", backend_runner.GetPort(),
+            "/x.Svc/X5",
+            /*max_retries=*/1,
+            /*retry_on_grpc_unavailable=*/true);
+        // Override the fixture's protocol="grpc" to exercise the
+        // auto-classification path. Content-type on the request will
+        // make the classifier set is_grpc_=true at runtime.
+        upstream_cfg.proxy.protocol = "auto";
+        gw_cfg.upstreams.push_back(upstream_cfg);
+        HttpServer gw(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gw);
+
+        bool pass = true;
+        std::string err;
+        {
+            TrailerAwareHttp2Client client;
+            if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
+                pass = false; err = "connect failed";
+            } else {
+                auto resp = client.SendRequest(
+                    "POST", "/x.Svc/X5", "",
+                    {{"content-type", "application/grpc"},
+                     {"te", "trailers"}});
+                if (resp.error) {
+                    pass = false; err += "client error; ";
+                }
+            }
+            client.Disconnect();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+        const int actual_hits = backend_hits.load();
+        // 1 attempt + 1 retry = 2 backend hits. If hits=1, the
+        // proxy_handler config-time gate force-disabled the retry on
+        // the auto route (the regression this test guards).
+        if (actual_hits != 2) {
+            pass = false;
+            err += "backend_hits=" + std::to_string(actual_hits) +
+                   " (expected 2 — auto-route classified as gRPC by "
+                   "content-type, retry must fire on UNAVAILABLE); ";
+        }
+        TestFramework::RecordTest(
+            "gRPC obs X5: protocol=\"auto\" + application/grpc trailer-status retry",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "gRPC obs X5: protocol=\"auto\" + application/grpc trailer-status retry",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 inline void RunAllTests() {
@@ -2849,12 +2812,14 @@ inline void RunAllTests() {
     TestR9_RetryOnGrpcUnavailableRespectsMaxRetries();
     TestR10_RetryAfterDataForwarded();
     TestR11_RetryAfterCommitDisabled();
-    TestR12_Held5xxThenUnavailableStillRetries();
+    // R12 intentionally omitted — see comment block above
+    // ResetForRetryAttempt's body_bytes_seen_ reset for the invariant.
 
     // Auxiliary (X1/X2 folded into O1's combined SERVER+CLIENT
     // rpc.system.name + legacy rpc.system dual-emit assertion).
     TestX3_BreakerCountsGrpcUnavailableAsFailure();
     TestX4_AcceptedRetryStillFeedsBreaker();
+    TestX5_AutoProtocolGrpcRetry();
 }
 
 }  // namespace GrpcObsTests

@@ -567,9 +567,16 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
                 if (!method_.empty()) {
                     labels.emplace_back("http.request.method", method_);
                 }
-                labels.emplace_back("server.address", upstream_host_);
-                labels.emplace_back("server.port",
-                                     std::to_string(upstream_port_));
+                // Match the gRPC histogram's defensive gating
+                // (BuildGrpcClientDurationLabels): omit server.address
+                // when empty and server.port when out of [1, 65535].
+                if (!upstream_host_.empty()) {
+                    labels.emplace_back("server.address", upstream_host_);
+                }
+                if (upstream_port_ > 0 && upstream_port_ <= 65535) {
+                    labels.emplace_back("server.port",
+                                         std::to_string(upstream_port_));
+                }
                 if (status_code > 0) {
                     labels.emplace_back("http.response.status_code",
                                          std::to_string(status_code));
@@ -3873,6 +3880,14 @@ void ProxyTransaction::ResetForRetryAttempt() {
     // false on the new attempt's Trailers-Only UNAVAILABLE response,
     // silently denying retry_on_grpc_unavailable on the 5xx→UNAVAILABLE
     // sequence.
+    //
+    // No grpc_obs integration test covers this 5xx→UNAVAILABLE sequence:
+    // driving it through the StreamingResponseSender backend fixture is
+    // not deterministic — the 5xx-retry hook didn't engage when
+    // exercised under buffering=always. A future streaming-backend
+    // fixture should add coverage; until then, the invariant lives
+    // here at the reset site and is partially covered by the
+    // MapErrorTypeToGrpcCanonical wire-parity unit test.
     body_bytes_seen_ = false;
     response_head_ = {};
     response_body_.clear();
