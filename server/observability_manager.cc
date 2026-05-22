@@ -633,11 +633,34 @@ void ObservabilityManager::OnFinalizeWinner(
         // request-scoped snapshot status (the FINAL delivered status,
         // post-synthesis); the helper sets error.type +
         // SpanStatusCode::ERROR ONLY for the OTel SERVER-error
-        // restricted set. Synthesis paths on gRPC routes always set
-        // grpc_response_status_ before delivery, so reading it here
-        // is the authoritative outcome.
+        // restricted set. Pre-status failures (client_disconnect /
+        // mid-handshake H2 abort / handler_threw before any synthesis
+        // path ran) leave grpc_response_status_ unset — without a
+        // fallback the SERVER span would carry no error.type at all
+        // (the HTTP-derived block above is gated on !is_grpc()). For
+        // those, derive a canonical error.type from effective_error
+        // via the same mapper the histogram fallback uses, and set
+        // SpanStatusCode::ERROR when the canonical name is itself in
+        // the OTel SERVER-error set (UNAVAILABLE / DEADLINE_EXCEEDED /
+        // INTERNAL / UNIMPLEMENTED / UNKNOWN / DATA_LOSS — but NOT
+        // CANCELLED / RESOURCE_EXHAUSTED / etc.).
         if (snap.is_grpc()) {
             StampGrpcSpanIdentityAttrs(*snap.inbound_span, snap);
+            if (!snap.grpc_response_status().has_value() &&
+                !effective_error.empty()) {
+                const auto canonical =
+                    MapErrorTypeToGrpcCanonical(effective_error);
+                if (!canonical.empty()) {
+                    const std::string canonical_str(canonical);
+                    snap.inbound_span->SetAttribute(
+                        std::string(SEMCONV_NAMESPACE::kErrorType),
+                        AttrValue(canonical_str));
+                    if (IsGrpcServerErrorCanonicalName(canonical_str)) {
+                        snap.inbound_span->SetStatus(
+                            SpanStatusCode::ERROR, canonical_str);
+                    }
+                }
+            }
             StampGrpcServerSpanResponseAttrs(
                 *snap.inbound_span, snap.grpc_response_status());
         }

@@ -38,6 +38,16 @@ inline bool IsGrpcServerErrorStatus(int code) noexcept {
     }
 }
 
+// String-named counterpart for the SERVER-error set; used on the
+// pre-status fallback path where the canonical name is derived
+// from `MapErrorTypeToGrpcCanonical` and there's no numeric status
+// code in hand.
+inline bool IsGrpcServerErrorCanonicalName(std::string_view name) noexcept {
+    return name == "UNKNOWN" || name == "DEADLINE_EXCEEDED" ||
+           name == "UNIMPLEMENTED" || name == "INTERNAL" ||
+           name == "UNAVAILABLE" || name == "DATA_LOSS";
+}
+
 // Map an internal HTTP-style error tag to the canonical UPPERCASE
 // gRPC status name expected on the rpc.* metric `error.type` label.
 // Returns empty on empty input; non-empty input always returns a

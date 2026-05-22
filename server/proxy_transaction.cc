@@ -3265,8 +3265,22 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
                 // successfully scheduled"; here we tried and failed, so
                 // the caller should treat this as a no-retry outcome.
                 if (condition == RetryPolicy::RetryCondition::GRPC_UNAVAILABLE) {
-                    return HandleGrpcUnavailableDenial(
-                        "dispatcher stopped during retry backoff");
+                    // GRPC_UNAVAILABLE denial-by-forward contract
+                    // (HandleGrpcUnavailableDenial) assumes the caller
+                    // still has the upstream's verbatim response in
+                    // hand — but Cleanup + ResetForRetryAttempt above
+                    // already cleared response_head_/body_/trailers_.
+                    // The fallback can't honor the contract; synthesize
+                    // a fresh Trailers-Only UNAVAILABLE instead. Same
+                    // wire semantic (grpc-status: 14) as the upstream
+                    // would have delivered, just with the gateway's
+                    // generic grpc-message.
+                    DeliverTerminalError(
+                        RESULT_UPSTREAM_DISCONNECT,
+                        "dispatcher stopped during gRPC retry backoff "
+                        "(upstream response was cleared by Cleanup; "
+                        "synthesizing fresh Trailers-Only UNAVAILABLE)");
+                    return false;
                 }
                 if (condition == RetryPolicy::RetryCondition::RESPONSE_5XX) {
                     if (ResumeHeldRetryable5xxResponse(
@@ -3283,8 +3297,15 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
             }
         } else if (delay.count() > 0) {
             if (condition == RetryPolicy::RetryCondition::GRPC_UNAVAILABLE) {
-                return HandleGrpcUnavailableDenial(
-                    "dispatcher unavailable for retry backoff");
+                // Same fallback rationale as the dispatcher-stopped
+                // branch above — response state was already cleared,
+                // so the forward-verbatim contract can't be honored.
+                DeliverTerminalError(
+                    RESULT_UPSTREAM_DISCONNECT,
+                    "dispatcher unavailable for gRPC retry backoff "
+                    "(upstream response was cleared by Cleanup; "
+                    "synthesizing fresh Trailers-Only UNAVAILABLE)");
+                return false;
             }
             if (condition == RetryPolicy::RetryCondition::RESPONSE_5XX) {
                 if (ResumeHeldRetryable5xxResponse(

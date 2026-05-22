@@ -168,7 +168,7 @@ Both the inbound SERVER span and per-attempt CLIENT span carry:
 | `rpc.grpc.method` | string | Method component: `"MethodName"` |
 | `rpc.response.status_code` | string | gRPC status name: `"OK"`, `"UNAVAILABLE"`, `"DEADLINE_EXCEEDED"`, … |
 | `rpc.grpc.status_code` | int | Numeric gRPC status: 0, 14, 4, … |
-| `error.type` | string | Canonical status name on non-OK (uppercase per OTel RPC semconv): `"UNAVAILABLE"`, `"DEADLINE_EXCEEDED"`, … (overwrites the HTTP-level `error.type` — the gRPC outcome is more meaningful on gRPC routes where wire status is always 200) |
+| `error.type` | string | Canonical status name (uppercase per OTel RPC semconv): `"UNAVAILABLE"`, `"DEADLINE_EXCEEDED"`, …. **CLIENT spans**: emitted on every non-OK gRPC status. **SERVER spans**: emitted ONLY for the OTel SERVER-error restricted set (`UNKNOWN`, `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE`, `DATA_LOSS`); application outcomes like `UNAUTHENTICATED` / `PERMISSION_DENIED` / `INVALID_ARGUMENT` are NOT server errors and carry no `error.type`. Pre-status failures (connect failure, deadline expiry pre-headers) on SERVER spans fall back to the canonical mapping of the HTTP-level error tag. |
 
 `rpc.method` is absent when the `:path` was not a valid `/Service/Method` form (classifier did not populate it).
 `rpc.response.status_code` and related fields are absent when the gateway terminates the request before receiving any upstream response (connect failure, deadline expiry pre-headers).
