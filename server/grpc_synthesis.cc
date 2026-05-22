@@ -153,7 +153,7 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
     // gRPC requires HTTP/2 (RFC PROTOCOL-HTTP2). Suppress classification on
     // H1 regardless of content-type — H1 with `application/grpc` is a
     // protocol violation. gRPC-Web bridging for HTTP/1.x clients is a
-    // separate future surface (Phase 3) outside this gate.
+    // separate future surface outside this gate.
     if (req.http_major != 2) {
         return;
     }
@@ -238,14 +238,29 @@ ParseGrpcRetryPushbackResult ParseGrpcRetryPushback(
         // Trailer keys are HPACK-lowercased on the wire.
         if (k != "grpc-retry-pushback-ms") continue;
 
-        // from_chars rejects trailing junk, signed overflow, and empty
-        // input without touching locale — matches the contract used by
-        // ExtractGrpcStatusToSnapshot in proxy_transaction.cc. Per
-        // gRFC A6: empty / negative / unparseable / overflow all map
-        // to Terminal ("do not retry").
-        int parsed = 0;
+        // gRFC A6 grammar: signed 32-bit integer, no unnecessary
+        // leading zeros. Empty / negative / unparseable / overflow /
+        // leading-zero-prefixed all map to Terminal ("do not retry").
+        // Reject leading zeros BEFORE the numeric parse — `from_chars`
+        // would accept "00050" as 50 and silently turn a non-conforming
+        // pushback into a permissive retry delay. Per the grammar,
+        // exactly "0" is valid (zero-length retry); "0" followed by
+        // more digits is not. Sign prefix (e.g. "-5") is rejected by
+        // the same rule applied after the optional '-'.
         const char* first = v.data();
         const char* last = v.data() + v.size();
+        if (first == last) {
+            out.state = ParseGrpcRetryPushbackResult::State::Terminal;
+            return out;
+        }
+        const char* digit_start = (*first == '-') ? first + 1 : first;
+        // Leading-zero check: digit_start[0] == '0' AND more digits follow.
+        if (digit_start != last && *digit_start == '0' &&
+            (last - digit_start) > 1) {
+            out.state = ParseGrpcRetryPushbackResult::State::Terminal;
+            return out;
+        }
+        int parsed = 0;
         const auto fc = std::from_chars(first, last, parsed);
         if (fc.ec != std::errc{} || fc.ptr != last || parsed < 0) {
             out.state = ParseGrpcRetryPushbackResult::State::Terminal;

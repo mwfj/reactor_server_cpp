@@ -1,6 +1,6 @@
 # gRPC Proxying
 
-Operator guide for forwarding gRPC traffic through the gateway. The gateway ships HTTP/2-native gRPC proxying with full Trailers-Only synthesis, `grpc-timeout` deadline enforcement, HTTP→gRPC status translation at every error surface, trailer-status retry with gRFC A6 pushback support, and OpenTelemetry `rpc.*` attribute + metric emission. Phase 3 (gRPC-Web bridge for HTTP/1.x clients) is deferred.
+Operator guide for forwarding gRPC traffic through the gateway. The gateway ships HTTP/2-native gRPC proxying with full Trailers-Only synthesis, `grpc-timeout` deadline enforcement, HTTP→gRPC status translation at every error surface, trailer-status retry with gRFC A6 pushback support, and OpenTelemetry `rpc.*` attribute + metric emission. A gRPC-Web bridge for HTTP/1.x clients is not currently supported.
 
 For the internal as-built reference see [`.claude/documents/features/GRPC_PROXYING.md`](../.claude/documents/features/GRPC_PROXYING.md); for the signed-off design see [`.claude/documents/design/GRPC_PROXYING_DESIGN.md`](../.claude/documents/design/GRPC_PROXYING_DESIGN.md).
 
@@ -89,14 +89,14 @@ A Trailers-Only response is a single HTTP/2 HEADERS frame with `END_STREAM` cont
 
 | Error source | Synthesizes to |
 |--------------|----------------|
-| Middleware deny (auth, rate-limit) | Mapped per HTTP→gRPC table (401 → `UNAUTHENTICATED`, 403 → `PERMISSION_DENIED`, 429 → `RESOURCE_EXHAUSTED`) |
+| Middleware deny (auth, rate-limit) | Mapped per HTTP→gRPC table (401 → `UNAUTHENTICATED`, 403 → `PERMISSION_DENIED`, 429 → `UNAVAILABLE`) |
 | Route not found (404) | `UNIMPLEMENTED` |
 | Method not allowed (405) | `UNIMPLEMENTED` |
 | Body size limit exceeded (413) | `RESOURCE_EXHAUSTED` |
 | Upstream connect failure | `UNAVAILABLE` |
 | Upstream disconnect | `UNAVAILABLE` |
 | Upstream 5xx (502/503/504) | `UNAVAILABLE` |
-| Response deadline expiry | `DEADLINE_EXCEEDED` (Phase 1 enforces locally via `ArmGrpcDeadline` — distinct from generic `RESPONSE_TIMEOUT`) |
+| Response deadline expiry | `DEADLINE_EXCEEDED` (enforced locally via `ArmGrpcDeadline` — distinct from generic `RESPONSE_TIMEOUT`) |
 | Circuit breaker open | `UNAVAILABLE` |
 | Retry budget exhausted | `UNAVAILABLE` |
 | Internal gateway error (500, malformed `grpc-timeout`, etc.) | `INTERNAL` |

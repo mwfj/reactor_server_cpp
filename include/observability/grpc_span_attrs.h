@@ -92,14 +92,20 @@ inline bool StampGrpcSpanResponseAttrs(Span& span,
 //     consistent (Prometheus / OTLP backends prefer stable schemas).
 //   - `rpc.response.status_code` = uppercase status name, or
 //     `__missing__` when no status was observed for the call.
-//   - `error.type` = same uppercase status name, ONLY on non-OK. Per
-//     OTel RPC metric semconv this is a conditional label that's
-//     present when (and only when) the call ended with an error.
+//   - `error.type` = same uppercase status name on non-OK gRPC. When
+//     `grpc_status_opt` is nullopt (call ended before a gRPC status
+//     was observed — connect failure, deadline expiry pre-headers,
+//     TLS failure) and `fallback_error_type` is non-empty, emit it
+//     instead so the OTel RPC metric semconv contract ("error.type
+//     present on failed operations") is satisfied for pre-status
+//     failures too. Empty / nullopt without fallback → label absent
+//     (success case).
 // Project-local `rpc.service` is intentionally NOT a metric label —
 // cardinality already encoded in the fully-qualified `rpc.method`.
 inline std::vector<std::pair<std::string, std::string>>
 BuildGrpcDurationLabels(const ObservabilitySnapshot& snap,
-                        std::optional<int> grpc_status_opt) {
+                        std::optional<int> grpc_status_opt,
+                        std::string_view fallback_error_type = {}) {
     std::vector<std::pair<std::string, std::string>> labels;
     labels.reserve(4);
     labels.emplace_back(std::string(SEMCONV_NAMESPACE::kRpcSystemName),
@@ -122,6 +128,11 @@ BuildGrpcDurationLabels(const ObservabilitySnapshot& snap,
         labels.emplace_back(
             std::string(SEMCONV_NAMESPACE::kRpcResponseStatusCode),
             std::string(kMissingSentinel));
+        if (!fallback_error_type.empty()) {
+            labels.emplace_back(
+                std::string(SEMCONV_NAMESPACE::kErrorType),
+                std::string(fallback_error_type));
+        }
     }
     return labels;
 }

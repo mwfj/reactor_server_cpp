@@ -609,6 +609,39 @@ void TestParseGrpcRetryPushback_UnparseableTerminal() {
                                "");
 }
 
+void TestParseGrpcRetryPushback_LeadingZeroTerminal() {
+    std::cout << "\n[TEST] ParseGrpcRetryPushback: leading zeros → Terminal" << std::endl;
+    bool pass = true;
+    std::string err;
+    // gRFC A6 grammar forbids unnecessary leading zeros. "00050" is
+    // non-conforming and MUST be treated as Terminal.
+    for (const char* v : {"00050", "01", "0123", "-05", "-00", "00"}) {
+        std::vector<std::pair<std::string, std::string>> kv;
+        kv.emplace_back("grpc-retry-pushback-ms", v);
+        const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+        if (out.state != ParseGrpcRetryPushbackResult::State::Terminal) {
+            pass = false;
+            err += std::string("'") + v + "' parsed as state " +
+                   std::to_string(static_cast<int>(out.state)) +
+                   " (expected Terminal); ";
+        }
+    }
+    // Sanity: exactly "0" is valid (zero-length retry — Delay with 0ms).
+    {
+        std::vector<std::pair<std::string, std::string>> kv;
+        kv.emplace_back("grpc-retry-pushback-ms", "0");
+        const auto out = GRPC_NAMESPACE::ParseGrpcRetryPushback(kv);
+        if (out.state != ParseGrpcRetryPushbackResult::State::Delay ||
+            out.delay_ms != 0) {
+            pass = false;
+            err += "'0' must be Delay/0ms; ";
+        }
+    }
+    TestFramework::RecordTest(
+        "ParseGrpcRetryPushback rejects leading zeros (gRFC A6 grammar)",
+        pass, err);
+}
+
 // ===== MakeGrpcErrorResponse static factory =====
 
 void TestMakeGrpcErrorResponse_DeadlineExceeded() {
@@ -734,6 +767,7 @@ inline void RunAllTests() {
     TestParseGrpcRetryPushback_Delay();
     TestParseGrpcRetryPushback_NegativeTerminal();
     TestParseGrpcRetryPushback_UnparseableTerminal();
+    TestParseGrpcRetryPushback_LeadingZeroTerminal();
     TestMakeGrpcErrorResponse_DeadlineExceeded();
     TestMakeGrpcErrorResponse_CheckoutFailed();
     TestHttpResponseTrailerAccessor();

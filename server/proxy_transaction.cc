@@ -589,7 +589,8 @@ void ProxyTransaction::FinalizeAttemptSpan(int status_code,
                 cat.rpc_client_call_duration->Record(
                     elapsed,
                     OBSERVABILITY_NAMESPACE::BuildGrpcDurationLabels(
-                        *obs_snapshot_, attempt_grpc_status_));
+                        *obs_snapshot_, attempt_grpc_status_,
+                        error_type));
             }
 
             // Matching -1 for the +1 from SetupAttemptObservability.
@@ -3006,7 +3007,19 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
             return streaming_denial(RESULT_RETRY_DENIED_STREAMING_BODY_ON_WIRE,
                                     "body bytes on wire");
         }
-        if (headers_queued && !replay_safe) {
+        // The HEADERS-queued non-idempotent gate is a semantic safety
+        // check (HTTP idempotency on POST/PATCH/DELETE). GRPC_UNAVAILABLE
+        // bypasses it: gRFC A6 guarantees the server did not process
+        // the request, and the operator's explicit retry_on_grpc_unavailable
+        // opt-in acknowledges replay safety on the always-POST gRPC
+        // wire layer. The physical-constraint gates above
+        // (source_consumed, body_bytes_written_to_upstream_) still
+        // apply — they detect "can't replay" regardless of safety
+        // semantics. For a zero-body gRPC request (no DATA frame yet),
+        // body_bytes_written_to_upstream_ stays 0 and this bypass
+        // allows the retry to proceed as the docs promise.
+        if (headers_queued && !replay_safe &&
+            condition != RetryPolicy::RetryCondition::GRPC_UNAVAILABLE) {
             logging::Get()->debug(
                 "streaming retry blocked: non-idempotent with HEADERS queued method={}",
                 method_);

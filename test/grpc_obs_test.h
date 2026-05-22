@@ -52,6 +52,7 @@
 #include "grpc/grpc_synthesis.h"
 #include "observability/grpc_span_attrs.h"
 #include "observability/observability_config.h"
+#include <spdlog/sinks/ringbuffer_sink.h>
 #include "observability/observability_manager.h"
 #include "observability/metrics_snapshot.h"
 #include "observability/resource.h"
@@ -767,59 +768,117 @@ void TestO7_OtelGrpcResponseStatusFromSnapshotMiddlewareReject() {
 //     synthesized response that production code never produces.
 // ---------------------------------------------------------------------------
 void TestO8_OtelGrpcResponseStatusMissingLogsBug() {
-    std::cout << "\n[TEST] O8: BuildGrpcDurationLabels(nullopt) → __missing__..."
+    std::cout << "\n[TEST] O8: __missing__ label substitution + error-log "
+                 "on grpc_response_status absence..."
               << std::endl;
-    // Unit-test the helper directly with a synthetic snapshot. The
-    // production __missing__ branch in OnFinalizeWinner is hit when
-    // is_grpc() is true but grpc_response_status() is nullopt — natural
-    // production paths populate the snapshot before finalize, so the
-    // branch only fires on a synthesis bug. Testing the helper's label
-    // substitution + the SERVER finalize's error-log gating ensures
-    // dashboards see a distinct `__missing__` bucket if such a bug
-    // ever lands.
-    OBSERVABILITY_NAMESPACE::ObservabilitySnapshot snap;
-    snap.is_grpc_ = true;
-    snap.grpc_service_ = "x.Svc";
-    snap.grpc_method_ = "Missing";
-    snap.grpc_fully_qualified_method_ = "x.Svc/Missing";
-
-    const auto labels =
-        OBSERVABILITY_NAMESPACE::BuildGrpcDurationLabels(snap, std::nullopt);
 
     bool pass = true;
     std::string err;
-    std::string status_label;
-    std::string method_label;
-    std::string system_label;
-    bool saw_error_type = false;
-    for (const auto& [k, v] : labels) {
-        if (k == "rpc.system.name") system_label = v;
-        else if (k == "rpc.method") method_label = v;
-        else if (k == "rpc.response.status_code") status_label = v;
-        else if (k == "error.type") saw_error_type = true;
+
+    // Part A: unit-test the label-builder contract (without fallback).
+    {
+        OBSERVABILITY_NAMESPACE::ObservabilitySnapshot snap;
+        snap.is_grpc_ = true;
+        snap.grpc_service_ = "x.Svc";
+        snap.grpc_method_ = "Missing";
+        snap.grpc_fully_qualified_method_ = "x.Svc/Missing";
+
+        const auto labels =
+            OBSERVABILITY_NAMESPACE::BuildGrpcDurationLabels(snap, std::nullopt);
+
+        std::string status_label, method_label, system_label;
+        bool saw_error_type = false;
+        for (const auto& [k, v] : labels) {
+            if (k == "rpc.system.name") system_label = v;
+            else if (k == "rpc.method") method_label = v;
+            else if (k == "rpc.response.status_code") status_label = v;
+            else if (k == "error.type") saw_error_type = true;
+        }
+        if (system_label != "grpc") {
+            pass = false;
+            err += "rpc.system.name=" + system_label + " (expected 'grpc'); ";
+        }
+        if (method_label != "x.Svc/Missing") {
+            pass = false;
+            err += "rpc.method=" + method_label + " (expected 'x.Svc/Missing'); ";
+        }
+        if (status_label != "__missing__") {
+            pass = false;
+            err += "rpc.response.status_code=" + status_label +
+                   " (expected '__missing__'); ";
+        }
+        // With nullopt status AND no fallback, error.type must NOT be
+        // emitted (success-shaped call).
+        if (saw_error_type) {
+            pass = false;
+            err += "error.type emitted with nullopt+no-fallback (expected absent); ";
+        }
     }
-    if (system_label != "grpc") {
+
+    // Part B: drive the production OnFinalizeWinner path with a
+    // synthetic snapshot to confirm the error log fires. This is the
+    // operator-visible signal that a synthesis bug has landed; a
+    // future refactor that silently drops the log line would otherwise
+    // not be caught.
+    try {
+        auto [obs_mgr, proc] = MakeObsManager();
+
+        auto ring = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(64);
+        auto logger = logging::Get();
+        const auto prev_level = logger->level();
+        // Logger must accept error-level records (default is info; if a
+        // CI run set REACTOR_LOG_LEVEL=warn the line is still emitted).
+        logger->set_level(std::min(prev_level, spdlog::level::err));
+        logger->sinks().push_back(ring);
+        struct SinkGuard {
+            std::shared_ptr<spdlog::logger> logger;
+            std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> ring;
+            spdlog::level::level_enum prev_level;
+            ~SinkGuard() {
+                auto& sinks = logger->sinks();
+                sinks.erase(std::remove(sinks.begin(), sinks.end(),
+                                        std::shared_ptr<spdlog::sinks::sink>(ring)),
+                            sinks.end());
+                logger->set_level(prev_level);
+            }
+        } guard{logger, ring, prev_level};
+
+        // Construct a synthetic snapshot: is_grpc_=true, identity set,
+        // BUT grpc_response_status_ deliberately left nullopt. The
+        // manager weak_ptr stays unset so the dtor backstop is a no-op.
+        OBSERVABILITY_NAMESPACE::ObservabilitySnapshot snap;
+        snap.is_grpc_ = true;
+        snap.grpc_service_ = "x.Svc";
+        snap.grpc_method_ = "Synth";
+        snap.grpc_fully_qualified_method_ = "x.Svc/Synth";
+        snap.start_steady = std::chrono::steady_clock::now() -
+                             std::chrono::milliseconds(5);
+
+        obs_mgr->FinalizeFromSnapshot(snap, /*status_code=*/200,
+                                       /*wire_body_size=*/0,
+                                       /*error_type=*/"");
+
+        bool saw_missing_log = false;
+        for (const auto& msg : ring->last_formatted()) {
+            if (msg.find("snapshot.grpc_response_status is empty") !=
+                std::string::npos) {
+                saw_missing_log = true;
+                break;
+            }
+        }
+        if (!saw_missing_log) {
+            pass = false;
+            err += "expected `grpc_response_status is empty` error log "
+                   "from OnFinalizeWinner — production __missing__ "
+                   "signal absent; ";
+        }
+    } catch (const std::exception& e) {
         pass = false;
-        err += "rpc.system.name=" + system_label + " (expected 'grpc'); ";
-    }
-    if (method_label != "x.Svc/Missing") {
-        pass = false;
-        err += "rpc.method=" + method_label + " (expected 'x.Svc/Missing'); ";
-    }
-    if (status_label != "__missing__") {
-        pass = false;
-        err += "rpc.response.status_code=" + status_label +
-               " (expected '__missing__'); ";
-    }
-    // error.type is conditional on non-OK status; with nullopt there's no
-    // status, so error.type must NOT be emitted.
-    if (saw_error_type) {
-        pass = false;
-        err += "error.type emitted with nullopt status (expected absent); ";
+        err += std::string("partB threw: ") + e.what() + "; ";
     }
 
     TestFramework::RecordTest(
-        "gRPC obs O8: BuildGrpcDurationLabels(nullopt) emits __missing__ + omits error.type",
+        "gRPC obs O8: __missing__ label + error-log on grpc_response_status absence",
         pass, err, TestFramework::TestCategory::OTHER);
 }
 
@@ -1656,18 +1715,21 @@ void TestR3_RetryOnGrpcUnavailableHonorsPushback() {
             err += "backend_hits=" + std::to_string(hits) +
                    " (expected 2 = original + 1 retry after pushback); ";
         }
-        // CRITICAL: assert the per-attempt gap was >= kPushbackMs. The
-        // pre-fix test only checked elapsed-since-request-start, which
-        // a refactor defaulting to zero delay would also satisfy.
+        // Assert the per-attempt gap matches the declared pushback.
+        // Asserting only elapsed-since-request-start would be satisfied
+        // by a zero delay, failing to verify the pushback was actually
+        // honored. Both a lower bound (jitter slack) and an upper
+        // bound (catches pathological multi-second sleeps that would
+        // also satisfy the lower bound) are checked.
         {
             std::lock_guard<std::mutex> g(hit_times_mu);
             if (hit_times.size() == 2) {
                 const auto inter_attempt_ms =
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         hit_times[1] - hit_times[0]).count();
-                // Allow modest slack below the floor — the dispatcher
-                // wake-up isn't exact. 30ms margin under 50ms keeps
-                // the assertion meaningful while tolerating CI jitter.
+                // Lower bound: 30ms margin under 50ms keeps the
+                // assertion meaningful while tolerating dispatcher
+                // wake-up jitter on loaded CI.
                 if (inter_attempt_ms < kPushbackMs - 20) {
                     pass = false;
                     err += "inter_attempt_ms=" +
@@ -1675,6 +1737,17 @@ void TestR3_RetryOnGrpcUnavailableHonorsPushback() {
                            " < kPushbackMs - 20 = " +
                            std::to_string(kPushbackMs - 20) +
                            " (pushback NOT honored); ";
+                }
+                // Upper bound: a runaway delay (e.g. accidental
+                // sleep_for(seconds) instead of pushback honoring)
+                // would also pass the lower bound — pin it down.
+                if (inter_attempt_ms > 2 * kPushbackMs + 200) {
+                    pass = false;
+                    err += "inter_attempt_ms=" +
+                           std::to_string(inter_attempt_ms) +
+                           " > 2 * kPushbackMs + 200 = " +
+                           std::to_string(2 * kPushbackMs + 200) +
+                           " (unexpected runaway delay); ";
                 }
             }
         }
@@ -2243,26 +2316,25 @@ void TestR10_RetryAfterDataForwarded() {
 }
 
 // ---------------------------------------------------------------------------
-// R11: Skipped — constructing a state where response_committed_=true arrives
-//      before trailer delivery via a real proxy chain requires intercepting
-//      the streaming commit point without any test-harness hooks. The
-//      production guard (response_committed_ check in MaybeRetry) is
-//      exercised indirectly by R10 which verifies body_bytes_seen_>0 also
-//      prevents retry.
+// R11: With streaming-relay commit (response_committed_=true on HEADERS),
+//      the trailer-status retry hook is denied by IsTrailersOnlyResponseShape.
+//      Breaker accounting is decoupled from retry eligibility — UNAVAILABLE
+//      is reported regardless of whether the retry hook accepts or denies.
+//      Drives 2 failing requests to hit breaker threshold, then a 3rd
+//      request to verify the breaker is genuinely open (open-circuit
+//      rejection bypasses the backend).
 // ---------------------------------------------------------------------------
 void TestR11_RetryAfterCommitDisabled() {
-    std::cout << "\n[TEST] R11: retry denied after streaming commit (default "
-                 "buffering=auto), breaker still observes UNAVAILABLE..."
+    std::cout << "\n[TEST] R11: streaming-commit blocks retry; breaker observes "
+                 "and trips on 2nd UNAVAILABLE; 3rd request hits open circuit..."
               << std::endl;
     try {
         std::atomic<int> backend_hits{0};
         HttpServer backend(MakeBackendConfig());
         // HEADERS-then-TRAILERS (no END_STREAM on HEADERS) → streaming
-        // relay on the gateway commits headers downstream on HEADERS.
-        // Subsequent TRAILERS-with-UNAVAILABLE arrives after commit,
-        // so IsTrailersOnlyResponseShape returns false (response
-        // committed) and the retry hook is denied — but the breaker
-        // observation must still fire.
+        // relay commits headers downstream on HEADERS. TRAILERS-with-
+        // UNAVAILABLE then arrives after commit, so the retry hook's
+        // IsTrailersOnlyResponseShape gate returns false.
         backend.PostAsync(
             "/r11.Svc/Op",
             [&backend_hits](
@@ -2287,8 +2359,8 @@ void TestR11_RetryAfterCommitDisabled() {
             "/r11.Svc/Op",
             /*max_retries=*/1,
             /*retry_on_grpc_unavailable=*/true);
-        // Override the fixture's buffering=always — we WANT streaming
-        // relay so response_committed_=true blocks the retry hook.
+        // Override the fixture's buffering=always — streaming relay is
+        // exactly what blocks the retry hook here.
         upstream_cfg.proxy.buffering = "auto";
         upstream_cfg.request_mode    = http::RouteRequestMode::Buffered;
         upstream_cfg.circuit_breaker.enabled                       = true;
@@ -2300,17 +2372,19 @@ void TestR11_RetryAfterCommitDisabled() {
 
         bool pass = true;
         std::string err;
+        // Capture the third response's trailers + headers so the
+        // breaker-open assertion can inspect them.
+        std::vector<std::pair<std::string, std::string>> req3_trailers;
+        std::vector<std::pair<std::string, std::string>> req3_headers;
 
         {
             TrailerAwareHttp2Client client;
             if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
                 pass = false; err = "connect failed";
             } else {
-                // Two requests. Each gets exactly 1 backend hit (no retry
-                // because committed). Each reports breaker failure
-                // (Fix-1 invariant: breaker is decoupled from retry).
-                // After 2 failures → breaker opens. Request 3 would
-                // hit open circuit (not tested here — keep test fast).
+                // Two requests each consume 1 backend hit (no retry —
+                // committed) and report breaker failure → breaker opens
+                // at threshold=2.
                 for (int i = 0; i < 2; ++i) {
                     auto resp = client.SendRequest(
                         "POST", "/r11.Svc/Op", "",
@@ -2322,30 +2396,70 @@ void TestR11_RetryAfterCommitDisabled() {
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
+                // Third request hits the open circuit. Backend MUST NOT
+                // be touched (this is the breaker-observation proof).
+                auto resp3 = client.SendRequest(
+                    "POST", "/r11.Svc/Op", "",
+                    {{"content-type", "application/grpc"},
+                     {"te", "trailers"}});
+                if (resp3.error) {
+                    pass = false;
+                    err += "req[2] (open-circuit) error; ";
+                }
+                req3_trailers = resp3.trailers;
+                req3_headers  = resp3.headers;
             }
             client.Disconnect();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
         const int actual_hits = backend_hits.load();
-        // Expected: 2 backend hits (one per external request; NO retries
-        // because streaming commit happened on HEADERS before TRAILERS
-        // arrived). The retry hook denied retry, but the breaker still
-        // observed both UNAVAILABLEs — proving the breaker accounting
-        // is decoupled from retry eligibility (Fix-1 contract).
+        // Request 1 + Request 2 → 2 backend hits, no retries (commit
+        // blocks). Request 3 → 0 backend hits (open circuit). Total: 2.
         if (actual_hits != 2) {
             pass = false;
             err += "backend_hits=" + std::to_string(actual_hits) +
-                   " (expected 2 — retry denied by IsTrailersOnlyResponseShape "
-                   "but breaker still observes each UNAVAILABLE); ";
+                   " (expected exactly 2 — req3 must hit open circuit "
+                   "WITHOUT reaching backend; breaker would not be open "
+                   "if it didn't observe req1+req2's UNAVAILABLE); ";
+        }
+
+        // Verify request 3 carries the open-circuit signature: gRPC
+        // routes synthesize Trailers-Only `grpc-status: 14` (UNAVAILABLE,
+        // matching the HTTP→gRPC mapping for 503) AND the
+        // `X-Circuit-Breaker: open` header.
+        auto find_kv = [](const std::vector<std::pair<std::string,
+                                                       std::string>>& kvs,
+                          const std::string& key) -> std::string {
+            for (const auto& [k, v] : kvs) {
+                if (k == key) return v;
+            }
+            return {};
+        };
+        // Trailers-Only synthesis lands as a single HEADERS+END_STREAM
+        // frame on the wire, so the client observes grpc-status in
+        // `headers` (TrailerAwareHttp2Client only splits a SECOND
+        // HEADERS frame into `trailers`). `X-Circuit-Breaker: open`
+        // is intentionally omitted on gRPC routes — gRPC clients
+        // cannot interpret it; grpc-status IS the operator-actionable
+        // signal. Check both vectors defensively in case the framing
+        // ever changes shape.
+        std::string r3_grpc_status = find_kv(req3_headers, "grpc-status");
+        if (r3_grpc_status.empty()) {
+            r3_grpc_status = find_kv(req3_trailers, "grpc-status");
+        }
+        if (r3_grpc_status != "14") {
+            pass = false;
+            err += "req[2] grpc-status='" + r3_grpc_status +
+                   "' (expected '14' synthesized by open-circuit); ";
         }
 
         TestFramework::RecordTest(
-            "gRPC obs R11: retry denied after streaming commit; breaker still observes",
+            "gRPC obs R11: streaming-commit blocks retry; breaker observes + opens at threshold",
             pass, err, TestFramework::TestCategory::OTHER);
     } catch (const std::exception& e) {
         TestFramework::RecordTest(
-            "gRPC obs R11: retry denied after streaming commit; breaker still observes",
+            "gRPC obs R11: streaming-commit blocks retry; breaker observes + opens at threshold",
             false, e.what(), TestFramework::TestCategory::OTHER);
     }
 }

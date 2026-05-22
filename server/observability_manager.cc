@@ -558,7 +558,8 @@ void ObservabilityManager::OnFinalizeWinner(
         }
         catalog_.rpc_server_call_duration->Record(
             duration_s,
-            BuildGrpcDurationLabels(snap, snap.grpc_response_status()));
+            BuildGrpcDurationLabels(snap, snap.grpc_response_status(),
+                                    error_type));
     }
 
     // §7.1 server body-size histograms. Same gate as the duration
