@@ -427,16 +427,18 @@ void TestClassifyRequest_H1_Suppressed() {
 }
 
 void TestClassifyRequest_GrpcWeb_Suppressed() {
-    std::cout << "\n[TEST] ClassifyRequest: application/grpc-web does NOT set is_grpc_" << std::endl;
+    std::cout << "\n[TEST] ClassifyRequest: application/grpc-web stays unclassified when route.grpc_web_enabled=false" << std::endl;
     HttpRequest req;
     req.http_major = 2;
     req.method = "POST";
     req.path = "/foo/Bar";
     req.headers["content-type"] = "application/grpc-web";
-    http::RouteOptions opts;
+    http::RouteOptions opts;  // grpc_web_enabled defaults false
     GRPC_NAMESPACE::ClassifyRequest(req, opts);
-    TestFramework::RecordTest("ClassifyRequest grpc-web NOT classified as grpc",
-                               !req.is_grpc_, "");
+    TestFramework::RecordTest(
+        "ClassifyRequest grpc-web NOT classified when bridge disabled",
+        !req.is_grpc_ && !req.is_grpc_web_,
+        "");
 }
 
 void TestClassifyRequest_PlusVariants() {

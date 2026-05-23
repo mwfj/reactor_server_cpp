@@ -45,6 +45,8 @@
 #include "observability/trace_id.h"  // RandomSource
 
 #include "h2_trailer_test.h"  // reuse TrailerAwareHttp2Client + FindTrailer
+#include "grpc/grpc_web_bridge.h"  // BuildTrailerFrame for GW1 expected-bytes
+#include "base64.h"                 // UTIL_NAMESPACE::EncodeNoNewline for GW2
 
 #include <chrono>
 #include <iostream>
@@ -317,6 +319,99 @@ void TestG3_NonPostGrpcSentinelInvalidArgument() {
 //     gate — a copy-paste regression here would turn every Web RPC into
 //     a stripped-down Trailers-Only response.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// GW1: H2 gRPC-Web — 404 on a gRPC-Web-enabled route synthesizes a
+//      Trailers-Only response (Phase 1 wrap), which the Phase 3 wrap
+//      (RewriteTrailersOnlyForGrpcWeb) converts into the in-stream
+//      trailer-frame wire shape. End-to-end coverage for A2 (classifier),
+//      A6 (callsite wrap rollout), and A3 (RewriteTrailersOnlyForGrpcWeb).
+//      The client sees :status 200 + content-type application/grpc-web +
+//      body == trailer-frame bytes; NO separate H2 trailer HEADERS frame.
+// ---------------------------------------------------------------------------
+void TestGW1_TrailersOnlyRewriteOnGrpcWebRoute() {
+    std::cout << "\n[TEST] GW1: gRPC-Web — Trailers-Only rewrite to in-stream trailer-frame..."
+              << std::endl;
+    try {
+        HttpServer server(MakeGrpcProxyTestConfig());
+
+        // Handler explicitly emits a Trailers-Only response carrying
+        // grpc-status. The Phase 3 wrap converts it into the in-stream
+        // trailer-frame wire shape — proving the bridge fires on a
+        // gRPC-Web-classified request without depending on the Phase 2
+        // synthesis path.
+        http::RouteOptions opts;
+        opts.protocol = http::RouteProtocol::Grpc;
+        opts.grpc_web_enabled = true;
+        server.RouteAsync(
+            "POST", "/svc.Test/Unary",
+            [](const HttpRequest&,
+               HttpRouter::InterimResponseSender /*interim*/,
+               HttpRouter::ResourcePusher /*push*/,
+               HttpRouter::StreamingResponseSender /*stream_sender*/,
+               HttpRouter::AsyncCompletionCallback complete) {
+                HttpResponse r = GRPC_NAMESPACE::MakeTrailersOnlyResponse(
+                    GRPC_NAMESPACE::GrpcStatus::OK, "OK");
+                complete(std::move(r));
+            },
+            opts);
+
+        TestServerRunner<HttpServer> runner(server);
+        const int port = runner.GetPort();
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", port)) {
+            pass = false;
+            err  = "connect failed";
+        } else {
+            auto resp = client.SendRequest(
+                "POST", "/svc.Test/Unary", "",
+                {{"content-type", "application/grpc-web"}});
+            if (resp.error) { pass = false; err += "client error; "; }
+            // Trailers-Only-derived wire shape: :status 200 + bridge-
+            // rewritten body, NO HTTP trailers frame.
+            if (resp.status != 200) {
+                pass = false;
+                err += "status=" + std::to_string(resp.status) + "; ";
+            }
+            // The Phase 3 wrap encodes the handler-emitted Trailers-Only
+            // pair as the in-stream trailer-frame body.
+            const std::string expected_body =
+                GRPC_NAMESPACE::BuildTrailerFrame(
+                    {{"grpc-status",  "0"},
+                     {"grpc-message", "OK"}},
+                    /*text_mode=*/false);
+            if (resp.body != expected_body) {
+                pass = false;
+                err += "body_size=" + std::to_string(resp.body.size()) +
+                       " expected=" + std::to_string(expected_body.size()) + "; ";
+            }
+            if (FindTrailer(resp.trailers, "grpc-status") != nullptr) {
+                pass = false;
+                err += "grpc-status leaked into H2 trailer HEADERS; ";
+            }
+            auto* ct = FindTrailer(resp.headers, "content-type");
+            if (!ct || *ct != "application/grpc-web") {
+                pass = false;
+                err += "content-type=" +
+                       std::string(ct ? *ct : "missing") +
+                       " (expected application/grpc-web); ";
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "GW1: gRPC-Web Trailers-Only rewrites to in-stream trailer-frame",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW1: gRPC-Web Trailers-Only rewrites to in-stream trailer-frame",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 void TestG4_GrpcWebNotClassifiedAsGrpc() {
     std::cout << "\n[TEST] G4: application/grpc-web is NOT classified as gRPC..."
               << std::endl;
@@ -430,6 +525,117 @@ static UpstreamConfig MakeGrpcProxyUpstreamConfig(
     cfg.proxy.protocol             = "grpc";   // force is_grpc_=true via classifier
     cfg.proxy.forward_trailers     = false;    // gRPC override must force-forward
     return cfg;
+}
+
+// ---------------------------------------------------------------------------
+// GW2: Buffered gRPC-Web text inbound body is base64-decoded before being
+//      forwarded to the upstream.
+//
+//      Regression guard for the B1 ordering bug: grpc_web_bridge_ was
+//      constructed ~110 lines AFTER the buffered-decode gate in Start(), so
+//      the gate's `grpc_web_bridge_` null-check always short-circuited and
+//      the raw base64 body flowed to the upstream.
+//
+//      Setup: gateway → H1 backend. Gateway has grpc_web.enabled=true +
+//      protocol="grpc". Client sends application/grpc-web-text+proto with a
+//      base64-encoded 5-byte gRPC frame. Backend captures the request body.
+//      After the fix the backend sees the binary gRPC frame; with the bug it
+//      would see the raw base64 string.
+// ---------------------------------------------------------------------------
+void TestGW2_BufferedTextDecodesInboundBody() {
+    std::cout << "\n[TEST] GW2: gRPC-Web text-mode: inbound body is base64-decoded before upstream..."
+              << std::endl;
+    try {
+        // ---- Binary gRPC frame: compression=0, length=5, payload="hello" ----
+        const std::string binary_frame =
+            std::string("\x00\x00\x00\x00\x05hello", 10);
+        const std::string b64_body =
+            UTIL_NAMESPACE::EncodeNoNewline(binary_frame);
+
+        // ---- Backend: H1 server, captures raw request body ----
+        ServerConfig backend_cfg = MakeGrpcProxyTestConfig();
+        backend_cfg.http2.enabled = false;
+        HttpServer backend(backend_cfg);
+
+        std::string captured_body;
+        std::mutex capture_mtx;
+        backend.Post("/svc.Test/Decode",
+                     [&captured_body, &capture_mtx](
+                         const HttpRequest& req, HttpResponse& resp) {
+                         {
+                             std::lock_guard<std::mutex> lk(capture_mtx);
+                             captured_body = req.body;
+                         }
+                         resp.Status(HttpStatus::OK)
+                             .Header("content-type", "application/grpc")
+                             .Header("Trailer", "grpc-status, grpc-message");
+                     });
+
+        TestServerRunner<HttpServer> backend_runner(backend);
+        const int backend_port = backend_runner.GetPort();
+
+        // ---- Gateway: proxy.grpc_web.enabled=true so the classifier
+        //      sets is_grpc_web_=true on matching content-type. ----
+        UpstreamConfig upstream_cfg =
+            MakeGrpcProxyUpstreamConfig(
+                "127.0.0.1", backend_port, "/svc.Test/Decode");
+        upstream_cfg.proxy.grpc_web.enabled = true;
+
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+        gw_cfg.upstreams.push_back(std::move(upstream_cfg));
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+        const int gw_port = gw_runner.GetPort();
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", gw_port)) {
+            pass = false;
+            err = "connect failed";
+        } else {
+            // Send the base64-encoded gRPC frame as the request body.
+            // content-type triggers grpc-web-text classifier.
+            auto resp = client.SendRequest(
+                "POST", "/svc.Test/Decode", b64_body,
+                {{"content-type", "application/grpc-web-text+proto"},
+                 {"te",           "trailers"}});
+            if (resp.error) { pass = false; err += "client error; "; }
+            // Give the handler a moment to run before reading captured_body.
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        client.Disconnect();
+
+        // ---- Key assertion: backend received binary gRPC bytes, not base64 ----
+        std::string cap;
+        {
+            std::lock_guard<std::mutex> lk(capture_mtx);
+            cap = captured_body;
+        }
+        if (cap.empty()) {
+            pass = false;
+            err += "backend handler never ran (captured_body empty); ";
+        } else if (cap == b64_body) {
+            // Bug present: gateway forwarded raw base64 instead of decoded bytes.
+            pass = false;
+            err += "backend received raw base64 (B1 bug: bridge constructed after "
+                   "decode gate); expected binary gRPC frame; ";
+        } else if (cap != binary_frame) {
+            pass = false;
+            err += "backend body mismatch: got " +
+                   std::to_string(cap.size()) + " bytes, expected " +
+                   std::to_string(binary_frame.size()) + " (binary gRPC frame); ";
+        }
+
+        TestFramework::RecordTest(
+            "GW2: gRPC-Web text inbound decode — backend receives binary frame",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW2: gRPC-Web text inbound decode — backend receives binary frame",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,6 +1343,8 @@ inline void RunAllTests() {
     TestG2_NotFoundOnGrpcRouteIsTrailersOnly();
     TestG3_NonPostGrpcSentinelInvalidArgument();
     TestG4_GrpcWebNotClassifiedAsGrpc();
+    TestGW1_TrailersOnlyRewriteOnGrpcWebRoute();
+    TestGW2_BufferedTextDecodesInboundBody();
     TestG5_ProxyForwardsUpstreamGrpcTrailers();
     TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded();
     TestG7_CircuitOpenIsTrailersOnlyUnavailable();

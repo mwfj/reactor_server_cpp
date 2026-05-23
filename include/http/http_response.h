@@ -81,6 +81,18 @@ public:
     HttpResponse& PreserveContentLength() { preserve_content_length_ = true; return *this; }
     bool IsContentLengthPreserved() const { return preserve_content_length_; }
 
+    // Inverse of PreserveContentLength: clear the preserve flag AND remove
+    // any Content-Length header already present so the codec auto-compute
+    // path emits a fresh value derived from the actual on-wire body. Used
+    // by the gRPC-Web bridge when the response body byte count diverges
+    // from the upstream's reported size (text-mode base64 expansion +
+    // in-stream trailer-frame append).
+    HttpResponse& ClearPreservedContentLength() {
+        preserve_content_length_ = false;
+        RemoveHeader("content-length");
+        return *this;
+    }
+
     // Compute the Content-Length value that should appear on the wire
     // for a response with the given final status code. Mirrors the rules
     // applied inline in Serialize() so the HTTP/2 response submission
@@ -119,6 +131,29 @@ public:
     const std::vector<std::pair<std::string, std::string>>& GetTrailers() const {
         return trailers_;
     }
+
+    // Clear the Trailers-Only marker AND the attached trailers in one call.
+    // Used by the gRPC-Web bridge's RewriteTrailersOnlyForGrpcWeb step: the
+    // Trailers-Only response is converted to a body-bearing response whose
+    // body IS the in-stream trailer frame, so the caller-intent flag must
+    // be cleared (downstream emitters key on IsTrailersOnly()) AND the
+    // trailers must be detached so the H2 wire emitter does NOT emit a
+    // separate trailer HEADERS frame (which would violate gRPC-Web shape).
+    HttpResponse& ClearTrailerState() {
+        trailers_only_ = false;
+        trailers_.clear();
+        return *this;
+    }
+
+    // gRPC-Web rewrite marker. Set by GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb
+    // after it has converted a Trailers-Only response into the in-stream
+    // trailer-frame body. Acts as a defense-in-depth idempotency gate so a
+    // second rewriter invocation (e.g. by an upstream defense-in-depth
+    // callsite) does not double-encode. The PRIMARY idempotency gate is
+    // !IsTrailersOnly() (cleared by the rewriter itself via ClearTrailerState);
+    // this flag survives even if a future caller manually re-marks Trailers-Only.
+    HttpResponse& MarkGrpcWebRewritten() { grpc_web_rewritten_ = true; return *this; }
+    bool IsGrpcWebRewritten() const { return grpc_web_rewritten_; }
     // ===============================================================================
 
 private:
@@ -131,6 +166,7 @@ private:
     bool deferred_ = false;
     bool preserve_content_length_ = false;
     bool trailers_only_ = false;
+    bool grpc_web_rewritten_ = false;
     std::vector<std::pair<std::string, std::string>> trailers_;
 
     static std::string DefaultReason(int code);

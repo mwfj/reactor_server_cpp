@@ -5,6 +5,7 @@
 #include "http/trailer_policy.h"
 #include "http/streaming_response_sender_utils.h"
 #include "http/body_stream_impl.h"
+#include "grpc/grpc_web_bridge.h"  // GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1
 #include "log/logger.h"
 #include "log/log_utils.h"
 #include "observability/observability_manager.h"  // ->FinalizeFromSnapshot mgr-method calls
@@ -638,8 +639,20 @@ HttpConnectionHandler::HttpConnectionHandler(std::shared_ptr<ConnectionHandler> 
     // directly (safe: parser_ is a member, lifetime matches).
     parser_.SetHeadersCompleteCallback([this]() {
         if (!callbacks_.resolve_route_options_callback) return;
-        const HttpRequest& req = parser_.GetRequest();
+        // Non-const so the H1 gRPC-Web classifier hook (wired here in A2)
+        // can write is_grpc_web_ / is_grpc_ classification fields back into
+        // the parser's request. The streaming-body-stream branch below
+        // does not mutate `req`; it only reads method / path / complete.
+        HttpRequest& req = parser_.GetRequest();
         auto opts = callbacks_.resolve_route_options_callback(req.method, req.path);
+        // H1 gRPC-Web classifier — runs once per request, BEFORE any
+        // HttpServer-side dispatch logic (async-proxy, middleware-reject,
+        // sync route). gRPC-Web-ONLY: raw application/grpc on H1 is not
+        // classified (gRPC requires HTTP/2 per PROTOCOL-HTTP2 §3.2). When
+        // the route admits gRPC-Web AND the content-type matches, sets
+        // is_grpc_web_ AND is_grpc_=true so every gRPC surface
+        // applies unchanged.
+        GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
         if (opts.request_mode != http::RouteRequestMode::Streaming) return;
         if (req.complete) return;  // END_STREAM on headers — no body coming
 

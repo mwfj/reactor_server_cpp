@@ -1,0 +1,393 @@
+#include "grpc/grpc_web_bridge.h"
+
+#include "base64.h"
+#include "grpc/grpc_reject_kind.h"
+#include "grpc/grpc_timeout.h"
+#include "http/http_status.h"
+#include "log/logger.h"
+
+#include <cctype>
+#include <cstdint>
+
+namespace GRPC_NAMESPACE {
+
+namespace {
+
+// Strip leading / trailing ASCII whitespace from a string_view without
+// allocating. Used by the media-type parser to tolerate optional spaces
+// around the media-range and `+suffix` slice.
+std::string_view StripAsciiWs(std::string_view s) noexcept {
+    while (!s.empty() &&
+           (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() &&
+           (s.back()  == ' ' || s.back()  == '\t')) s.remove_suffix(1);
+    return s;
+}
+
+// Case-insensitive equality check on two byte ranges.
+bool EqIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Case-insensitive starts-with check.
+bool StartsWithCi(std::string_view s, std::string_view prefix) noexcept {
+    if (s.size() < prefix.size()) return false;
+    return EqIgnoreCase(s.substr(0, prefix.size()), prefix);
+}
+
+}  // namespace
+
+// Strict media-type parser for gRPC-Web. Slices the input at the first
+// `;` to isolate the media-range, trims ASCII whitespace, then admits
+// exactly four shapes (case-insensitive):
+//   application/grpc-web                 → binary, suffix = ""
+//   application/grpc-web+<token>         → binary, suffix = "+<token>"
+//   application/grpc-web-text            → text,   suffix = ""
+//   application/grpc-web-text+<token>    → text,   suffix = "+<token>"
+//
+// Rejects spelling-adjacent media-types (application/grpc-websocket,
+// application/grpc-web-extras, application/grpc-web2) so a typo doesn't
+// silently route through the bridge.
+bool IsGrpcWebMediaType(const std::string& content_type,
+                        bool* out_is_text,
+                        std::string* out_suffix) noexcept {
+    if (content_type.empty()) return false;
+
+    // Isolate the media-range (everything before the first parameter).
+    std::string_view view{content_type};
+    const auto semi = view.find(';');
+    if (semi != std::string_view::npos) view = view.substr(0, semi);
+    view = StripAsciiWs(view);
+    if (view.empty()) return false;
+
+    static constexpr std::string_view kPrefixText   = "application/grpc-web-text";
+    static constexpr std::string_view kPrefixBinary = "application/grpc-web";
+
+    // Text variant: longer prefix; check first so the binary check below
+    // doesn't preempt it.
+    if (StartsWithCi(view, kPrefixText)) {
+        std::string_view tail = view.substr(kPrefixText.size());
+        if (tail.empty()) {
+            if (out_is_text) *out_is_text = true;
+            if (out_suffix) out_suffix->clear();
+            return true;
+        }
+        if (tail.front() == '+') {
+            if (out_is_text) *out_is_text = true;
+            if (out_suffix) out_suffix->assign(tail.data(), tail.size());
+            return true;
+        }
+        return false;  // application/grpc-web-text<anything-not-+> rejected
+    }
+    if (StartsWithCi(view, kPrefixBinary)) {
+        std::string_view tail = view.substr(kPrefixBinary.size());
+        if (tail.empty()) {
+            if (out_is_text) *out_is_text = false;
+            if (out_suffix) out_suffix->clear();
+            return true;
+        }
+        if (tail.front() == '+') {
+            if (out_is_text) *out_is_text = false;
+            if (out_suffix) out_suffix->assign(tail.data(), tail.size());
+            return true;
+        }
+        return false;  // application/grpc-web<anything-not-+>
+    }
+    return false;
+}
+
+// H1 gRPC-Web classifier. Gated strictly to gRPC-Web — H1 carriers of
+// raw application/grpc are not classified (gRPC requires HTTP/2 per
+// PROTOCOL-HTTP2 §3.2). Only fires when (a) route.grpc_web_enabled, AND
+// (b) route.protocol != Rest, AND (c) content-type matches the strict
+// IsGrpcWebMediaType parser. On a match: sets is_grpc_web_ /
+// is_grpc_web_text_ / grpc_web_suffix_, ALSO sets is_grpc_=true so
+// every gRPC surface (Trailers-Only synthesis, deadline, retry,
+// OTel rpc.*) keys off the same flag unchanged, parses :path into
+// grpc_service_ / grpc_method_, checks POST + grpc-timeout grammar
+// (writing grpc_reject_kind_ on violations). The dispatch-lambda-top
+// HandleClassifierReject site consumes grpc_reject_kind_ before any
+// async-proxy / middleware branch runs.
+void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
+                              const http::RouteOptions& route_opts) {
+    if (req.http_major != 1) return;
+    if (!route_opts.grpc_web_enabled) return;
+    if (route_opts.protocol == http::RouteProtocol::Rest) return;
+
+    static const std::string kEmpty;
+    const auto ct_it = req.headers.find("content-type");
+    const std::string& ct = (ct_it != req.headers.end()) ? ct_it->second : kEmpty;
+    bool is_text = false;
+    std::string suffix;
+    if (!IsGrpcWebMediaType(ct, &is_text, &suffix)) return;
+
+    req.is_grpc_web_ = true;
+    req.is_grpc_web_text_ = is_text;
+    req.grpc_web_suffix_ = std::move(suffix);
+    req.is_grpc_ = true;
+
+    // Parse `:path` into service / method. Format mirrors PROTOCOL-WEB
+    // (which inherits from PROTOCOL-HTTP2): /Service/Method.
+    if (!req.path.empty() && req.path[0] == '/') {
+        const size_t slash2 = req.path.find('/', 1);
+        if (slash2 != std::string::npos) {
+            req.grpc_service_ = req.path.substr(1, slash2 - 1);
+            req.grpc_method_ = req.path.substr(slash2 + 1);
+        }
+    }
+
+    if (req.method != "POST") {
+        req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+        return;
+    }
+
+    if (auto it = req.headers.find("grpc-timeout"); it != req.headers.end()) {
+        int parsed_ms = 0;
+        const ParseGrpcTimeoutResult result =
+            ParseGrpcTimeoutMs(it->second, parsed_ms);
+        switch (result) {
+            case ParseGrpcTimeoutResult::Valid:
+                req.grpc_timeout_ms = parsed_ms;
+                break;
+            case ParseGrpcTimeoutResult::SubMs:
+                req.grpc_reject_kind_ = MiddlewareRejectKind::DeadlineExceeded;
+                break;
+            case ParseGrpcTimeoutResult::Invalid:
+                req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+                break;
+        }
+    }
+
+    logging::Get()->debug(
+        "gRPC-Web classifier (H1): admitted path={} text_mode={} suffix={}",
+        req.path, is_text, req.grpc_web_suffix_);
+}
+
+std::string ComputeClientFacingContentType(bool is_text,
+                                            const std::string& suffix) {
+    std::string out = is_text ? "application/grpc-web-text"
+                              : "application/grpc-web";
+    if (!suffix.empty()) {
+        // suffix is captured by the classifier WITH the leading '+';
+        // assume well-formed (parser enforced).
+        out += suffix;
+    }
+    return out;
+}
+
+namespace {
+
+// Lowercase ASCII helper that does not allocate when the input is
+// already lowercase. Hot-path for trailer-name normalisation.
+std::string AsciiToLower(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+// Serialise trailers into the gRPC-Web ASCII payload:
+//   "name1: value1\r\nname2: value2"   (NO trailing CRLF)
+// Lowercases names per PROTOCOL-WEB §2 / HTTP/2 HPACK convention.
+std::string SerializeTrailerPayload(
+    const std::vector<std::pair<std::string, std::string>>& trailers) {
+    std::string payload;
+    bool first = true;
+    for (const auto& [k, v] : trailers) {
+        if (!first) payload += "\r\n";
+        first = false;
+        payload += AsciiToLower(k);
+        payload += ": ";
+        payload += v;
+    }
+    return payload;
+}
+
+// Wire-format the trailer payload with the 5-byte header (flag 0x80 +
+// 4-byte BE length). Returns the raw bytes (NOT base64-encoded).
+std::string FrameTrailerPayload(const std::string& payload) {
+    const uint32_t len = static_cast<uint32_t>(payload.size());
+    std::string framed;
+    framed.reserve(5 + payload.size());
+    framed += static_cast<char>(0x80);
+    framed += static_cast<char>((len >> 24) & 0xFF);
+    framed += static_cast<char>((len >> 16) & 0xFF);
+    framed += static_cast<char>((len >> 8) & 0xFF);
+    framed += static_cast<char>(len & 0xFF);
+    framed += payload;
+    return framed;
+}
+
+}  // namespace
+
+std::string BuildTrailerFrame(
+    const std::vector<std::pair<std::string, std::string>>& trailers,
+    bool text_mode) {
+    const std::string payload = SerializeTrailerPayload(trailers);
+    const std::string framed = FrameTrailerPayload(payload);
+    if (!text_mode) return framed;
+    return UTIL_NAMESPACE::EncodeNoNewline(framed);
+}
+
+GrpcWebBridge::GrpcWebBridge(Mode mode, std::string client_suffix)
+    : mode_(mode), client_suffix_(std::move(client_suffix)) {}
+
+bool GrpcWebBridge::DecodeBufferedTextBody(std::string& body,
+                                            std::string* err_out) {
+    if (body.empty()) return true;
+    std::string decoded;
+    if (!UTIL_NAMESPACE::DecodeStandard(body, &decoded)) {
+        if (err_out) *err_out = "grpc_web_base64_decode_failed";
+        return false;
+    }
+    body = std::move(decoded);
+    return true;
+}
+
+std::string GrpcWebBridge::TranslateOutboundData(const char* data,
+                                                  size_t len) {
+    if (mode_ == Mode::Binary) {
+        // Caller copies as needed; we don't allocate here unnecessarily.
+        return std::string(data, len);
+    }
+    // Text mode: merge new bytes with leftover residue, encode the
+    // largest 3-byte-aligned prefix, carry forward the tail.
+    std::string combined;
+    combined.reserve(partial_outbound_buffer_.size() + len);
+    combined.append(partial_outbound_buffer_);
+    combined.append(data, len);
+    const size_t aligned = (combined.size() / 3) * 3;
+    std::string encoded;
+    if (aligned > 0) {
+        encoded = UTIL_NAMESPACE::EncodeNoNewline(combined.data(), aligned);
+    }
+    partial_outbound_buffer_.assign(combined, aligned, combined.size() - aligned);
+    return encoded;
+}
+
+std::string GrpcWebBridge::FlushAndBuildTrailerFrame(
+    const std::vector<std::pair<std::string, std::string>>& trailers) {
+    if (mode_ == Mode::Binary) {
+        return BuildTrailerFrame(trailers, /*text_mode=*/false);
+    }
+    // Text mode: flush the residue first (base64-encoded with padding),
+    // then append the base64-encoded trailer-frame as a separate
+    // segment. The segments are concatenated so the client's base64
+    // decoder can process them as one continuous stream.
+    std::string out;
+    if (!partial_outbound_buffer_.empty()) {
+        out += UTIL_NAMESPACE::EncodeNoNewline(partial_outbound_buffer_);
+        partial_outbound_buffer_.clear();
+    }
+    out += BuildTrailerFrame(trailers, /*text_mode=*/true);
+    return out;
+}
+
+namespace {
+
+// Helper for the rewrite path: drop existing content-type / content-
+// length headers (set/replaced by the gRPC-Web emission), then append
+// the gRPC-Web content-type. Mirrors the strip-then-set discipline
+// used elsewhere in the codebase to avoid duplicate headers.
+void SetGrpcWebContentTypeHeader(HttpResponse& resp,
+                                  const HttpRequest& req) {
+    const std::string ct = ComputeClientFacingContentType(
+        req.is_grpc_web_text_, req.grpc_web_suffix_);
+    resp.RemoveHeader("content-type");
+    resp.AppendHeader("Content-Type", ct);
+}
+
+}  // namespace
+
+// Rewrites a Trailers-Only gRPC response to a gRPC-Web in-stream
+// trailer frame. The function has two lookup paths for the grpc-status /
+// grpc-message payload:
+//
+//   1. Trailer vector (priority): MakeTrailersOnlyResponse puts the
+//      status in GetTrailers() — use this when non-empty.
+//   2. Header-map scan (fallback): some callers (e.g. direct handler
+//      responses) put grpc-status directly in the response headers.
+//      The scan is case-insensitive so "grpc-Status" is also found.
+//
+// A fresh GrpcWebBridge is constructed here rather than reusing the
+// per-request bridge on ProxyTransaction. Trailers-Only paths always
+// produce a single trailer frame with no interleaved body, so the
+// bridge has no residue from previous sends and no base64 encode/decode
+// state to preserve — constructing a fresh instance is safe and avoids
+// the need to pass the per-request bridge through every emission site
+// (FinalizeIfSnapshot centralization, H2 direct-response, H1 async).
+void RewriteTrailersOnlyForGrpcWeb(HttpRequest& req, HttpResponse& resp) {
+    if (!req.is_grpc_web_) return;
+    if (resp.IsGrpcWebRewritten()) return;  // defense-in-depth
+    if (!resp.IsTrailersOnly()) return;     // primary idempotency gate
+
+    const bool text_mode = req.is_grpc_web_text_;
+    // Priority 1: trailer vector — set by MakeTrailersOnlyResponse.
+    std::vector<std::pair<std::string, std::string>> trailers =
+        resp.GetTrailers();
+    if (trailers.empty()) {
+        // Priority 2: header-map scan — direct handler responses put
+        // grpc-status in the header map instead of the trailer vector.
+        // Case-insensitive: copy values verbatim; missing → defaults.
+        for (const auto& [k, v] : resp.GetHeaders()) {
+            std::string lo;
+            lo.reserve(k.size());
+            for (char c : k) {
+                lo += static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (lo == "grpc-status" || lo == "grpc-message" ||
+                lo == "grpc-status-details-bin") {
+                trailers.emplace_back(lo, v);
+            }
+        }
+    }
+    GrpcWebBridge bridge(text_mode ? GrpcWebBridge::Mode::Text
+                                   : GrpcWebBridge::Mode::Binary,
+                         req.grpc_web_suffix_);
+    std::string body = bridge.FlushAndBuildTrailerFrame(trailers);
+    resp.Body(std::move(body));
+    // Strip grpc-status / grpc-message / etc. from the HEADERS map — on
+    // the gRPC-Web wire they belong in the body frame, not the
+    // response headers. Leaving them duplicated would confuse clients.
+    resp.RemoveHeader("grpc-status");
+    resp.RemoveHeader("grpc-message");
+    resp.RemoveHeader("grpc-status-details-bin");
+    SetGrpcWebContentTypeHeader(resp, req);
+    resp.ClearPreservedContentLength();   // codec computes from new body size
+    resp.ClearTrailerState();             // strips IsTrailersOnly + trailers
+    resp.MarkGrpcWebRewritten();
+    logging::Get()->debug(
+        "gRPC-Web rewrite: Trailers-Only → in-stream trailer frame "
+        "(text_mode={}, body_size={})",
+        text_mode, resp.GetBody().size());
+}
+
+HttpResponse MakeGrpcWebErrorResponse(const HttpRequest& req,
+                                       int grpc_status,
+                                       const std::string& grpc_message) {
+    HttpResponse resp;
+    resp.Status(HttpStatus::OK);  // gRPC-Web pushes status into the trailer
+    SetGrpcWebContentTypeHeader(resp, req);
+    GrpcWebBridge bridge(req.is_grpc_web_text_ ? GrpcWebBridge::Mode::Text
+                                                : GrpcWebBridge::Mode::Binary,
+                         req.grpc_web_suffix_);
+    std::vector<std::pair<std::string, std::string>> trailers = {
+        {"grpc-status", std::to_string(grpc_status)},
+        {"grpc-message", grpc_message},
+    };
+    resp.Body(bridge.FlushAndBuildTrailerFrame(trailers));
+    resp.MarkGrpcWebRewritten();
+    return resp;
+}
+
+}  // namespace GRPC_NAMESPACE

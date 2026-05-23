@@ -2,6 +2,7 @@
 
 #include "grpc/grpc_status.h"
 #include "grpc/grpc_timeout.h"
+#include "grpc/grpc_web_bridge.h"
 #include "http/http_status.h"
 #include "log/logger.h"
 #include "observability/observability_snapshot.h"
@@ -163,14 +164,37 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
     static const std::string kEmpty;
     const auto ct_it = req.headers.find("content-type");
     const std::string& ct = (ct_it != req.headers.end()) ? ct_it->second : kEmpty;
-    const bool is_grpc_web = StartsWithCi(ct, "application/grpc-web");
-    const bool is_grpc_by_ct = StartsWithCi(ct, "application/grpc") && !is_grpc_web;
+
+    // gRPC-Web detection — strict media-type parser per the bridge's
+    // contract (rejects spelling-adjacent neighbours like
+    // application/grpc-websocket). Only admitted when the route opts in
+    // via grpc_web.enabled AND the protocol isn't Rest. When admitted,
+    // is_grpc_web_ is set AND is_grpc_=true so every gRPC surface
+    // applies unchanged — the bridge is purely a wire-format shim.
+    bool ct_is_grpc_web_text = false;
+    std::string ct_grpc_web_suffix;
+    const bool ct_is_grpc_web = IsGrpcWebMediaType(
+        ct, &ct_is_grpc_web_text, &ct_grpc_web_suffix);
+    const bool grpc_web_route_allows =
+        route_opts.grpc_web_enabled &&
+        route_opts.protocol != http::RouteProtocol::Rest;
+    const bool admit_grpc_web = ct_is_grpc_web && grpc_web_route_allows;
+
+    // Pure-gRPC detection — application/grpc[+suffix] excluding the
+    // gRPC-Web prefixes. Matches the canonical gRPC classifier behaviour.
+    const bool is_grpc_by_ct = StartsWithCi(ct, "application/grpc") &&
+                                !ct_is_grpc_web;
 
     bool grpc_by_route = (route_opts.protocol == http::RouteProtocol::Grpc);
     bool grpc_by_ct_auto =
         (route_opts.protocol == http::RouteProtocol::Auto) && is_grpc_by_ct;
 
-    req.is_grpc_ = grpc_by_route || grpc_by_ct_auto;
+    req.is_grpc_ = grpc_by_route || grpc_by_ct_auto || admit_grpc_web;
+    if (admit_grpc_web) {
+        req.is_grpc_web_ = true;
+        req.is_grpc_web_text_ = ct_is_grpc_web_text;
+        req.grpc_web_suffix_ = std::move(ct_grpc_web_suffix);
+    }
     if (!req.is_grpc_) return;
 
     // Parse `:path` into service / method. Format is "/Service/Method"

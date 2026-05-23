@@ -1,6 +1,6 @@
 # gRPC Proxying
 
-Operator guide for forwarding gRPC traffic through the gateway. The gateway ships HTTP/2-native gRPC proxying with full Trailers-Only synthesis, `grpc-timeout` deadline enforcement, HTTP→gRPC status translation at every error surface, trailer-status retry with gRFC A6 pushback support, and OpenTelemetry `rpc.*` attribute + metric emission. A gRPC-Web bridge for HTTP/1.x clients is not currently supported.
+Operator guide for forwarding gRPC traffic through the gateway. The gateway ships HTTP/2-native gRPC proxying with full Trailers-Only synthesis, `grpc-timeout` deadline enforcement, HTTP→gRPC status translation at every error surface, trailer-status retry with gRFC A6 pushback support, OpenTelemetry `rpc.*` attribute + metric emission, AND a per-route gRPC-Web bridge that translates HTTP/1.1 and HTTP/2 clients carrying `application/grpc-web[-text]` to the gRPC wire format (and back) so they reach existing gRPC upstreams without a separate sidecar proxy.
 
 For the internal as-built reference see [`.claude/documents/features/GRPC_PROXYING.md`](../.claude/documents/features/GRPC_PROXYING.md); for the signed-off design see [`.claude/documents/design/GRPC_PROXYING_DESIGN.md`](../.claude/documents/design/GRPC_PROXYING_DESIGN.md).
 
@@ -199,13 +199,56 @@ Both the inbound SERVER span and per-attempt CLIENT span carry:
 - **`grpc-message` is best-effort, human-readable** — useful for logs, not for control flow. Status-code-driven retry / fallback should key off `grpc-status` only.
 - **Deadline is enforced even if the upstream does not honor `grpc-timeout`** — the gateway's own `ArmGrpcDeadline` closure will fire `DEADLINE_EXCEEDED` regardless of upstream behavior.
 
+## gRPC-Web bridge
+
+Phase 3 ships a per-route gRPC-Web ↔ gRPC serialization shim. When `proxy.grpc_web.enabled = true`, the gateway admits requests with `content-type: application/grpc-web[-text]` (with optional `+suffix` such as `+proto` / `+json`) and translates the wire bytes into the canonical gRPC HTTP/2 framing before forwarding to the upstream. On the response side, the gateway re-encodes the response into the gRPC-Web wire shape — DATA frames carry the upstream body verbatim (binary mode) or per-flush base64 (text mode) and the canonical `grpc-status` / `grpc-message` trailers are appended to the body as an in-stream "trailer frame" (`0x80 + 4-byte BE length + ASCII lowercase header lines`).
+
+### Configuration
+
+```yaml
+upstreams:
+  - name: my-grpc
+    host: my-grpc.svc
+    port: 9000
+    proxy:
+      route_prefix: "/svc.Test/"
+      protocol: "grpc"          # or "auto"; "rest" rejects the gate at boot
+      grpc_web:
+        enabled: true
+```
+
+Restart-only — the flag is baked at route registration so the H1 + H2 classifier hooks pick it up on every request.
+
+### Supported carriers + variants
+
+| Carrier | Content-Type | Wire | Notes |
+|---------|--------------|------|-------|
+| HTTP/1.1 | `application/grpc-web[-text]` | Binary or text | Bridge is the only gRPC-shaped path on H1; raw `application/grpc` over H1 stays unclassified (PROTOCOL-HTTP2 §3.2 requires HTTP/2). |
+| HTTP/2 | `application/grpc-web[-text]` | Binary or text | Bridge runs in parallel with native gRPC; classifier picks based on content-type. |
+
+`+proto` / `+json` / vendor `+x.y` suffixes are accepted and echoed back on the response content-type so the client's wire variant round-trips.
+
+### Compatibility limitations
+
+- **Symmetric request/response mode only.** The bridge derives the response wire encoding (binary vs text) from the REQUEST `content-type`. The HTTP `Accept` header is parsed for log/observability but does NOT influence the response wire mode. A client sending `content-type: application/grpc-web` + `Accept: application/grpc-web-text` will receive a BINARY response. Clients that require text-mode responses must send a text-mode request.
+- **No CORS.** Browser clients require an external CORS middleware. Without one, preflight OPTIONS requests fail and traffic blocks. Run a CORS reverse-proxy (Envoy, NGINX, dedicated middleware) in front of the gateway. The bridge will not synthesize CORS responses or intercept OPTIONS requests.
+- **No per-message compression transform.** `grpc-encoding` and `grpc-accept-encoding` headers pass through verbatim. The bridge is a wire-format shim, not a message decompressor — if the client sends `grpc-encoding: gzip` the upstream must support that algorithm.
+- **Buffered responses count the post-bridge byte size against `MAX_RESPONSE_BODY_SIZE` (64 MB).** Text-mode base64 expansion is ~4/3, plus the trailer-frame. A 50 MB upstream body that base64-expands past the cap will be served as a deterministic Trailers-Only `INTERNAL` response. Operators expecting large gRPC-Web responses should configure `request_mode: streaming` on the upstream.
+- **`grpc_web.enabled` is restart-only.** SIGHUP toggles surface the "restart required" warning via `ProxyConfig::operator==`.
+- **Trailer-frame wire format: no trailing CRLF.** The bridge emits the in-stream trailer frame as `0x80 + 4-byte big-endian length + ASCII lowercase `key: value\r\n` lines` with no trailing CRLF after the last header line. This matches the format consumed by grpc-web-js 0.x and Connect-Web. gRPC-Web client libraries that expect a trailing CRLF after the last header (a minority; no production library surveyed does this) will need a custom frame parser.
+
+### Observability
+
+The bridge is invisible to OpenTelemetry — `rpc.system.name = "grpc"` is correct regardless of wire serialization, and every Phase 1+2 attribute / metric (`rpc.method`, `rpc.response.status_code`, `rpc.grpc.status_code`, `rpc.server.call.duration`, `rpc.client.call.duration`) emits unchanged. The on-wire encoding is a transport concern; the underlying RPC system is gRPC. Dashboards do not need to distinguish bridge traffic from native gRPC.
+
+Malformed inbound (e.g. invalid base64 in text mode) maps to `RESULT_PARSE_ERROR` → `INTERNAL` on the wire, with the breaker admission released as NEUTRAL — the failure is client-traffic-shape, not upstream health.
+
 ## Current limitations
 
 | Limitation | Workaround |
 |------------|------------|
 | Trailer-status retry requires `proxy.protocol: "grpc"` or `"auto"` (not `"rest"`) | `"rest"` explicitly opts out of gRPC classification regardless of content-type. |
 | Trailer-status retry only for Trailers-Only shape (zero body bytes) | DATA-then-trailers with body forwarded cannot be retried — body was already sent to client. |
-| No gRPC-Web bridge | HTTP/1.x clients carrying `application/grpc-web` are not translated. Deploy a dedicated gRPC-Web proxy (Envoy, `grpcwebproxy`) in front of the gateway. |
 | Trailer forwarding overrides operator `forward_trailers` knob | By design — gRPC requires trailers regardless. Non-gRPC routes still respect the operator setting. |
 | `proxy.protocol` change requires restart | Live SIGHUP cannot toggle the mode for an already-registered route. The "restart required" warning fires on the affected fields. |
 

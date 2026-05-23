@@ -30,6 +30,8 @@
 #include "grpc/grpc_status.h"
 #include "grpc/grpc_synthesis.h"
 #include "grpc/grpc_timeout.h"
+#include "grpc/grpc_web_bridge.h"
+#include "upstream/grpc_web_inbound_body_stream.h"
 #include <charconv>
 #include <unordered_set>
 
@@ -391,9 +393,21 @@ ProxyTransaction::ProxyTransaction(
     grpc_deadline_ms_ = client_request.grpc_timeout_ms;
     force_te_trailers_ = client_te_trailers_ || is_grpc_;
 
+    // gRPC-Web bridge mode fields. is_grpc_web_ implies is_grpc_ was
+    // also true (the classifier flips both); the bridge itself is
+    // constructed in Start() so the consumer-side decorator can wrap
+    // body_stream_ at the same point the rest of the dispatch state
+    // is built.
+    is_grpc_web_ = client_request.is_grpc_web_;
+    is_grpc_web_text_ = client_request.is_grpc_web_text_;
+    grpc_web_suffix_ = client_request.grpc_web_suffix_;
+
     // Capture streaming body source before the request is invalidated.
     // is_streaming_request_ governs H1/H2 send-path branching; body_stream_
-    // holds the live producer for the send phase.
+    // holds the live producer for the send phase. For gRPC-Web text
+    // streaming requests, body_stream_ is wrapped via the consumer-side
+    // decode decorator in Start() — the parser still pushes raw on-wire
+    // bytes into the inner stream unchanged.
     if (client_request.body_stream) {
         is_streaming_request_ = true;
         body_stream_ = client_request.body_stream;
@@ -797,6 +811,101 @@ void ProxyTransaction::Start() {
         upstream_host_, upstream_port_, sni_hostname_,
         fwd_snap ? fwd_snap.get() : nullptr,
         &auth_ctx_);
+
+    // gRPC-Web post-HeaderRewriter inbound rewrite. Lives here rather
+    // than inside HeaderRewriter::RewriteRequest because that signature
+    // has no access to the per-request is_grpc_web_ flag and
+    // parsing content-type inside the rewriter would fire on disabled
+    // routes. The upstream sees plain gRPC (application/grpc) regardless
+    // of the gRPC-Web variant the client sent. Outbound te:trailers
+    // injection is owned by force_te_trailers_ (cached in ctor as
+    // client_te_trailers_ || is_grpc_) — the strip step here just
+    // removes any client-sent te:trailers so the codec emits exactly
+    // one. grpc-encoding is NOT stripped — it describes per-message gRPC
+    // compression and the bridge does not transform it.
+    if (is_grpc_web_) {
+        rewritten_headers_.erase("content-type");
+        rewritten_headers_["content-type"] = "application/grpc";
+        rewritten_headers_.erase("te");
+        logging::Get()->debug(
+            "gRPC-Web inbound rewrite: content-type→application/grpc, te stripped");
+    }
+
+    // gRPC-Web bridge construction. Owns per-request residue + mode for
+    // outbound translation; the streaming-inbound decorator wraps
+    // body_stream_ so the upstream codec reads decoded gRPC bytes
+    // through the wrapper while the parser still pushes raw on-wire
+    // bytes to the inner stream. Binary mode = transparent wrapper;
+    // text mode = base64 decode on Read + outbound base64 encode with
+    // 3-byte residue buffering on TranslateOutboundData.
+    //
+    // ORDERING: must run BEFORE the buffered text-decode block below so
+    // that grpc_web_bridge_ is non-null when the decode gate evaluates.
+    if (is_grpc_web_) {
+        const auto mode = is_grpc_web_text_
+            ? GRPC_NAMESPACE::GrpcWebBridge::Mode::Text
+            : GRPC_NAMESPACE::GrpcWebBridge::Mode::Binary;
+        grpc_web_bridge_ = std::make_unique<GRPC_NAMESPACE::GrpcWebBridge>(
+            mode, grpc_web_suffix_);
+        if (is_streaming_request_ && body_stream_) {
+            const auto inbound_mode = is_grpc_web_text_
+                ? GrpcWebInboundBodyStream::Mode::Text
+                : GrpcWebInboundBodyStream::Mode::Binary;
+            body_stream_ = std::make_shared<GrpcWebInboundBodyStream>(
+                body_stream_, inbound_mode);
+        }
+        logging::Get()->debug(
+            "gRPC-Web bridge constructed: mode={} suffix={} streaming={}",
+            is_grpc_web_text_ ? "text" : "binary",
+            grpc_web_suffix_, is_streaming_request_);
+    }
+
+    // Buffered + text-mode inbound: base64-decode request_body_ in
+    // place BEFORE dispatch. Streaming mode is handled by the
+    // consumer-side decorator wired above; buffered requests bypass
+    // body_stream_ and go straight to h2->SubmitRequest so the decode
+    // must happen here. Binary buffered = transparent passthrough; the
+    // bytes are already gRPC framing.
+    //
+    // The !is_streaming_request_ gate is correct for the H2 buffered
+    // path: H2 inbound gRPC-Web requests arrive with the full body in
+    // request_body_ when buffering=always (or when the client sends
+    // END_STREAM with the HEADERS frame for zero-body requests).
+    // Streaming requests go through body_stream_, not request_body_,
+    // so the GrpcWebInboundBodyStream decorator (wired above) handles
+    // them; this gate ensures the two paths don't double-decode.
+    if (is_grpc_web_ && is_grpc_web_text_ && !is_streaming_request_ &&
+        !request_body_.empty() && grpc_web_bridge_) {
+        std::string err;
+        if (!grpc_web_bridge_->DecodeBufferedTextBody(request_body_, &err)) {
+            logging::Get()->warn(
+                "gRPC-Web buffered text decode failed: reason={} body_size={}",
+                err, request_body_.size());
+            // Wire status: RESULT_PARSE_ERROR → INTERNAL via the
+            // standard mapper. LocalAbortAndDeliver synthesizes a
+            // Trailers-Only response which the FinalizeIfSnapshot wrap
+            // chain will rewrite to a gRPC-Web trailer frame. The
+            // breaker is neutral by construction because no upstream
+            // stream is opened on this short-circuit path.
+            LocalAbortAndDeliver(
+                RESULT_PARSE_ERROR,
+                GRPC_NAMESPACE::GrpcStatus::INTERNAL,
+                "gRPC-Web base64 decode failed");
+            return;
+        }
+        // Sync the outbound content-length with the post-decode body size.
+        // The H2 SubmitRequest path emits rewritten_headers_ alongside the
+        // decoded DATA bytes; without this update the stale (pre-decode)
+        // content-length causes the upstream H2 server to issue a
+        // PROTOCOL_ERROR. rewritten_headers_ keys are lowercased by
+        // HeaderRewriter. Only update when the header was actually present;
+        // when the client sent chunked encoding it is absent and the H1
+        // serializer recomputes it from body.size() already.
+        auto cl_it = rewritten_headers_.find("content-length");
+        if (cl_it != rewritten_headers_.end()) {
+            cl_it->second = std::to_string(request_body_.size());
+        }
+    }
 
     // Outbound trace context. Two regimes coexist:
     //
@@ -1591,16 +1700,31 @@ void ProxyTransaction::PumpH1StreamingBody_() {
             }
             case http::BodyStreamResult::ABORTED: {
                 const std::string& reason = body_stream_->AbortReason();
-                const int result_code =
-                    (reason == "body_size_limit_exceeded" ||
-                     reason == "content_length_overrun"  ||
-                     reason == "content_length_underrun")
-                        ? RESULT_REQUEST_BODY_LIMIT_EXCEEDED
-                        : RESULT_SEND_FAILED;
+                int result_code;
+                bool breaker_neutral = false;
+                if (reason == "body_size_limit_exceeded" ||
+                    reason == "content_length_overrun" ||
+                    reason == "content_length_underrun") {
+                    result_code = RESULT_REQUEST_BODY_LIMIT_EXCEEDED;
+                } else if (GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason(reason)) {
+                    // Client-shape decode failure on inbound gRPC-Web
+                    // text body. Wire status maps to RESULT_PARSE_ERROR
+                    // → INTERNAL; the breaker admission releases as
+                    // neutral because the upstream contributed no health
+                    // signal.
+                    result_code = RESULT_PARSE_ERROR;
+                    breaker_neutral = true;
+                } else {
+                    result_code = RESULT_SEND_FAILED;
+                }
                 logging::Get()->warn(
-                    "H1 upstream streaming body_stream aborted: reason={} code={}",
-                    reason, result_code);
+                    "H1 upstream streaming body_stream aborted: reason={} "
+                    "code={} neutral={}",
+                    reason, result_code, breaker_neutral);
                 if (uc) uc->MarkClosing();
+                if (breaker_neutral) {
+                    ReleaseBreakerAdmissionNeutral();
+                }
                 DeliverTerminalError(result_code,
                                       "streaming body aborted: " + reason);
                 return;
@@ -2489,19 +2613,48 @@ bool ProxyTransaction::OnBodyChunk(const char* data, size_t len) {
         body_bytes_seen_ = true;
     }
 
+    // gRPC-Web outbound translation. Binary mode is a memcpy passthrough;
+    // text mode applies base64 encoding with 3-byte residue buffering
+    // (residue flushed at terminal time by FlushAndBuildTrailerFrame).
+    // The buffered cap re-check below runs against TRANSFORMED bytes
+    // because text-mode expansion is ~4/3 and the trailer-frame append
+    // also adds bytes (a 50 MB upstream body that base64-expands to
+    // ~67 MB must trip the cap, not silently exceed it).
+    std::string xlated_storage;
+    const char* effective_data = data;
+    size_t effective_len = len;
+    if (is_grpc_web_ && grpc_web_bridge_ && len > 0) {
+        xlated_storage = grpc_web_bridge_->TranslateOutboundData(data, len);
+        effective_data = xlated_storage.data();
+        effective_len = xlated_storage.size();
+    }
+
     if (relay_mode_ == RelayMode::BUFFERED) {
         if (response_body_.size() >= UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE ||
-            len > UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE - response_body_.size()) {
+            effective_len > UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE - response_body_.size()) {
             poison_connection_ = true;
+            // gRPC-Web bridge expansion overrun is a client-traffic-shape
+            // failure — the upstream contributed no health signal. Neutral
+            // release BEFORE OnError so the breaker stays uninfluenced.
+            // Non-gRPC-Web overruns also stay neutral here because the
+            // upstream's payload would have fit if the operator hadn't
+            // capped at this number — the existing code likewise sets
+            // poison_connection_ + OnError, and OnError →
+            // DeliverTerminalError keeps the breaker accounting symmetric.
+            if (is_grpc_web_) {
+                ReleaseBreakerAdmissionNeutral();
+            }
             OnError(RESULT_RESPONSE_TOO_LARGE,
-                    "Upstream response body exceeds maximum buffered size");
+                    is_grpc_web_
+                        ? "gRPC-Web bridge expansion would exceed response body cap"
+                        : "Upstream response body exceeds maximum buffered size");
             return false;
         }
-        response_body_.append(data, len);
+        response_body_.append(effective_data, effective_len);
         return true;
     }
 
-    auto result = stream_sender_.SendData(data, len);
+    auto result = stream_sender_.SendData(effective_data, effective_len);
     HandleStreamSendResult(result);
     if (result == HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult::CLOSED) {
         poison_connection_ = true;
@@ -2708,6 +2861,53 @@ void ProxyTransaction::OnResponseComplete() {
     FinalizeAttemptSpan(response_head_.status_code, /*error_type=*/"");
 
     if (relay_mode_ == RelayMode::STREAMING && response_committed_) {
+        if (is_grpc_web_ && grpc_web_bridge_) {
+            // gRPC-Web streaming terminal: emit the trailer-frame as
+            // in-stream DATA (with text-mode residue flush) BEFORE the
+            // clean End({}). The empty trailer vector keeps the H1
+            // chunked terminator clean and prevents an H2 trailer
+            // HEADERS frame — the trailers travel as body bytes.
+            //
+            // Synthesize a grpc-status when the upstream omitted trailers
+            // entirely (non-gRPC upstream, misbehaving gRPC upstream).
+            // Without this, FlushAndBuildTrailerFrame emits a syntactically
+            // valid 5-byte header with an empty payload (no grpc-status),
+            // which gRPC-Web clients treat as a missing-status error.
+            if (response_trailers_.empty()) {
+                const int synthesized_status =
+                    GRPC_NAMESPACE::MapHttpToGrpcStatus(
+                        response_head_.status_code);
+                response_trailers_ = {
+                    {"grpc-status", std::to_string(synthesized_status)},
+                    {"grpc-message",
+                     std::string(GRPC_NAMESPACE::GrpcStatusName(
+                         synthesized_status))},
+                };
+                if (obs_snapshot_) {
+                    obs_snapshot_->set_grpc_response_status(synthesized_status);
+                }
+                logging::Get()->debug(
+                    "gRPC-Web bridge synthesized missing grpc-status: {} "
+                    "from HTTP status: {} (upstream omitted trailers)",
+                    synthesized_status, response_head_.status_code);
+            }
+            std::string trailer_bytes =
+                grpc_web_bridge_->FlushAndBuildTrailerFrame(response_trailers_);
+            if (!trailer_bytes.empty()) {
+                // If the client already disconnected, skip End and abort.
+                using SR = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender;
+                const auto send_rv = stream_sender_.SendData(
+                    trailer_bytes.data(), trailer_bytes.size());
+                if (send_rv == SR::SendResult::CLOSED) {
+                    stream_sender_.Abort(SR::AbortReason::CLIENT_DISCONNECT);
+                    complete_cb_invoked_.store(true, std::memory_order_release);
+                    complete_cb_ = nullptr;
+                    Cleanup();
+                    return;
+                }
+            }
+            response_trailers_.clear();
+        }
         auto result = stream_sender_.End(response_trailers_);
         if (result == HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult::CLOSED) {
             stream_sender_.Abort(
@@ -2838,9 +3038,21 @@ ProxyTransaction::MakeDeferredErrorCallback() {
     // SubmitStreamingRequest, which runs on the OnCheckoutReady strong-self
     // capture's call stack. shared_from_this() cannot throw here.
     auto self = shared_from_this();
-    return [self](int code, const std::string& msg) {
+    return [self](int code, const std::string& msg, bool breaker_neutral) {
         // OnError's `cancelled_ || IsKilledForShutdown` guard makes a
         // client-abort-after-EnQueue harmless.
+        //
+        // breaker_neutral=true (e.g. gRPC-Web base64 decode failure)
+        // routes the breaker admission to neutral release BEFORE the
+        // terminal OnError fires. Without this the inbound bridge's
+        // client-shape failure would falsely count as an upstream
+        // health signal (RESULT_PARSE_ERROR folds into
+        // FailureKind::UPSTREAM_DISCONNECT in ReportBreakerOutcome).
+        // ReleaseBreakerAdmissionNeutral is idempotent + private; the
+        // captured `self` calls it on the txn itself.
+        if (breaker_neutral) {
+            self->ReleaseBreakerAdmissionNeutral();
+        }
         self->OnError(code, msg);
     };
 }
@@ -3000,6 +3212,19 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
     // the stopping dispatcher. Defense-in-depth at the boundary
     // covers every caller path uniformly.
     if (cancelled_ || IsKilledForShutdown()) return false;
+
+    // gRPC-Web bridge decode failure is terminal. The inbound bytes
+    // are corrupted (or truncated mid-stream) — replay would
+    // deterministically re-fail and waste an upstream attempt. Gate
+    // BEFORE the policy / budget checks below so the denial is
+    // visible regardless of operator retry settings.
+    if (body_stream_ && body_stream_->Aborted() &&
+        GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason(
+            body_stream_->AbortReason())) {
+        logging::Get()->debug(
+            "MaybeRetry denied: gRPC-Web inbound decode failure is terminal");
+        return false;
+    }
 
     // gRFC A6 "do not retry" pushback from the upstream's
     // grpc-retry-pushback-ms trailer. Sentinel-encoded by
@@ -3928,6 +4153,11 @@ void ProxyTransaction::ResetForRetryAttempt() {
     response_head_ = {};
     response_body_.clear();
     response_trailers_.clear();
+    // Clear the text-mode outbound residue so a retried attempt does not
+    // prepend stale base64 residue from the prior attempt onto fresh
+    // upstream body bytes. mode_ and client_suffix_ are request-invariants
+    // and must NOT be touched here.
+    if (grpc_web_bridge_) grpc_web_bridge_->Reset();
     paused_parse_bytes_.clear();
     InvalidateStreamTimers();
     sse_stream_ = false;
@@ -4095,17 +4325,95 @@ void ProxyTransaction::BeginRetryAttemptFromHeld5xx() {
 }
 
 HttpResponse ProxyTransaction::BuildClientResponse() {
+    // gRPC-Web buffered terminal: encode the trailer-frame (text-mode
+    // flushes outbound base64 residue first), then append to
+    // response_body_ so the H1/H2 codec emits a single contiguous body
+    // with NO separate H2 trailer HEADERS frame (response_trailers_
+    // is cleared so the HTTP-trailer attach loop below is a no-op).
+    // Re-check MAX_RESPONSE_BODY_SIZE on the post-bridge byte count AND
+    // write obs_snapshot grpc-status BEFORE returning the fallback
+    // MakeGrpcWebErrorResponse — the canonical wrapper
+    // (DeliverTerminalError) is not in this path.
+    if (is_grpc_web_ && grpc_web_bridge_) {
+        // Synthesize a grpc-status when the upstream omitted trailers
+        // entirely (non-gRPC upstream, misbehaving gRPC upstream).
+        // Without this, FlushAndBuildTrailerFrame emits a syntactically
+        // valid 5-byte header with an empty payload (no grpc-status),
+        // which gRPC-Web clients treat as a missing-status error.
+        if (response_trailers_.empty()) {
+            const int synthesized_status =
+                GRPC_NAMESPACE::MapHttpToGrpcStatus(response_head_.status_code);
+            response_trailers_ = {
+                {"grpc-status", std::to_string(synthesized_status)},
+                {"grpc-message",
+                 std::string(GRPC_NAMESPACE::GrpcStatusName(
+                     synthesized_status))},
+            };
+            if (obs_snapshot_) {
+                obs_snapshot_->set_grpc_response_status(synthesized_status);
+            }
+            logging::Get()->debug(
+                "gRPC-Web bridge synthesized missing grpc-status: {} "
+                "from HTTP status: {} (upstream omitted trailers)",
+                synthesized_status, response_head_.status_code);
+        }
+        std::string trailer_bytes =
+            grpc_web_bridge_->FlushAndBuildTrailerFrame(response_trailers_);
+        if (trailer_bytes.size() > UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE ||
+            response_body_.size() >
+                UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE - trailer_bytes.size()) {
+            constexpr int grpc_status = GRPC_NAMESPACE::GrpcStatus::INTERNAL;
+            // CALLER OBLIGATION per MakeGrpcErrorResponse / MakeGrpcWebErrorResponse
+            // contract (proxy_transaction.h:255): write the snapshot
+            // grpc-status BEFORE delivery so observability finalize
+            // captures the synthesized terminal. Without this, wire
+            // ships INTERNAL while SERVER observability reports __missing__.
+            if (obs_snapshot_) {
+                obs_snapshot_->set_grpc_response_status(grpc_status);
+            }
+            ReleaseBreakerAdmissionNeutral();
+            logging::Get()->warn(
+                "gRPC-Web buffered cap-overrun on terminal trailer-frame "
+                "append: body={}b trailer-frame={}b cap={}b",
+                response_body_.size(), trailer_bytes.size(),
+                UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE);
+            HttpRequest synthetic_req;
+            synthetic_req.is_grpc_web_ = true;
+            synthetic_req.is_grpc_web_text_ = is_grpc_web_text_;
+            synthetic_req.grpc_web_suffix_ = grpc_web_suffix_;
+            synthetic_req.is_grpc_ = true;  // gRPC route: sets is_grpc_ for
+                                             // MaybeSynthesizeGrpcRejectFromHttpStatus
+            return GRPC_NAMESPACE::MakeGrpcWebErrorResponse(
+                synthetic_req, grpc_status,
+                "buffered gRPC-Web response exceeds cap after trailer-frame");
+        }
+        response_body_.append(trailer_bytes);
+        response_trailers_.clear();
+    }
     HttpResponse response = BuildResponseFromHead(response_head_, true, &response_body_);
+    // gRPC-Web rewrite content-type + drop preserved CL. Codec computes
+    // a fresh CL from the post-bridge body size.
+    if (is_grpc_web_) {
+        response.RemoveHeader("Content-Type");  // case-insensitive
+        response.AppendHeader(
+            "Content-Type",
+            GRPC_NAMESPACE::ComputeClientFacingContentType(
+                is_grpc_web_text_, grpc_web_suffix_));
+        response.ClearPreservedContentLength();
+        response.MarkGrpcWebRewritten();
+    }
     // Attach upstream trailers to the buffered response. The H2 wire
     // emitter (Http2Session::SubmitResponse) consumes GetTrailers() and
-    // emits a separate trailer HEADERS frame with END_STREAM. 
+    // emits a separate trailer HEADERS frame with END_STREAM.
     // For gRPC routes this carries the canonical `grpc-status` + `grpc-message`
     // pair that the client needs to interpret the response — without
     // it the client sees a stream that closed without status. The H1
     // serialize path ignores GetTrailers() (H1 trailers flow through a
     // different chunked-encoding path); gRPC over H1 is rejected by
     // the classifier so the H1 buffered path is non-gRPC traffic where
-    // dropping trailers is the documented H1 behavior anyway.
+    // dropping trailers is the documented H1 behavior anyway. The
+    // gRPC-Web fork above clears response_trailers_, so this loop is
+    // a no-op on the bridge path.
     for (const auto& [k, v] : response_trailers_) {
         response.Trailer(k, v);
     }
@@ -4152,6 +4460,24 @@ HttpResponse ProxyTransaction::BuildStreamingHeadersResponse() const {
         if (filtered_trailer) {
             response.AppendHeader("Trailer", *filtered_trailer);
         }
+    }
+    // gRPC-Web streaming: rewrite content-type to mirror the client's
+    // wire variant + strip any preserved Content-Length so the codec
+    // sends chunked / no-CL (the bridge rewrites the body byte count).
+    // Also remove any Trailer header that may have been added for the
+    // H1.1 forward_trailers path above: the gRPC-Web bridge emits
+    // trailers as in-stream body bytes rather than HTTP/1.1 chunked
+    // trailers, so advertising a Trailer promise would cause strict H1.1
+    // clients to stall waiting for chunked-extension trailers that never
+    // arrive.
+    if (is_grpc_web_) {
+        response.RemoveHeader("Trailer");
+        response.RemoveHeader("Content-Type");  // case-insensitive
+        response.AppendHeader(
+            "Content-Type",
+            GRPC_NAMESPACE::ComputeClientFacingContentType(
+                is_grpc_web_text_, grpc_web_suffix_));
+        response.ClearPreservedContentLength();
     }
     return response;
 }
@@ -5145,6 +5471,33 @@ void ProxyTransaction::EmitGrpcTrailersOrAbort(int grpc_status,
                                                 const std::string& grpc_message) {
     using SendResult = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult;
     using AbortReason = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::AbortReason;
+    if (is_grpc_web_ && grpc_web_bridge_) {
+        // gRPC-Web post-commit terminal: emit trailer-frame as in-stream
+        // DATA, then clean End({}) — the bridge OWNS the End call here
+        // because DeliverTerminalError's post-commit branch calls
+        // Cleanup immediately after this returns, so OnResponseComplete
+        // never fires to deliver the trailers.
+        std::vector<std::pair<std::string, std::string>> trailers = {
+            {"grpc-status",  std::to_string(grpc_status)},
+            {"grpc-message", GRPC_NAMESPACE::PercentEncodeGrpcMessage(grpc_message)},
+        };
+        std::string frame_bytes =
+            grpc_web_bridge_->FlushAndBuildTrailerFrame(trailers);
+        if (!frame_bytes.empty()) {
+            // If the client already disconnected, skip End and abort.
+            const auto send_rv =
+                stream_sender_.SendData(frame_bytes.data(), frame_bytes.size());
+            if (send_rv == SendResult::CLOSED) {
+                stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);
+                return;
+            }
+        }
+        const auto rv = stream_sender_.End({});
+        if (rv == SendResult::CLOSED) {
+            stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);
+        }
+        return;
+    }
     const auto rv = stream_sender_.End({
         {"grpc-status",  std::to_string(grpc_status)},
         {"grpc-message", GRPC_NAMESPACE::PercentEncodeGrpcMessage(grpc_message)},

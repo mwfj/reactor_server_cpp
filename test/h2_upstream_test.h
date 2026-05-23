@@ -2899,6 +2899,7 @@ struct DeferredCallbackProbeSink :
     int onerror_calls = 0;
     int last_code = 0;
     std::string last_msg;
+    bool last_breaker_neutral = false;
 
     bool OnHeaders(const UPSTREAM_CALLBACKS_NAMESPACE::UpstreamResponseHead&) override { return true; }
     bool OnBodyChunk(const char*, size_t) override { return true; }
@@ -2911,10 +2912,11 @@ struct DeferredCallbackProbeSink :
     }
     UPSTREAM_CALLBACKS_NAMESPACE::H2StreamingAbortCallback MakeDeferredErrorCallback() override {
         ++factory_calls;
-        return [this](int code, const std::string& msg) {
+        return [this](int code, const std::string& msg, bool neutral) {
             ++deferred_fired;
             last_code = code;
             last_msg = msg;
+            last_breaker_neutral = neutral;
         };
     }
 };

@@ -62,6 +62,13 @@ struct UpstreamH2Stream {
     bool streaming_abort_pending = false;
     int streaming_abort_code = 0;
     std::string streaming_abort_message;
+    // Set by the streaming data-source ABORTED branch when the inbound
+    // bridge (e.g. gRPC-Web base64 decoder) emitted a reason matching
+    // GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason. Routed
+    // through the deferred-cb's third arg so the txn-side closure can
+    // call ReleaseBreakerAdmissionNeutral before OnError — the failure
+    // is gateway-traffic-shape, not upstream health. Default false.
+    bool streaming_abort_breaker_neutral = false;
 
     // Per-stream txn keepalive + deferred terminal-error callback.
     // Constructed at SubmitStreamingRequest time (while the OnCheckoutReady

@@ -2,6 +2,7 @@
 #include "http2/http2_connection_handler.h"
 #include "grpc/grpc_status.h"
 #include "grpc/grpc_synthesis.h"
+#include "grpc/grpc_web_bridge.h"
 #include "http/http_response.h"
 #include "http/http_server.h"  // HttpServer::FinalizeIfSnapshot
 #include "http/http_status.h"
@@ -2102,8 +2103,11 @@ void Http2Session::DispatchStreamRequestStreaming(
     // gRPC final-emission wrap MUST precede FinalizeIfSnapshot — the
     // finalize CAS locks the snapshot's status, and a later synthesis
     // write would land on an already-finalized snapshot. No-op on
-    // success / non-gRPC paths.
+    // success / non-gRPC paths. gRPC-Web wrap converts a Trailers-Only
+    // response into the gRPC-Web in-stream trailer-frame body when
+    // is_grpc_web_; idempotent on non-bridge requests.
     GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
+    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, response);
     if (handler_threw) {
         HttpServer::FinalizeIfSnapshot(req, response, "handler_threw");
     }
@@ -2238,8 +2242,11 @@ void Http2Session::DispatchStreamRequest(Http2Stream* stream, int32_t stream_id)
     // gRPC final-emission wrap MUST run BEFORE FinalizeIfSnapshot — see
     // DispatchStreamRequestStreaming for the snapshot-ordering rationale.
     // The wrap writes grpc_response_status_ to the snapshot; reading
-    // happens at finalize time, so any reorder loses the status.
+    // happens at finalize time, so any reorder loses the status. The
+    // gRPC-Web rewrite converts Trailers-Only into the in-stream
+    // trailer-frame body for gRPC-Web requests; idempotent otherwise.
     GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, response);
+    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, response);
     // Mirror H1: a sync handler exception bypasses FinalizeIfSnapshot
     // in the normal return paths, so the snapshot stays registered.
     if (handler_threw) {

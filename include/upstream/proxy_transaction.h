@@ -14,6 +14,7 @@
 #include "http/http_callbacks.h"
 #include "http/http_response.h"
 #include "http/body_stream.h"
+#include "grpc/grpc_web_bridge.h"  // GRPC_NAMESPACE::GrpcWebBridge for unique_ptr
 #include "observability/observability_snapshot.h"  // UpstreamTransactionLink
 #include "observability/trace_context.h"            // AttemptTraceContext / RequestTraceContext
 // <string>, <map>, <unordered_map>, <memory>, <functional>, <chrono>, <optional> provided by common.h
@@ -950,6 +951,17 @@ private:
     //   - grpc-timeout deadline arming,
     //   - LocalAbortAndDeliver synthesis paths.
     bool is_grpc_ = false;
+
+    // gRPC-Web bridge mode. Captured at construction from
+    // client_request.is_grpc_web_ / is_grpc_web_text_ / grpc_web_suffix_.
+    // The bridge is purely a wire-format shim — is_grpc_ is also true
+    // on these requests so every gRPC surface keeps applying.
+    // grpc_web_bridge_ holds the per-request residue buffer + mode for
+    // outbound translation; constructed in Start() iff is_grpc_web_.
+    bool is_grpc_web_ = false;
+    bool is_grpc_web_text_ = false;
+    std::string grpc_web_suffix_;
+    std::unique_ptr<GRPC_NAMESPACE::GrpcWebBridge> grpc_web_bridge_;
 
     // Effective per-request deadline budget in milliseconds. Computed in
     // Start() as min(client grpc-timeout, route response_timeout_ms);

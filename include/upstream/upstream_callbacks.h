@@ -21,8 +21,18 @@ namespace UPSTREAM_CALLBACKS_NAMESPACE {
     // ProxyTransaction alive for the entire H2 stream lifetime so the
     // raw `sink` pointer cannot dangle, (b) deferred terminal-error
     // callable consumed by OnStreamClose's streaming-abort branch.
-    // Args: (result_code, message).
+    //
+    // breaker_neutral distinguishes upstream-health-affecting failures
+    // (false — e.g. RESULT_SEND_FAILED on a torn pipe) from gateway-
+    // traffic-shape failures (true — e.g. gRPC-Web base64 decode
+    // failure where the upstream contributed no health signal). When
+    // breaker_neutral=true the txn-side closure calls
+    // ReleaseBreakerAdmissionNeutral BEFORE OnError so the failure
+    // does not feed the breaker. Legacy callers default the bool to
+    // false.
+    //
+    // Args: (result_code, message, breaker_neutral).
     using H2StreamingAbortCallback =
-        std::function<void(int, const std::string&)>;
+        std::function<void(int, const std::string&, bool)>;
 
 } // namespace UPSTREAM_CALLBACKS_NAMESPACE
