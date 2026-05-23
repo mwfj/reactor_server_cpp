@@ -25,14 +25,21 @@ bool IsValidStandardBase64Char(unsigned char c) {
 bool ValidateStandardBase64Strict(const char* p, size_t size) {
     if ((size % 4) != 0) return false;
     size_t pad_count = 0;
+    bool seen_padding = false;
     for (size_t i = 0; i < size; ++i) {
         const unsigned char c = static_cast<unsigned char>(p[i]);
         if (!IsValidStandardBase64Char(c)) return false;
         if (c == '=') {
             ++pad_count;
+            seen_padding = true;
             // Padding only legal in the last two positions of the final
             // 4-byte group.
             if (i < size - 2) return false;
+        } else if (seen_padding) {
+            // Once padding has started, every subsequent byte must also
+            // be '='. A non-padding byte after '=' is malformed
+            // (e.g., "AA=A").
+            return false;
         }
     }
     return pad_count <= 2;

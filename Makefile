@@ -542,11 +542,11 @@ test_grpc_obs: $(TARGET)
 	./$(TARGET) grpc_obs
 
 test_grpc_web: $(TARGET)
-	@echo "Running gRPC-Web bridge tests (Phase 3)..."
+	@echo "Running gRPC-Web bridge tests..."
 	./$(TARGET) grpc_web
 
 test_grpc_web_edge: $(TARGET)
-	@echo "Running gRPC-Web edge/race/memory/perf tests (Phase 3)..."
+	@echo "Running gRPC-Web edge/race/memory/perf tests..."
 	./$(TARGET) grpc_web_edge
 
 # Thread-Sanitizer build for dual-stack stop/reload/destruction race tests.

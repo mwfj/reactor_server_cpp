@@ -15,12 +15,10 @@
 #include <iostream>
 #include <string>
 
-// Phase 3 gRPC-Web bridge tests. Task A1 ships scaffolding only — these
-// tests exercise the per-request fields, HttpResponse helpers, base64
-// DecodeStandard, and the no-op stubs that the dispatch-lambda-top
-// reject site + FinalizeIfSnapshot already call. Bridge translation
-// behaviour lands in later tasks (A2–A6) and the assertions here grow
-// as those tasks ship.
+// gRPC-Web bridge tests covering per-request fields, HttpResponse helpers,
+// base64 DecodeStandard, the dispatch-lambda-top reject site, FinalizeIfSnapshot
+// call sites, and bridge translation behaviour (classifier, wrap stubs, inbound
+// body stream, content-type output).
 namespace GrpcWebTests {
 
 // ===== HttpRequest gRPC-Web field defaults + Reset =====
@@ -177,7 +175,7 @@ inline void TestBase64_DecodeStandard_RejectsMisplacedPadding() {
         "");
 }
 
-// ===== Phase 3 wrap stubs (A1 ships no-ops; later tasks fill behaviour) =====
+// ===== Wrap stubs: RewriteTrailersOnlyForGrpcWeb =====
 
 inline void TestRewriteTrailersOnlyForGrpcWeb_NonGrpcWeb_NoOp() {
     HttpRequest req;  // is_grpc_web_ false by default
@@ -297,7 +295,7 @@ inline void TestIsGrpcWebMediaType_PlusSuffixWithParam() {
         "suffix=" + suffix);
 }
 
-// ===== ClassifyRequest (H2) — Phase 3 route gate admits gRPC-Web =====
+// ===== ClassifyRequest (H2) — route gate admits gRPC-Web =====
 
 inline void TestClassifyRequest_H2_BridgeEnabled_AdmitsGrpcWebBinary() {
     HttpRequest req;
@@ -461,8 +459,8 @@ inline void TestMaybeClassifyGrpcWebOnH1_NonPostRejected() {
 // ===== A3 — bridge class + trailer-frame encoding =====
 
 inline void TestBuildTrailerFrame_SingleStatusByteExact() {
-    // Per Rev 4 R1-4 byte math: "grpc-status: 0" is 14 bytes (no
-    // trailing CRLF). Frame = 0x80 0x00 0x00 0x00 0x0E + payload.
+    // "grpc-status: 0" is 14 bytes (no trailing CRLF).
+    // Frame = 0x80 0x00 0x00 0x00 0x0E + payload.
     std::vector<std::pair<std::string, std::string>> trailers = {
         {"grpc-status", "0"}};
     std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
@@ -764,7 +762,7 @@ inline void TestRewrite_AlreadyRewritten_NoOp() {
 
 // ===== MakeGrpcWebErrorResponse =====
 
-// ===== A4a — GrpcWebInboundBodyStream decorator (Rev 4 F3 Read matrix) =====
+// ===== GrpcWebInboundBodyStream decorator — Read matrix =====
 
 namespace detail {
 // Build a fresh inner ChunkQueueBodyStream for decorator tests. The
@@ -1078,8 +1076,88 @@ inline void TestWrapperBytesQueued_TextResidueReportsNonzero() {
         "BytesQueued=" + std::to_string(queued));
 }
 
+// ===== B1 regression: ValidateStandardBase64Strict padding rules =====
+
+inline void TestBase64_DecodeStandard_RejectsInterleavedPadding() {
+    // "AA=A" — padding byte followed by non-padding is malformed (RFC 4648).
+    // The seen_padding flag must fire and reject this before BIO_read.
+    std::string out;
+    TestFramework::RecordTest(
+        "base64::DecodeStandard rejects 'AA=A' (interleaved padding)",
+        !UTIL_NAMESPACE::DecodeStandard(std::string("AA=A"), &out),
+        "");
+}
+
+inline void TestBase64_DecodeStandard_RejectsDoublePaddingWithNonPadInBetween() {
+    // "A=B=" — second block has a non-padding byte after the first '='.
+    // Padding must be a contiguous suffix of the final 4-byte group.
+    std::string out;
+    TestFramework::RecordTest(
+        "base64::DecodeStandard rejects 'A=B=' (non-pad byte after first '=')",
+        !UTIL_NAMESPACE::DecodeStandard(std::string("A=B="), &out),
+        "");
+}
+
+// ===== B2 regression: IsGrpcWebMediaType suffix validation =====
+
+inline void TestIsGrpcWebMediaType_RejectsBarePlusBinary() {
+    // "application/grpc-web+" — bare '+' with no suffix body must be rejected.
+    bool is_text = false; std::string suffix;
+    bool ok = GRPC_NAMESPACE::IsGrpcWebMediaType(
+        "application/grpc-web+", &is_text, &suffix);
+    TestFramework::RecordTest(
+        "IsGrpcWebMediaType rejects application/grpc-web+ (bare '+', no suffix)",
+        !ok, "");
+}
+
+inline void TestIsGrpcWebMediaType_RejectsBarePlusText() {
+    // "application/grpc-web-text+" — bare '+' on the text variant.
+    bool is_text = false; std::string suffix;
+    bool ok = GRPC_NAMESPACE::IsGrpcWebMediaType(
+        "application/grpc-web-text+", &is_text, &suffix);
+    TestFramework::RecordTest(
+        "IsGrpcWebMediaType rejects application/grpc-web-text+ (bare '+', no suffix)",
+        !ok, "");
+}
+
+inline void TestIsGrpcWebMediaType_RejectsSuffixWithSlash() {
+    // '/' is not an RFC 6838 restricted-name-char.
+    bool is_text = false; std::string suffix;
+    bool ok = GRPC_NAMESPACE::IsGrpcWebMediaType(
+        "application/grpc-web+a/b", &is_text, &suffix);
+    TestFramework::RecordTest(
+        "IsGrpcWebMediaType rejects suffix containing '/' (not RFC-6838 restricted-name-char)",
+        !ok, "");
+}
+
+inline void TestIsGrpcWebMediaType_RejectsSuffixWithAt() {
+    // '@' is not a valid suffix character.
+    bool is_text = false; std::string suffix;
+    bool ok = GRPC_NAMESPACE::IsGrpcWebMediaType(
+        "application/grpc-web+proto@v2", &is_text, &suffix);
+    TestFramework::RecordTest(
+        "IsGrpcWebMediaType rejects suffix containing '@'",
+        !ok, "");
+}
+
+inline void TestIsGrpcWebMediaType_AcceptsValidSuffixTokens() {
+    // "+proto", "+json", and a rich-token "+a-b_c.d" must all pass.
+    bool is_text = false; std::string suffix;
+    bool ok1 = GRPC_NAMESPACE::IsGrpcWebMediaType(
+        "application/grpc-web+proto", &is_text, &suffix);
+    suffix.clear();
+    bool ok2 = GRPC_NAMESPACE::IsGrpcWebMediaType(
+        "application/grpc-web+json", &is_text, &suffix);
+    suffix.clear();
+    bool ok3 = GRPC_NAMESPACE::IsGrpcWebMediaType(
+        "application/grpc-web+a-b_c.d", &is_text, &suffix);
+    TestFramework::RecordTest(
+        "IsGrpcWebMediaType accepts valid RFC-6838 suffix tokens (+proto, +json, +a-b_c.d)",
+        ok1 && ok2 && ok3, "");
+}
+
 inline void RunAllTests() {
-    std::cout << "\n========== gRPC-Web suite (Phase 3) ==========\n";
+    std::cout << "\n========== gRPC-Web suite ==========\n";
     // A1 scaffolding
     TestHttpRequest_GrpcWebFields_DefaultFalse();
     TestHttpRequest_Reset_ClearsGrpcWebFields();
@@ -1094,6 +1172,9 @@ inline void RunAllTests() {
     TestBase64_DecodeStandard_RejectsNonMultipleOf4();
     TestBase64_DecodeStandard_RejectsInvalidChar();
     TestBase64_DecodeStandard_RejectsMisplacedPadding();
+    // B1 regression: padding interleaving
+    TestBase64_DecodeStandard_RejectsInterleavedPadding();
+    TestBase64_DecodeStandard_RejectsDoublePaddingWithNonPadInBetween();
     TestRewriteTrailersOnlyForGrpcWeb_NonGrpcWeb_NoOp();
     // A2 — strict media-type parser
     TestIsGrpcWebMediaType_BareBinary();
@@ -1107,6 +1188,12 @@ inline void RunAllTests() {
     TestIsGrpcWebMediaType_RejectsPlainGrpc();
     TestIsGrpcWebMediaType_RejectsEmpty();
     TestIsGrpcWebMediaType_PlusSuffixWithParam();
+    // B2 regression: bare '+' and invalid suffix chars rejected
+    TestIsGrpcWebMediaType_RejectsBarePlusBinary();
+    TestIsGrpcWebMediaType_RejectsBarePlusText();
+    TestIsGrpcWebMediaType_RejectsSuffixWithSlash();
+    TestIsGrpcWebMediaType_RejectsSuffixWithAt();
+    TestIsGrpcWebMediaType_AcceptsValidSuffixTokens();
     // A2 — H2 classifier extension
     TestClassifyRequest_H2_BridgeEnabled_AdmitsGrpcWebBinary();
     TestClassifyRequest_H2_BridgeEnabled_AdmitsGrpcWebText();

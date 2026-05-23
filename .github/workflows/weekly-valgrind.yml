@@ -56,6 +56,11 @@ jobs:
             CFLAGS_EXTRA="-O1 -g -fno-omit-frame-pointer" \
             NGHTTP2_CFLAGS_EXTRA="-O1 -g -fno-omit-frame-pointer"
       - name: Valgrind sweep (memory-safety subset)
+        env:
+          # Signal the test binary to skip wall-clock perf assertions
+          # (GWE22–GWE24) that fail under valgrind's 10-50× slowdown.
+          # IsSanitizerOrValgrindBuild() in grpc_web_edge_test.h reads this.
+          VALGRIND_TEST: "1"
         run: |
           set -e
           # Suites chosen for memory-safety signal-per-minute. Excluded:
@@ -105,7 +110,8 @@ jobs:
             grpc \
             grpc_proxy \
             grpc_obs \
-            grpc_web ; do
+            grpc_web \
+            grpc_web_edge ; do
             echo "::group::valgrind test_runner $suite"
             valgrind \
               --error-exitcode=1 \

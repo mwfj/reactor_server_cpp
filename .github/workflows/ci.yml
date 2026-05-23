@@ -318,15 +318,14 @@ jobs:
         # bound; retry timing and trailer-frame delivery are sensitive to
         # kqueue vs epoll EOF coalescing and scheduler ordering.
         run: ./test_runner grpc_obs
-      - name: Test - grpc_web (gRPC-Web bridge — Phase 3)
+      - name: Test - grpc_web (gRPC-Web bridge)
         # Boots a real HttpServer; the gRPC-Web integration test (GW1)
-        # exercises the H2 async-handler complete callback + Phase 2/3
-        # wrap rollout and the in-stream trailer-frame wire shape via
-        # live HPACK / nghttp2 framing. Socket-bound — admission
-        # classifier + Phase 3 rewriter interact with the H2 dispatch
-        # state machine.
+        # exercises the H2 async-handler complete callback, the wrap
+        # rollout, and the in-stream trailer-frame wire shape via live
+        # HPACK / nghttp2 framing. Socket-bound — admission classifier
+        # and rewriter interact with the H2 dispatch state machine.
         run: ./test_runner grpc_web
-      - name: Test - grpc_web_edge (gRPC-Web edge/race/memory/perf — Phase 3)
+      - name: Test - grpc_web_edge (gRPC-Web edge/race/memory/perf)
         # Boots real HttpServer instances for integration edge cases (GWE11-GWE18).
         # Tests binary/text Trailers-Only rewrite, +proto suffix propagation,
         # 64 KB pass-through, concurrent requests (4×10, 4×8), server stop

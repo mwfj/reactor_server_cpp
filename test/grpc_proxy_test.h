@@ -321,12 +321,11 @@ void TestG3_NonPostGrpcSentinelInvalidArgument() {
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // GW1: H2 gRPC-Web — 404 on a gRPC-Web-enabled route synthesizes a
-//      Trailers-Only response (Phase 1 wrap), which the Phase 3 wrap
-//      (RewriteTrailersOnlyForGrpcWeb) converts into the in-stream
-//      trailer-frame wire shape. End-to-end coverage for A2 (classifier),
-//      A6 (callsite wrap rollout), and A3 (RewriteTrailersOnlyForGrpcWeb).
-//      The client sees :status 200 + content-type application/grpc-web +
-//      body == trailer-frame bytes; NO separate H2 trailer HEADERS frame.
+//      Trailers-Only response (MaybeSynthesizeGrpcRejectFromHttpStatus),
+//      which RewriteTrailersOnlyForGrpcWeb converts into the in-stream
+//      trailer-frame wire shape. The client sees :status 200 +
+//      content-type application/grpc-web + body == trailer-frame bytes;
+//      NO separate H2 trailer HEADERS frame.
 // ---------------------------------------------------------------------------
 void TestGW1_TrailersOnlyRewriteOnGrpcWebRoute() {
     std::cout << "\n[TEST] GW1: gRPC-Web — Trailers-Only rewrite to in-stream trailer-frame..."
@@ -335,10 +334,10 @@ void TestGW1_TrailersOnlyRewriteOnGrpcWebRoute() {
         HttpServer server(MakeGrpcProxyTestConfig());
 
         // Handler explicitly emits a Trailers-Only response carrying
-        // grpc-status. The Phase 3 wrap converts it into the in-stream
-        // trailer-frame wire shape — proving the bridge fires on a
-        // gRPC-Web-classified request without depending on the Phase 2
-        // synthesis path.
+        // grpc-status. RewriteTrailersOnlyForGrpcWeb converts it into
+        // the in-stream trailer-frame wire shape — proving the bridge
+        // fires on a gRPC-Web-classified request independently of the
+        // MaybeSynthesizeGrpcRejectFromHttpStatus path.
         http::RouteOptions opts;
         opts.protocol = http::RouteProtocol::Grpc;
         opts.grpc_web_enabled = true;
@@ -376,8 +375,8 @@ void TestGW1_TrailersOnlyRewriteOnGrpcWebRoute() {
                 pass = false;
                 err += "status=" + std::to_string(resp.status) + "; ";
             }
-            // The Phase 3 wrap encodes the handler-emitted Trailers-Only
-            // pair as the in-stream trailer-frame body.
+            // RewriteTrailersOnlyForGrpcWeb encodes the handler-emitted
+            // Trailers-Only pair as the in-stream trailer-frame body.
             const std::string expected_body =
                 GRPC_NAMESPACE::BuildTrailerFrame(
                     {{"grpc-status",  "0"},

@@ -1852,8 +1852,8 @@ ssize_t UpstreamH2Connection::StreamingDataSourceReadCallback(
             } else if (GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason(reason)) {
                 // Client-shape decode failure (malformed base64 in
                 // gRPC-Web text mode). Wire-side maps to RESULT_PARSE_ERROR
-                // → INTERNAL via MapProxyResultToGrpcStatus (Rev 1 user
-                // decision: no new RESULT_* codes). Breaker-side is
+                // → INTERNAL via MapProxyResultToGrpcStatus (no dedicated
+                // RESULT_* code for bridge decode failures). Breaker-side is
                 // gateway-traffic-shape, NOT upstream health, so the
                 // txn-side closure releases the admission as neutral.
                 result_code = ProxyTransaction::RESULT_PARSE_ERROR;

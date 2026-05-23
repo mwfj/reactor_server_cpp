@@ -2455,6 +2455,27 @@ bool ProxyTransaction::OnHeaders(
     // local AND the request-scoped snapshot.
     if (is_grpc_) {
         CaptureGrpcStatusFromKv(head.headers);
+        // gRPC-Web Trailers-Only: when grpc-status arrives in the HEADERS
+        // frame (END_STREAM on HEADERS, no OnTrailers call), copy the
+        // trailer-class fields into response_trailers_ so the bridge's
+        // terminal serialization sees them. Without this, response_trailers_
+        // stays empty and the bridge synthesizes from HTTP status → wrong
+        // status on error responses. Only gRPC-Web needs this; native H2
+        // gRPC clients read the response HEADERS frame directly.
+        if (is_grpc_web_) {
+            static constexpr std::string_view kGrpcTrailerKeys[] = {
+                "grpc-status", "grpc-message", "grpc-status-details-bin",
+            };
+            for (const auto& [k, v] : head.headers) {
+                std::string lk = LowerCopy(k);
+                for (const auto& trailer_key : kGrpcTrailerKeys) {
+                    if (lk == trailer_key) {
+                        response_trailers_.emplace_back(k, v);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     // Trailer-status retry hook on the actual Trailers-Only dispatch
@@ -2720,16 +2741,21 @@ void ProxyTransaction::OnTrailers(
     // protocol mandates trailer-bound status. Honor the knob on non-gRPC
     // requests.
     if (!is_grpc_ && !config_.forward_trailers) return;
-    if (client_http_major_ == 2) {
+    if (client_http_major_ == 2 || is_grpc_web_) {
         // H2 downstream: sanitize pseudo-headers, hop-by-hop, and framing
         // headers; no Trailer declaration enforcement (H2 doesn't use it).
+        //
+        // gRPC-Web downstream (any HTTP carrier): trailers are emitted as an
+        // in-body 0x80-flagged frame, not as HTTP/1 trailer headers, so the
+        // Trailer-declaration filter does not apply. H2 upstreams never send a
+        // Trailer: declaration header, which would cause CollectDeclaredTrailerNames
+        // to return empty and silently drop all upstream grpc-status trailers.
         response_trailers_ = http::SanitizeHttp2TrailerFieldsForOutboundEmit(trailers);
     } else {
-        // H1 downstream: only forward trailers the upstream declared in the
-        // Trailer header; undefined trailers are dropped per RFC 7230.
-        // gRPC routes inject the gRPC trailer set as if the upstream had
-        // declared them (gRPC-over-H1 is rejected by the classifier, so
-        // this branch fires only for the non-gRPC operator-opt-in path).
+        // H1 downstream (non-gRPC-Web): only forward trailers the upstream
+        // declared in the Trailer header; undefined trailers are dropped per
+        // RFC 7230. gRPC-over-H1 is rejected by the classifier, so this
+        // branch fires only for the non-gRPC operator-opt-in path.
         auto allowed = CollectDeclaredTrailerNames(response_head_.headers);
         response_trailers_.clear();
         if (allowed.empty()) {
@@ -2883,6 +2909,9 @@ void ProxyTransaction::OnResponseComplete() {
                      std::string(GRPC_NAMESPACE::GrpcStatusName(
                          synthesized_status))},
                 };
+                // Publish to both the per-attempt local (CLIENT span) and the
+                // request-scoped snapshot (SERVER span). Mirrors CaptureGrpcStatusFromKv.
+                attempt_grpc_status_ = synthesized_status;
                 if (obs_snapshot_) {
                     obs_snapshot_->set_grpc_response_status(synthesized_status);
                 }
@@ -4349,6 +4378,9 @@ HttpResponse ProxyTransaction::BuildClientResponse() {
                  std::string(GRPC_NAMESPACE::GrpcStatusName(
                      synthesized_status))},
             };
+            // Publish to both the per-attempt local (CLIENT span) and the
+            // request-scoped snapshot (SERVER span). Mirrors CaptureGrpcStatusFromKv.
+            attempt_grpc_status_ = synthesized_status;
             if (obs_snapshot_) {
                 obs_snapshot_->set_grpc_response_status(synthesized_status);
             }
@@ -4363,11 +4395,9 @@ HttpResponse ProxyTransaction::BuildClientResponse() {
             response_body_.size() >
                 UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE - trailer_bytes.size()) {
             constexpr int grpc_status = GRPC_NAMESPACE::GrpcStatus::INTERNAL;
-            // CALLER OBLIGATION per MakeGrpcErrorResponse / MakeGrpcWebErrorResponse
-            // contract (proxy_transaction.h:255): write the snapshot
-            // grpc-status BEFORE delivery so observability finalize
-            // captures the synthesized terminal. Without this, wire
-            // ships INTERNAL while SERVER observability reports __missing__.
+            // Publish to both the per-attempt local (CLIENT span) and the
+            // request-scoped snapshot (SERVER span). Mirrors CaptureGrpcStatusFromKv.
+            attempt_grpc_status_ = grpc_status;
             if (obs_snapshot_) {
                 obs_snapshot_->set_grpc_response_status(grpc_status);
             }

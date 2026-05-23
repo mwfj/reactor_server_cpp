@@ -1,7 +1,7 @@
 #pragma once
 
 // grpc_web_edge_test.h — Edge cases, race conditions, memory-safety, and
-// performance tests for the gRPC-Web bridge (Phase 3).
+// performance tests for the gRPC-Web bridge.
 //
 // Coverage dimensions NOT exercised by grpc_web_test.h (67 unit tests +
 // GW1 integration):
@@ -34,7 +34,6 @@
 //           HEADERS frame leaked.
 //     GWE12 H2 text-mode gRPC-Web Trailers-Only rewrite: body is valid
 //           base64 that decodes to the binary BuildTrailerFrame output.
-//           [B1 PROBE — construction-ordering reviewer finding]
 //     GWE13 +proto suffix on request content-type propagates to response
 //           content-type (application/grpc-web+proto).
 //     GWE14 64 KB binary body on a gRPC-Web route passes through intact
@@ -83,11 +82,35 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace {
+
+// Returns true when the binary was compiled with ASan, TSan, MSan, or UBSan,
+// OR when the VALGRIND_TEST environment variable is set (weekly-valgrind CI
+// job sets this before running ./test_runner). Perf tests skip under all of
+// these because sanitizers impose a 5–50× slowdown that makes wall-clock
+// limits meaningless. The logic / memory-safety tests in GWE1–GWE21 run
+// unconditionally.
+inline bool IsSanitizerOrValgrindBuild() noexcept {
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer) || \
+    __has_feature(memory_sanitizer)
+    return true;
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return true;
+#endif
+    return std::getenv("VALGRIND_TEST") != nullptr;
+}
+
+}  // namespace
 
 namespace GrpcWebEdgeTests {
 
@@ -1022,6 +1045,15 @@ inline void TestGWE21_InboundStreamDestructReleasesInner() {
 
 // GWE22: BuildTrailerFrame 100k iterations under 500 ms.
 inline void TestGWE22_BuildTrailerFrameThroughput() {
+    if (IsSanitizerOrValgrindBuild()) {
+        std::cout << "  GWE22: skipped under sanitizer/valgrind\n";
+        TestFramework::RecordTest(
+            "GWE22: BuildTrailerFrame 100k iterations under 500 ms",
+            true, "skipped under sanitizer/valgrind",
+            TestFramework::TestCategory::OTHER);
+        return;
+    }
+
     static constexpr int     N        = 100000;
     static constexpr int64_t LIMIT_MS = 500;
 
@@ -1050,6 +1082,15 @@ inline void TestGWE22_BuildTrailerFrameThroughput() {
 
 // GWE23: IsGrpcWebMediaType 500k calls under 500 ms.
 inline void TestGWE23_IsGrpcWebMediaTypeThroughput() {
+    if (IsSanitizerOrValgrindBuild()) {
+        std::cout << "  GWE23: skipped under sanitizer/valgrind\n";
+        TestFramework::RecordTest(
+            "GWE23: IsGrpcWebMediaType 500k calls under 500 ms",
+            true, "skipped under sanitizer/valgrind",
+            TestFramework::TestCategory::OTHER);
+        return;
+    }
+
     static constexpr int     N        = 500000;
     static constexpr int64_t LIMIT_MS = 500;
 
@@ -1086,6 +1127,15 @@ inline void TestGWE23_IsGrpcWebMediaTypeThroughput() {
 
 // GWE24: TranslateOutboundData 1 MB in text mode under 50 ms.
 inline void TestGWE24_TranslateOutboundData1MB() {
+    if (IsSanitizerOrValgrindBuild()) {
+        std::cout << "  GWE24: skipped under sanitizer/valgrind\n";
+        TestFramework::RecordTest(
+            "GWE24: TranslateOutboundData 1 MB text-mode under 50 ms",
+            true, "skipped under sanitizer/valgrind",
+            TestFramework::TestCategory::OTHER);
+        return;
+    }
+
     static constexpr size_t  DATA_SIZE = 1024 * 1024;   // 1 MB
     static constexpr int64_t LIMIT_MS  = 50;
 

@@ -42,6 +42,24 @@ bool StartsWithCi(std::string_view s, std::string_view prefix) noexcept {
     return EqIgnoreCase(s.substr(0, prefix.size()), prefix);
 }
 
+// Validate a gRPC-Web subtype suffix (the part after the '+', NOT including
+// the '+' itself). Accepts RFC 6838 restricted-name-chars:
+//   A-Z a-z 0-9 ! # $ & - ^ _ + .
+// Rejects empty (bare '+'), whitespace, '/', '@', ';', and other chars that
+// could bypass the media-type parser.
+bool IsValidGrpcWebSuffix(std::string_view suffix_body) noexcept {
+    if (suffix_body.empty()) return false;
+    for (unsigned char c : suffix_body) {
+        const bool ok =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '!' || c == '#' || c == '$' || c == '&' ||
+            c == '-' || c == '^' || c == '_' || c == '+' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 // Strict media-type parser for gRPC-Web. Slices the input at the first
@@ -80,6 +98,10 @@ bool IsGrpcWebMediaType(const std::string& content_type,
             return true;
         }
         if (tail.front() == '+') {
+            // Bare '+' with no suffix body is rejected. Every byte after
+            // '+' must be an RFC 6838 restricted-name-char.
+            std::string_view suffix_body = tail.substr(1);
+            if (!IsValidGrpcWebSuffix(suffix_body)) return false;
             if (out_is_text) *out_is_text = true;
             if (out_suffix) out_suffix->assign(tail.data(), tail.size());
             return true;
@@ -94,6 +116,10 @@ bool IsGrpcWebMediaType(const std::string& content_type,
             return true;
         }
         if (tail.front() == '+') {
+            // Bare '+' with no suffix body is rejected. Every byte after
+            // '+' must be an RFC 6838 restricted-name-char.
+            std::string_view suffix_body = tail.substr(1);
+            if (!IsValidGrpcWebSuffix(suffix_body)) return false;
             if (out_is_text) *out_is_text = false;
             if (out_suffix) out_suffix->assign(tail.data(), tail.size());
             return true;

@@ -5633,16 +5633,12 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                 auto submit =
                     [stream_id](Http2ConnectionHandler& h, HttpRequest& req,
                                 HttpResponse& r, std::string error_type) {
-                    // BOTH wraps hoisted to the TOP of the lambda
-                    // (per Rev 2 I1): success path used to call
-                    // SubmitStreamResponse BEFORE FinalizeIfSnapshot,
-                    // which left the wraps running too late to
-                    // translate handler-produced 4xx responses on
-                    // gRPC / gRPC-Web routes. Running both wraps
-                    // here, before EITHER submit or finalize, fixes
-                    // the asymmetric path. Idempotent — wraps
-                    // short-circuit on already-Trailers-Only / already-
-                    // grpc-web-rewritten responses.
+                    // Both wraps hoisted to the TOP of the lambda so they
+                    // run before EITHER SubmitStreamResponse or
+                    // FinalizeIfSnapshot, translating handler-produced 4xx
+                    // responses on gRPC / gRPC-Web routes correctly.
+                    // Idempotent — wraps short-circuit on already-Trailers-
+                    // Only / already-grpc-web-rewritten responses.
                     GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, r);
                     GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, r);
                     // H2 ordering: defer FinalizeIfSnapshot until AFTER
