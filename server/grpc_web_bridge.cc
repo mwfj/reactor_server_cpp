@@ -7,6 +7,7 @@
 #include "grpc/grpc_timeout.h"
 #include "http/http_status.h"
 #include "log/logger.h"
+#include "observability/observability_snapshot.h"
 
 #include <cctype>
 #include <cstdint>
@@ -293,17 +294,30 @@ std::string StripControlChars(const std::string& s) {
 //   "name1: value1\r\nname2: value2"   (NO trailing CRLF)
 // Lowercases names per PROTOCOL-WEB §2 / HTTP/2 HPACK convention.
 //
-// Header names ending in "-bin" carry arbitrary binary and MUST be
-// base64-encoded (no padding) per gRPC Custom-Metadata rule §2.2 /
-// PROTOCOL-WEB §1. The `grpc-message` field carries a value that MUST
-// already be percent-encoded by all callers before reaching this function
-// (see PercentEncodeGrpcMessage). This function does NOT re-encode it —
-// doing so would produce double-encoding (%XX → %25XX). All callers are
-// required to pre-encode: MakeGrpcWebErrorResponse, MakeTrailersOnlyResponse
-// (via its grpc-message header), and every proxy path that builds trailers.
-// Only a defensive StripControlChars is applied here to prevent CR/LF
-// injection without altering the percent-encoded form. All other non-bin
-// values have CR/LF/NUL stripped to prevent trailer-frame grammar injection.
+// CONTRACT: every value arriving here is in wire form — callers are
+// responsible for pre-encoding BEFORE passing to this function:
+//
+//   -bin values (grpc-status-details-bin, etc.):
+//     Per gRPC §2.2, binary metadata travels as base64 on the H2 wire.
+//     The proxy path stores upstream trailer values verbatim from the
+//     HPACK wire (already base64). Synthesis sites (MakeGrpcWebErrorResponse,
+//     MakeTrailersOnlyResponse, EnsureGrpcResponseTrailers) currently never
+//     emit -bin trailers — only grpc-status and grpc-message. If a future
+//     synthesis site adds a -bin trailer it MUST pre-encode the raw binary
+//     with EncodeNoNewline before passing it here.
+//
+//   grpc-message:
+//     MUST be pre-percent-encoded by all callers (PercentEncodeGrpcMessage).
+//     This function does NOT re-encode — doing so would produce double-
+//     encoding (%XX → %25XX).
+//
+//   All other non-bin values:
+//     CR/LF/NUL stripped to prevent trailer-frame grammar injection.
+//
+// This serializer applies NO encoding transformation beyond the defensive
+// StripControlChars sweep. Base64 alphabet and percent-encoded values do
+// not contain CR/LF/NUL, so the strip is a safe no-op for legitimate wire
+// values and blocks injected-hop-supplied control chars.
 std::string SerializeTrailerPayload(
     const std::vector<std::pair<std::string, std::string>>& trailers) {
     std::string payload;
@@ -314,23 +328,13 @@ std::string SerializeTrailerPayload(
         const std::string lower_name = AsciiToLower(k);
         payload += lower_name;
         payload += ": ";
-
-        // -bin suffix: base64-encode with no padding (gRPC §2.2).
-        const bool is_bin = lower_name.size() >= 4 &&
-            lower_name.compare(lower_name.size() - 4, 4, "-bin") == 0;
-        if (is_bin) {
-            std::string encoded = UTIL_NAMESPACE::EncodeNoNewline(v.data(), v.size());
-            // Strip trailing '=' padding — gRPC convention is no-padding.
-            while (!encoded.empty() && encoded.back() == '=') {
-                encoded.pop_back();
-            }
-            payload += encoded;
-        } else {
-            // grpc-message and all other non-bin values: strip CR/LF/NUL
-            // to prevent frame grammar injection. grpc-message values MUST
-            // be pre-encoded by callers; no re-encoding here.
-            payload += StripControlChars(v);
-        }
+        // All values — both -bin and non-bin — are forwarded verbatim from
+        // wire form. The only transformation is StripControlChars to prevent
+        // CR/LF/NUL injection into the trailer-frame grammar. For -bin values
+        // this is a no-op (base64 alphabet contains no control chars). For
+        // grpc-message it is also a no-op when callers pre-encode correctly
+        // (percent-encoded form contains no raw CR/LF/NUL).
+        payload += StripControlChars(v);
     }
     return payload;
 }
@@ -383,6 +387,9 @@ bool GrpcWebBridge::DecodeBufferedTextBody(std::string& body,
 
 std::string GrpcWebBridge::TranslateOutboundData(const char* data,
                                                   size_t len) {
+    // Defensive: nullptr+len>0 is UB for std::string(data, len) and
+    // EncodeNoNewline. Mirror the guard pattern in base64.cc::EncodeNoNewline.
+    if (len == 0 || data == nullptr) return std::string();
     if (mode_ == Mode::Binary) {
         // Caller copies as needed; we don't allocate here unnecessarily.
         return std::string(data, len);
@@ -407,17 +414,21 @@ std::string GrpcWebBridge::FlushAndBuildTrailerFrame(
     if (mode_ == Mode::Binary) {
         return BuildTrailerFrame(trailers, /*text_mode=*/false);
     }
-    // Text mode: flush the residue first (base64-encoded with padding),
-    // then append the base64-encoded trailer-frame as a separate
-    // segment. The segments are concatenated so the client's base64
-    // decoder can process them as one continuous stream.
-    std::string out;
-    if (!partial_outbound_buffer_.empty()) {
-        out += UTIL_NAMESPACE::EncodeNoNewline(partial_outbound_buffer_);
-        partial_outbound_buffer_.clear();
-    }
-    out += BuildTrailerFrame(trailers, /*text_mode=*/true);
-    return out;
+    // Text mode: concatenate the raw-byte residue with the raw trailer frame
+    // and encode ONCE. Encoding the residue and trailer-frame as two
+    // independent segments would produce mid-stream '=' padding when the
+    // residue length is not a multiple of 3, which strict single-pass
+    // decoders (browser atob(), Buffer.from('base64')) truncate at the
+    // first '=' — dropping the trailer frame entirely. A single encode
+    // guarantees padding appears only at the very end, compatible with
+    // every conforming base64 decoder.
+    const std::string raw_trailer = BuildTrailerFrame(trailers, /*text_mode=*/false);
+    std::string combined;
+    combined.reserve(partial_outbound_buffer_.size() + raw_trailer.size());
+    combined += partial_outbound_buffer_;
+    combined += raw_trailer;
+    partial_outbound_buffer_.clear();
+    return UTIL_NAMESPACE::EncodeNoNewline(combined.data(), combined.size());
 }
 
 namespace {
@@ -486,6 +497,14 @@ void RewriteTrailersOnlyForGrpcWeb(HttpRequest& req, HttpResponse& resp) {
             std::to_string(GrpcStatus::UNKNOWN));
         trailers.emplace_back("grpc-message",
             PercentEncodeGrpcMessage(GrpcStatusName(GrpcStatus::UNKNOWN)));
+        // Publish UNKNOWN to the observability snapshot so the finalizer
+        // emits the correct rpc.response.status_code. The two trailer-vector
+        // lookup paths above (priority 1 + 2) both return non-empty when
+        // grpc-status is present — reaching here means no grpc-status was
+        // found, so the snapshot was never populated by the normal path.
+        if (req.obs_snapshot) {
+            req.obs_snapshot->set_grpc_response_status(GrpcStatus::UNKNOWN);
+        }
     }
     GrpcWebBridge bridge(text_mode ? GrpcWebBridge::Mode::Text
                                    : GrpcWebBridge::Mode::Binary,

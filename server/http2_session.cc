@@ -704,6 +704,13 @@ static int OnFrameRecvCallback(
                     }
                 } else {
                     // Unsupported Expect value — reject with 417.
+                    // TODO: on a gRPC route (req.is_grpc_ == true) this raw
+                    // 417 HTTP status bypasses Trailers-Only synthesis.
+                    // The correct response is grpc-status:3 (INVALID_ARGUMENT)
+                    // via MaybeSynthesizeGrpcRejectFromHttpStatus before submit.
+                    // Currently unreachable on production gRPC paths (gRPC clients
+                    // do not send Expect headers), but must be fixed before any
+                    // gRPC-over-H2 path accepts an Expect header.
                     logging::Get()->warn("HTTP/2 stream {} unsupported Expect: {}",
                                          frame->hd.stream_id, expect);
                     if (self->Callbacks().request_count_callback)

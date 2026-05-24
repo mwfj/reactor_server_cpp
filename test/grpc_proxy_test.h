@@ -2183,6 +2183,101 @@ inline void TestGW12_UpstreamGrpcStatusPreservedOverHttpSynthesis() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// GW13: grpc-status-details-bin trailer value passes through the gRPC-Web
+//       bridge without double base64 encoding.
+//
+//       The upstream H1 backend returns grpc-status-details-bin with a
+//       base64-encoded value in its Trailer block. The bridge must forward
+//       the value verbatim into the in-body trailer frame. If
+//       SerializeTrailerPayload were to re-encode -bin values, the '='
+//       padding bytes would become '%3D' on the wire, which proto
+//       deserialization on the client would reject.
+// ---------------------------------------------------------------------------
+inline void TestGW13_GrpcStatusDetailsBinPreservedThroughGrpcWebRewrite() {
+    std::cout << "\n[TEST] GW13: grpc-status-details-bin preserved through gRPC-Web rewrite..."
+              << std::endl;
+    try {
+        // Backend: H1 server returning a Trailers-Only-shaped response with
+        // grpc-status-details-bin trailer. Value is base64("test") = "dGVzdA==".
+        const std::string bin_value = "dGVzdA==";
+        ServerConfig backend_cfg = MakeGrpcProxyTestConfig();
+        backend_cfg.http2.enabled = false;
+        HttpServer backend(backend_cfg);
+
+        backend.PostAsync(
+            "/svc.Web/Bin",
+            [&bin_value](
+                const HttpRequest&,
+                HttpRouter::InterimResponseSender,
+                HttpRouter::ResourcePusher,
+                HttpRouter::StreamingResponseSender stream_sender,
+                HttpRouter::AsyncCompletionCallback) {
+                HttpResponse head;
+                head.Status(200)
+                    .Header("content-type", "application/grpc")
+                    .Header("Trailer", "grpc-status, grpc-status-details-bin");
+                if (stream_sender.SendHeaders(head) < 0) return;
+                (void)stream_sender.End({
+                    {"grpc-status",             "0"},
+                    {"grpc-status-details-bin", bin_value},
+                });
+            });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+        UpstreamConfig uc = MakeGrpcProxyUpstreamConfig(
+            "127.0.0.1", backend_runner.GetPort(), "/svc.Web/Bin");
+        uc.proxy.grpc_web.enabled = true;
+        gw_cfg.upstreams.push_back(uc);
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
+            pass = false;
+            err = "connect failed";
+        } else {
+            auto resp = client.SendRequest(
+                "POST", "/svc.Web/Bin", "",
+                {{"content-type", "application/grpc-web"}});
+            if (resp.error) { pass = false; err += "client error; "; }
+            if (resp.status != 200) {
+                pass = false;
+                err += "carrier status=" + std::to_string(resp.status) +
+                       " (want 200); ";
+            }
+            // The in-body trailer frame payload must carry the bin value verbatim.
+            // If double-encoded, '=' pads become '%3D' on the wire.
+            const bool has_exact =
+                resp.body.find("grpc-status-details-bin: " + bin_value) !=
+                std::string::npos;
+            const bool has_double_enc =
+                resp.body.find("%3D") != std::string::npos;
+            if (!has_exact) {
+                pass = false;
+                err += "bin value not found verbatim in trailer frame; ";
+            }
+            if (has_double_enc) {
+                pass = false;
+                err += "double-encoding ('%3D') detected in trailer frame; ";
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "GW13: grpc-status-details-bin preserved verbatim through gRPC-Web bridge",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW13: grpc-status-details-bin preserved verbatim through gRPC-Web bridge",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
@@ -2201,6 +2296,7 @@ inline void RunAllTests() {
     TestGW10_H1AsyncSafetyCapEmitsDeadlineExceededTrailerFrame();
     TestGW11_H1AsyncHandlerTrailersOnlyTextMode();
     TestGW12_UpstreamGrpcStatusPreservedOverHttpSynthesis();
+    TestGW13_GrpcStatusDetailsBinPreservedThroughGrpcWebRewrite();
     TestG5_ProxyForwardsUpstreamGrpcTrailers();
     TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded();
     TestG7_CircuitOpenIsTrailersOnlyUnavailable();

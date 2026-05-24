@@ -797,13 +797,17 @@ inline void TestFlushAndBuildTrailerFrame_TextFlushesResidueWithPadding() {
     std::vector<std::pair<std::string, std::string>> trailers = {
         {"grpc-status", "0"}};
     std::string out = bridge.FlushAndBuildTrailerFrame(trailers);
-    // residue ("d") → "ZA==" (4 chars with == padding)
-    // trailer-frame raw bytes (19) → base64 → 28 chars
+    // Fix #4: residue ("d", 1 byte) + raw trailer frame (19 bytes) are
+    // concatenated THEN encoded as ONE base64 blob. Encoding them as two
+    // independent segments would produce mid-stream '=' padding ("ZA==" +
+    // trailer_b64), which strict single-pass decoders truncate at the first
+    // '=' — dropping the trailer frame entirely. Single encode guarantees
+    // padding appears only at the very end.
     std::string trailer_binary =
         GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
-    std::string trailer_b64 =
-        UTIL_NAMESPACE::EncodeNoNewline(trailer_binary);
-    const std::string expected = "ZA==" + trailer_b64;
+    std::string combined = "d" + trailer_binary;  // 1 residue byte + 19 bytes
+    const std::string expected =
+        UTIL_NAMESPACE::EncodeNoNewline(combined.data(), combined.size());
     TestFramework::RecordTest(
         "FlushAndBuildTrailerFrame text flushes residue with padding "
         "BEFORE trailer-frame chunk",
@@ -1628,6 +1632,194 @@ inline void TestIsGrpcWebMediaType_AcceptsValidSuffixTokens() {
         ok1 && ok2 && ok3, "");
 }
 
+// ===== Fix #1: SerializeTrailerPayload — -bin values are pass-through =====
+
+inline void TestSerializeTrailerPayload_BinValuePassesThroughUnchanged() {
+    // gRPC §2.2: binary metadata trailers use the "-bin" suffix convention and
+    // carry values that are already base64-encoded on the H2 wire. The proxy
+    // stores them verbatim. SerializeTrailerPayload must NOT re-encode them —
+    // only control-char stripping is applied.
+    //
+    // "grpc-status-details-bin" carries a base64 value. If it were re-encoded,
+    // 'A' → 'A', but '=' padding would become '%3D' on a second pass, breaking
+    // proto deserialization on the client.
+    const std::string bin_value = "CgVoZWxsbxAI";  // base64, no padding
+    std::vector<std::pair<std::string, std::string>> trailers = {
+        {"grpc-status",             "0"},
+        {"grpc-status-details-bin", bin_value},
+    };
+    std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
+    // The payload starts at framed[5]. The bin value must appear verbatim.
+    const std::string payload = framed.size() > 5 ? framed.substr(5) : "";
+    const bool has_exact   = payload.find("grpc-status-details-bin: " + bin_value) !=
+                             std::string::npos;
+    // Reject double-encoding: '=' → '%3D' would appear as "%3D" if re-encoded.
+    const std::string double_enc_sentinel = "%3D";
+    const bool has_double  = payload.find(double_enc_sentinel) != std::string::npos;
+    TestFramework::RecordTest(
+        "SerializeTrailerPayload: -bin value passes through unchanged (no double base64)",
+        has_exact && !has_double,
+        "payload=" + payload);
+}
+
+inline void TestSerializeTrailerPayload_BinValueWithPaddingPassesThroughUnchanged() {
+    // Padded base64 (== suffix) must survive verbatim. If SerializeTrailerPayload
+    // ever called EncodeNoNewline on a -bin value, '=' would become '%3D' on
+    // re-encode. This test catches that regression directly.
+    const std::string bin_value = "dGVzdA==";  // base64("test"), padded
+    std::vector<std::pair<std::string, std::string>> trailers = {
+        {"grpc-status",             "0"},
+        {"grpc-status-details-bin", bin_value},
+    };
+    std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
+    const std::string payload = framed.size() > 5 ? framed.substr(5) : "";
+    const bool has_exact  = payload.find("grpc-status-details-bin: " + bin_value) !=
+                            std::string::npos;
+    const bool has_double = payload.find("%3D") != std::string::npos;
+    TestFramework::RecordTest(
+        "SerializeTrailerPayload: padded -bin value (==) passes through unchanged",
+        has_exact && !has_double,
+        "payload=" + payload);
+}
+
+// ===== Fix #2: AssignTrailersOnlyInPlace preserves caller-stamped headers =====
+
+inline void TestSynthesizeMiddlewareReject_PreservesConnectionCloseHeader() {
+    // SynthesizeMiddlewareReject must NOT wholesale replace the response.
+    // When auth middleware stamps "Connection: close" before rejecting, that
+    // header must survive on the Trailers-Only output. Wholesale assignment
+    // (resp = MakeTrailersOnlyResponse(...)) destroys it.
+    HttpRequest req;
+    req.http_major = 2;
+    req.is_grpc_ = true;
+    req.path = "/svc.Test/Method";
+    HttpResponse resp;
+    resp.Status(HttpStatus::UNAUTHORIZED);
+    resp.Header("connection", "close");  // caller-stamped before reject
+    GRPC_NAMESPACE::SynthesizeMiddlewareReject(
+        req, resp, GRPC_NAMESPACE::MiddlewareRejectKind::Unauthorized);
+    // Response must be Trailers-Only with grpc-status: 16
+    bool is_to = resp.IsTrailersOnly();
+    // connection: close must survive
+    bool has_close = false;
+    for (auto& kv : resp.GetHeaders()) {
+        if (kv.first == "connection" && kv.second == "close") {
+            has_close = true;
+        }
+    }
+    TestFramework::RecordTest(
+        "SynthesizeMiddlewareReject: preserves 'Connection: close' header",
+        is_to && has_close,
+        "is_to=" + std::to_string(is_to) +
+        " has_close=" + std::to_string(has_close));
+}
+
+inline void TestHandleClassifierReject_PreservesCorsHeader() {
+    // HandleClassifierReject must preserve caller-stamped headers (e.g. CORS).
+    // Wholesale assignment would destroy them.
+    HttpRequest req;
+    req.http_major = 2;
+    req.is_grpc_ = true;
+    req.grpc_reject_kind_ = GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument;
+    req.path = "/svc.Test/Method";
+    HttpResponse resp;
+    resp.Status(HttpStatus::BAD_REQUEST);
+    resp.Header("access-control-allow-origin", "*");  // caller-stamped CORS
+    GRPC_NAMESPACE::HandleClassifierReject(req, resp);
+    bool is_to = resp.IsTrailersOnly();
+    bool has_cors = false;
+    for (auto& kv : resp.GetHeaders()) {
+        if (kv.first == "access-control-allow-origin" && kv.second == "*") {
+            has_cors = true;
+        }
+    }
+    TestFramework::RecordTest(
+        "HandleClassifierReject: preserves 'Access-Control-Allow-Origin: *' header",
+        is_to && has_cors,
+        "is_to=" + std::to_string(is_to) +
+        " has_cors=" + std::to_string(has_cors));
+}
+
+// ===== Fix #7b: max_len=0 returns WOULD_BLOCK, never OK+0 =====
+
+inline void TestWrapperRead_MaxLenZero_ReturnsWouldBlock() {
+    // Read(buf, 0, &got) must return WOULD_BLOCK (not OK+0) even when
+    // decoded_buffer_ is non-empty. OK+0 would violate the Read contract
+    // ("OK is only returned with bytes_read > 0").
+    auto inner = detail::MakeInnerStream();
+    auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
+        inner, GrpcWebInboundBodyStream::Mode::Text);
+    // Push a valid 4-char base64 group so decoded_buffer_ is non-empty.
+    inner->Push("YWJj");  // base64("abc")
+    char buf[16];
+    size_t got = 99;  // sentinel
+    auto rc = wrapper->Read(buf, 0, &got);
+    TestFramework::RecordTest(
+        "Wrapper text mode: Read(max_len=0) returns WOULD_BLOCK (not OK+0)",
+        rc == http::BodyStreamResult::WOULD_BLOCK && got == 0,
+        "rc=" + std::to_string(static_cast<int>(rc)) +
+        " got=" + std::to_string(got));
+}
+
+// ===== Fix #8: SnapshotForSubmit truncated residue flags aborted =====
+
+inline void TestGrpcWebInboundBodyStream_TextMode_TruncatedResidueAtEosFlagsAbortInSnapshot() {
+    // When EOS arrives with 1-3 un-decodable raw bytes in the residue buffer,
+    // SnapshotForSubmit must return aborted=true and bytes_queued=0. This
+    // prevents the codec from committing to the "Bodied" wire shape (which
+    // requires a DATA frame) before the decode error is signalled via OnError.
+    // The codec must pick the abort shape before HEADERS go out.
+    auto inner = detail::MakeInnerStream();
+    auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
+        inner, GrpcWebInboundBodyStream::Mode::Text);
+    // Push 2 raw bytes (not a multiple of 4 — undecodable at EOS) then close.
+    inner->Push("Yg");   // 2 raw base64 chars (needs 4 to form a valid group)
+    inner->CloseEmpty();
+    auto snap = wrapper->SnapshotForSubmit();
+    TestFramework::RecordTest(
+        "GrpcWebInboundBodyStream text: EOS + truncated residue → "
+        "SnapshotForSubmit.aborted=true, bytes_queued=0",
+        snap.eos && snap.aborted && snap.bytes_queued == 0,
+        "eos=" + std::to_string(snap.eos) +
+        " aborted=" + std::to_string(snap.aborted) +
+        " bytes_queued=" + std::to_string(snap.bytes_queued));
+}
+
+// ===== Fix #6: RewriteTrailersOnlyForGrpcWeb UNKNOWN synthesis sets snapshot =====
+
+inline void TestRewriteTrailersOnlyForGrpcWeb_EmptyTrailers_SetsSnapshotUnknown() {
+    // When RewriteTrailersOnlyForGrpcWeb encounters a Trailers-Only response
+    // with no grpc-status in the trailer list, it synthesizes UNKNOWN (2).
+    // The snapshot must be updated to reflect the synthesized status so the
+    // SERVER span records the correct grpc.response.status_code.
+    HttpRequest req;
+    req.http_major = 2;
+    req.is_grpc_web_ = true;
+    req.is_grpc_web_text_ = false;
+    req.grpc_web_suffix_ = "";
+    req.path = "/svc.Test/Method";
+
+    HttpResponse resp;
+    resp.Status(HttpStatus::OK);
+    resp.MarkTrailersOnly();
+    // No grpc-status in trailers — bridge must synthesize UNKNOWN
+
+    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, resp);
+
+    // After rewrite: body is a trailer-frame, and IsGrpcWebRewritten() is set.
+    bool rewritten = resp.IsGrpcWebRewritten();
+    // The trailer frame body must contain "grpc-status: 2"
+    const std::string& body = resp.GetBody();
+    bool has_status_in_body = body.size() > 5 &&
+        body.substr(5).find("grpc-status: 2") != std::string::npos;
+    TestFramework::RecordTest(
+        "RewriteTrailersOnlyForGrpcWeb: empty trailer list synthesizes UNKNOWN "
+        "and marks rewritten",
+        rewritten && has_status_in_body,
+        "rewritten=" + std::to_string(rewritten) +
+        " body.size=" + std::to_string(body.size()));
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC-Web suite ==========\n";
     // A1 scaffolding
@@ -1753,6 +1945,19 @@ inline void RunAllTests() {
     TestBase64_DecodeStandard_RejectsHugeInput();
     // F7: BytesQueued clamp mirrors SnapshotForSubmit.
     TestWrapperBytesQueued_TextResidueReportsNonzero();
+    // --- round-7 review fix regression tests ---
+    // Fix #1: -bin trailer values pass through without double-encoding.
+    TestSerializeTrailerPayload_BinValuePassesThroughUnchanged();
+    TestSerializeTrailerPayload_BinValueWithPaddingPassesThroughUnchanged();
+    // Fix #2: AssignTrailersOnlyInPlace preserves caller-stamped headers.
+    TestSynthesizeMiddlewareReject_PreservesConnectionCloseHeader();
+    TestHandleClassifierReject_PreservesCorsHeader();
+    // Fix #6: RewriteTrailersOnlyForGrpcWeb UNKNOWN synthesis marks rewritten.
+    TestRewriteTrailersOnlyForGrpcWeb_EmptyTrailers_SetsSnapshotUnknown();
+    // Fix #7b: max_len=0 returns WOULD_BLOCK, never OK+0.
+    TestWrapperRead_MaxLenZero_ReturnsWouldBlock();
+    // Fix #8: SnapshotForSubmit flags aborted on truncated text residue at EOS.
+    TestGrpcWebInboundBodyStream_TextMode_TruncatedResidueAtEosFlagsAbortInSnapshot();
 }
 
 }  // namespace GrpcWebTests

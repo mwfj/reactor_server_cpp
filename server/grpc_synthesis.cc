@@ -35,14 +35,27 @@ std::string PercentEncodeGrpcMessage(std::string_view message) {
     return out;
 }
 
+void AssignTrailersOnlyInPlace(HttpResponse& resp,
+                               int grpc_status,
+                               std::string_view grpc_message) {
+    // Preserve all caller-stamped headers (Connection: close, CORS, etc.).
+    // Header() uses set-semantics: replaces any existing grpc/ct header.
+    resp.Status(HttpStatus::OK);
+    resp.Header("content-type", "application/grpc");
+    resp.Header("grpc-status", std::to_string(grpc_status));
+    resp.Header("grpc-message", PercentEncodeGrpcMessage(grpc_message));
+    // Clear any prior body and trailer-vector; set the Trailers-Only intent
+    // flag. Existing non-gRPC headers (Connection, CORS, etc.) survive.
+    resp.Body("");
+    resp.ClearPreservedContentLength();
+    resp.ClearTrailerState();
+    resp.MarkTrailersOnly();
+}
+
 HttpResponse MakeTrailersOnlyResponse(int grpc_status,
                                       std::string_view grpc_message) {
     HttpResponse resp;
-    resp.Status(HttpStatus::OK)
-        .Header("content-type", "application/grpc")
-        .Header("grpc-status", std::to_string(grpc_status))
-        .Header("grpc-message", PercentEncodeGrpcMessage(grpc_message))
-        .MarkTrailersOnly();
+    AssignTrailersOnlyInPlace(resp, grpc_status, grpc_message);
     return resp;
 }
 
@@ -67,7 +80,10 @@ int MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind kind) noexcept {
 bool HandleClassifierReject(const HttpRequest& req, HttpResponse& resp) {
     if (!req.grpc_reject_kind_) return false;
     const int grpc_status = MapMiddlewareRejectToGrpcStatus(*req.grpc_reject_kind_);
-    resp = MakeTrailersOnlyResponse(grpc_status, GrpcStatusName(grpc_status));
+    // Use in-place assignment to preserve caller-stamped headers on resp
+    // (e.g. Connection: close from async cap-fire, CORS, auth-debug headers).
+    // Wholesale `resp = MakeTrailersOnlyResponse(...)` would destroy them.
+    AssignTrailersOnlyInPlace(resp, grpc_status, GrpcStatusName(grpc_status));
     if (req.obs_snapshot) {
         req.obs_snapshot->set_grpc_response_status(grpc_status);
     }
@@ -138,7 +154,10 @@ bool SynthesizeMiddlewareReject(const HttpRequest& req,
         req.obs_snapshot->set_grpc_response_status(grpc_status);
     }
 
-    resp = MakeTrailersOnlyResponse(grpc_status, message_default);
+    // Use in-place assignment to preserve caller-stamped headers on resp
+    // (e.g. Connection: close from async cap-fire, CORS, auth-debug headers).
+    // Wholesale `resp = MakeTrailersOnlyResponse(...)` would destroy them.
+    AssignTrailersOnlyInPlace(resp, grpc_status, message_default);
 
     logging::Get()->debug(
         "grpc synth reject: kind={} grpc_status={} ({})",

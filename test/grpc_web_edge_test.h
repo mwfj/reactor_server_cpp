@@ -67,6 +67,7 @@
 #include "http/http_server.h"
 #include "http/http_request.h"
 #include "http/http_response.h"
+#include "http/http_status.h"
 #include "http/http_callbacks.h"
 #include "http/route_options.h"
 #include "http/body_stream_impl.h"
@@ -1356,6 +1357,41 @@ inline void TestGWE30_RewriteEmptyTrailersSynthesizesUnknown() {
         pass, err);
 }
 
+// GWE31: AssignTrailersOnlyInPlace preserves caller-stamped headers.
+// Verifies Fix #2: a reject path that stamps "Connection: close" before
+// calling SynthesizeMiddlewareReject must see the header survive on the
+// Trailers-Only output (wholesale resp = MakeTrailersOnlyResponse(...) would
+// destroy it).
+inline void TestGWE31_AssignTrailersOnlyInPlace_PreservesCallerStampedHeaders() {
+    HttpRequest req;
+    req.http_major = 2;
+    req.is_grpc_ = true;
+    req.path = "/svc.Test/RateLimit";
+
+    HttpResponse resp;
+    resp.Status(HttpStatus::TOO_MANY_REQUESTS);
+    resp.Header("connection", "close");        // stamped by rate-limit middleware
+    resp.Header("retry-after", "30");          // stamped by rate-limit middleware
+
+    GRPC_NAMESPACE::SynthesizeMiddlewareReject(
+        req, resp, GRPC_NAMESPACE::MiddlewareRejectKind::RateLimit);
+
+    bool is_to = resp.IsTrailersOnly();
+    bool has_close = false;
+    bool has_retry = false;
+    for (auto& kv : resp.GetHeaders()) {
+        if (kv.first == "connection"  && kv.second == "close") has_close = true;
+        if (kv.first == "retry-after" && kv.second == "30")    has_retry = true;
+    }
+    TestFramework::RecordTest(
+        "GWE31: AssignTrailersOnlyInPlace preserves 'Connection: close' and "
+        "'Retry-After' headers stamped before reject",
+        is_to && has_close && has_retry,
+        "is_to=" + std::to_string(is_to) +
+        " has_close=" + std::to_string(has_close) +
+        " has_retry=" + std::to_string(has_retry));
+}
+
 // ---------------------------------------------------------------------------
 // RunAllTests — entry point called from run_test.cc
 // ---------------------------------------------------------------------------
@@ -1383,6 +1419,8 @@ inline void RunAllTests() {
     TestGWE28_ClassifyRequestH2_RejectsRootPath();
     TestGWE29_TrailerFrameStripsControlCharsFromGrpcMessage();
     TestGWE30_RewriteEmptyTrailersSynthesizesUnknown();
+    // Round-7 review fix regression tests
+    TestGWE31_AssignTrailersOnlyInPlace_PreservesCallerStampedHeaders();
 
     // Integration edge cases (live server)
     TestGWE11_BinaryTrailersOnlyRewriteLiveServer();

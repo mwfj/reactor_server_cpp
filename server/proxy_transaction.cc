@@ -1998,6 +1998,15 @@ void ProxyTransaction::DispatchH2() {
     int32_t stream_id = -1;
 
     if (is_streaming_request_) {
+        // For gRPC-Web text-mode streaming, the GrpcWebInboundBodyStream
+        // wrapper decodes base64 on the fly. The inbound Content-Length
+        // reflects the base64-encoded size, but DATA frames carry the
+        // decoded ~3N/4 bytes. Erase CL so the upstream H2 server doesn't
+        // enforce a mismatch against actual DATA-frame totals
+        // (RFC 9113 §8.1.2.6 violation).
+        if (is_grpc_web_text_) {
+            rewritten_headers_.erase("content-length");
+        }
         // Wire consumer dispatcher BEFORE SubmitStreamingRequest's first
         // WaitForData/Read — body_stream_ was constructed on the inbound
         // dispatcher; the real consumer is the outbound dispatcher that owns
@@ -2742,16 +2751,33 @@ void ProxyTransaction::OnTrailers(
     // protocol mandates trailer-bound status. Honor the knob on non-gRPC
     // requests.
     if (!is_grpc_ && !config_.forward_trailers) return;
-    if (client_http_major_ == 2 || is_grpc_web_) {
-        // H2 downstream: sanitize pseudo-headers, hop-by-hop, and framing
-        // headers; no Trailer declaration enforcement (H2 doesn't use it).
-        //
-        // gRPC-Web downstream (any HTTP carrier): trailers are emitted as an
-        // in-body 0x80-flagged frame, not as HTTP/1 trailer headers, so the
-        // Trailer-declaration filter does not apply. H2 upstreams never send a
-        // Trailer: declaration header, which would cause CollectDeclaredTrailerNames
-        // to return empty and silently drop all upstream grpc-status trailers.
+    if (client_http_major_ == 2 || (is_grpc_web_ && h2_path_)) {
+        // H2 downstream or gRPC-Web with H2 upstream:
+        //   - H2 downstream: sanitize pseudo-headers, hop-by-hop, and framing
+        //     headers; no Trailer declaration enforcement (H2 doesn't use it).
+        //   - gRPC-Web + H2 upstream: H2 upstreams never send a Trailer:
+        //     declaration header, which would cause CollectDeclaredTrailerNames
+        //     to return empty and silently drop all upstream grpc-status
+        //     trailers. Apply only H2-trailer sanitization.
         response_trailers_ = http::SanitizeHttp2TrailerFieldsForOutboundEmit(trailers);
+    } else if (is_grpc_web_) {
+        // gRPC-Web downstream with H1 upstream: trailers are emitted as an
+        // in-body 0x80-flagged frame. The Trailer-declaration filter (RFC 7230
+        // §4.4) applies because the upstream is H1 — undeclared trailers must
+        // be dropped. Apply H2-style sanitization on the declared subset so
+        // pseudo-headers and hop-by-hop fields are still stripped.
+        auto allowed = CollectDeclaredTrailerNames(response_head_.headers);
+        std::vector<std::pair<std::string, std::string>> declared_subset;
+        if (!allowed.empty()) {
+            declared_subset.reserve(trailers.size());
+            for (const auto& [key, value] : trailers) {
+                if (allowed.count(LowerCopy(key)) != 0) {
+                    declared_subset.emplace_back(key, value);
+                }
+            }
+        }
+        response_trailers_ = http::SanitizeHttp2TrailerFieldsForOutboundEmit(
+            declared_subset);
     } else {
         // H1 downstream (non-gRPC-Web): only forward trailers the upstream
         // declared in the Trailer header; undefined trailers are dropped per

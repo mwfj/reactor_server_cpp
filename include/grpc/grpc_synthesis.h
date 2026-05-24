@@ -53,6 +53,21 @@ http::RouteProtocol RouteProtocolFromConfigString(const std::string& s);
 HttpResponse MakeTrailersOnlyResponse(int grpc_status,
                                       std::string_view grpc_message);
 
+// Mutates `resp` in-place to a Trailers-Only gRPC error response.
+// Unlike MakeTrailersOnlyResponse (which returns a fresh response),
+// this PRESERVES any caller-stamped non-gRPC headers on `resp`
+// (e.g. Connection: close, CORS, auth-debug headers). The
+// content-type, grpc-status, and grpc-message headers are
+// set/replaced (set-semantics via Header()), and IsTrailersOnly()
+// is marked. Any prior body and trailer-vector are cleared.
+//
+// Use this from synthesis sites instead of wholesale
+// `resp = MakeTrailersOnlyResponse(...)` which destroys all prior
+// headers.
+void AssignTrailersOnlyInPlace(HttpResponse& resp,
+                               int grpc_status,
+                               std::string_view grpc_message);
+
 // Standalone encoder for post-commit error paths that build trailers
 // without going through MakeTrailersOnlyResponse (see
 // ProxyTransaction::LocalAbortAndDeliver / OnError post-commit path).
