@@ -433,12 +433,10 @@ inline void TestGWE11_BinaryTrailersOnlyRewriteLiveServer() {
 // GWE12: Text-mode gRPC-Web Trailers-Only rewrite via live H2 server.
 // Body must be valid base64 that decodes to the binary BuildTrailerFrame.
 //
-// B1 PROBE — reviewer finding: GrpcWebBridge may be constructed after the
-// parser has already pushed body bytes, causing DecodeBufferedTextBody to
-// miss them on the buffered text path. If B1 is real, this test will fail
-// because the decoded body will not match expected_binary.
+// Regression guard: GrpcWebBridge must be constructed BEFORE the buffered
+// text-mode decode gate in Start() so DecodeBufferedTextBody sees the body.
 inline void TestGWE12_TextModeTrailersOnlyRewriteLiveServer() {
-    std::cout << "\n[TEST] GWE12: live H2 text-mode gRPC-Web Trailers-Only (B1 probe)..."
+    std::cout << "\n[TEST] GWE12: live H2 text-mode gRPC-Web Trailers-Only..."
               << std::endl;
     try {
         HttpServer server(MakeGwEdgeTestConfig());
@@ -478,20 +476,20 @@ inline void TestGWE12_TextModeTrailersOnlyRewriteLiveServer() {
             }
             if (resp.body.empty()) {
                 pass = false;
-                err += "text-mode body is empty (B1 candidate); ";
+                err += "text-mode body is empty; ";
             } else {
                 std::string decoded;
                 bool decode_ok = UTIL_NAMESPACE::DecodeStandard(resp.body, &decoded);
                 if (!decode_ok) {
                     pass = false;
-                    err += "text-mode body not valid base64 (B1 candidate); ";
+                    err += "text-mode body not valid base64; ";
                 } else {
                     const std::string expected_binary = GRPC_NAMESPACE::BuildTrailerFrame(
                         {{"grpc-status", "0"}, {"grpc-message", "text-ok"}},
                         /*text_mode=*/false);
                     if (decoded != expected_binary) {
                         pass = false;
-                        err += "decoded body mismatch (B1): decoded.size=" +
+                        err += "decoded body mismatch: decoded.size=" +
                                std::to_string(decoded.size()) +
                                " expected=" + std::to_string(expected_binary.size()) + "; ";
                     }
@@ -512,11 +510,11 @@ inline void TestGWE12_TextModeTrailersOnlyRewriteLiveServer() {
         }
         client.Disconnect();
         TestFramework::RecordTest(
-            "GWE12: text-mode gRPC-Web: body is valid base64 of binary frame (B1 probe)",
+            "GWE12: text-mode gRPC-Web: body is valid base64 of binary trailer frame",
             pass, err, TestFramework::TestCategory::OTHER);
     } catch (const std::exception& e) {
         TestFramework::RecordTest(
-            "GWE12: text-mode gRPC-Web: body is valid base64 of binary frame (B1 probe)",
+            "GWE12: text-mode gRPC-Web: body is valid base64 of binary trailer frame",
             false, e.what(), TestFramework::TestCategory::OTHER);
     }
 }
@@ -1175,10 +1173,10 @@ inline void TestGWE24_TranslateOutboundData1MB() {
 // GWE25: IsGrpcWebMediaType rejects a suffix that starts with '-' (not alnum).
 //        RFC 6838 §4.2 requires the first character of the restricted-name-first
 //        (type/subtype suffix body) to be ALPHA or DIGIT.
-//        Before Fix #4, "application/grpc-web+-proto" would be admitted because
-//        the loop checked every char for the allowed set but never checked that
-//        the first char is ALPHA/DIGIT — a leading '-' is in the allowed set but
-//        violates the first-char rule.
+//        "application/grpc-web+-proto" was incorrectly admitted because the loop
+//        checked every char for the allowed set but never checked that the first
+//        char is ALPHA/DIGIT — a leading '-' is in the allowed set but violates
+//        the first-char rule.
 // ---------------------------------------------------------------------------
 inline void TestGWE25_SuffixRejectsLeadingHyphen() {
     bool is_text = false;
@@ -1274,9 +1272,9 @@ inline void TestGWE28_ClassifyRequestH2_RejectsRootPath() {
 
 // ---------------------------------------------------------------------------
 // GWE29: BuildTrailerFrame strips CR/LF from grpc-message values.
-//        Before Fix #2, a grpc-message containing "\r\n" would land verbatim
-//        in the ASCII-encoded trailer-frame payload, breaking the wire format
-//        by creating spurious field separators inside a value.
+//        A grpc-message containing "\r\n" must not land verbatim in the
+//        ASCII-encoded trailer-frame payload, as it would create spurious
+//        field separators inside a value.
 //        The test verifies that the VALUE portion (after "grpc-message: ")
 //        contains neither CR nor LF, while field-separator "\r\n" between
 //        entries is expected and not counted as injection.
@@ -1358,10 +1356,9 @@ inline void TestGWE30_RewriteEmptyTrailersSynthesizesUnknown() {
 }
 
 // GWE31: AssignTrailersOnlyInPlace preserves caller-stamped headers.
-// Verifies Fix #2: a reject path that stamps "Connection: close" before
-// calling SynthesizeMiddlewareReject must see the header survive on the
-// Trailers-Only output (wholesale resp = MakeTrailersOnlyResponse(...) would
-// destroy it).
+// A reject path that stamps "Connection: close" before calling
+// SynthesizeMiddlewareReject must see the header survive on the Trailers-Only
+// output (wholesale resp = MakeTrailersOnlyResponse(...) would destroy it).
 inline void TestGWE31_AssignTrailersOnlyInPlace_PreservesCallerStampedHeaders() {
     HttpRequest req;
     req.http_major = 2;
@@ -1424,7 +1421,7 @@ inline void RunAllTests() {
 
     // Integration edge cases (live server)
     TestGWE11_BinaryTrailersOnlyRewriteLiveServer();
-    TestGWE12_TextModeTrailersOnlyRewriteLiveServer();   // B1 probe
+    TestGWE12_TextModeTrailersOnlyRewriteLiveServer();
     TestGWE13_SuffixPropagatesInResponseContentType();
     TestGWE14_LargeBodyBinaryPassThrough();
 

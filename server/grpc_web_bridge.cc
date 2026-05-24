@@ -204,13 +204,26 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
     // (which inherits from PROTOCOL-HTTP2): /Service/Method.
     // A path that lacks a second slash (e.g. "/" or "/Service") is malformed
     // per the gRPC-Web spec — reject with INVALID_ARGUMENT immediately.
+    // Validate that service and method tokens contain no CR/LF/NUL: path
+    // values on H1 are parsed by llhttp which tolerates bare CR/LF in
+    // header lines under permissive settings; a crafted path could inject
+    // extra headers into a forwarded H1 upstream request via grpc_service_ /
+    // grpc_method_ fields used in log formatting or upstream header writes.
+    static const auto IsValidGrpcPathToken = [](const std::string& s) {
+        for (unsigned char c : s) {
+            if (c == '\r' || c == '\n' || c == '\0') return false;
+        }
+        return true;
+    };
     if (!req.path.empty() && req.path[0] == '/') {
         const size_t slash2 = req.path.find('/', 1);
         if (slash2 != std::string::npos) {
             req.grpc_service_ = req.path.substr(1, slash2 - 1);
             req.grpc_method_ = req.path.substr(slash2 + 1);
             // Both parts must be non-empty: "/Svc/" or "//Method" are invalid.
-            if (req.grpc_service_.empty() || req.grpc_method_.empty()) {
+            if (req.grpc_service_.empty() || req.grpc_method_.empty() ||
+                !IsValidGrpcPathToken(req.grpc_service_) ||
+                !IsValidGrpcPathToken(req.grpc_method_)) {
                 req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
                 return;
             }
@@ -328,12 +341,10 @@ std::string SerializeTrailerPayload(
         const std::string lower_name = AsciiToLower(k);
         payload += lower_name;
         payload += ": ";
-        // All values — both -bin and non-bin — are forwarded verbatim from
-        // wire form. The only transformation is StripControlChars to prevent
-        // CR/LF/NUL injection into the trailer-frame grammar. For -bin values
-        // this is a no-op (base64 alphabet contains no control chars). For
-        // grpc-message it is also a no-op when callers pre-encode correctly
-        // (percent-encoded form contains no raw CR/LF/NUL).
+        // Forward the value verbatim with CR/LF/NUL stripped to prevent
+        // trailer-frame grammar injection. -bin suffix values carry
+        // base64-encoded binary metadata; they must not be re-encoded
+        // (that would corrupt the '=' padding bytes).
         payload += StripControlChars(v);
     }
     return payload;

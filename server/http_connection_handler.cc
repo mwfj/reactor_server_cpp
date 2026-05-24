@@ -640,8 +640,8 @@ HttpConnectionHandler::HttpConnectionHandler(std::shared_ptr<ConnectionHandler> 
     // directly (safe: parser_ is a member, lifetime matches).
     parser_.SetHeadersCompleteCallback([this]() {
         if (!callbacks_.resolve_route_options_callback) return;
-        // Non-const so the H1 gRPC-Web classifier hook (wired here in A2)
-        // can write is_grpc_web_ / is_grpc_ classification fields back into
+        // Non-const so the H1 gRPC-Web classifier hook can write
+        // is_grpc_web_ / is_grpc_ classification fields back into
         // the parser's request. The streaming-body-stream branch below
         // does not mutate `req`; it only reads method / path / complete.
         HttpRequest& req = parser_.GetRequest();
@@ -1585,6 +1585,10 @@ bool HttpConnectionHandler::HandleCompleteRequest(const char*& buf, size_t& rema
             HttpResponse err;
             err.Status(HttpStatus::EXPECTATION_FAILED, "Expectation Failed");
             err.Header("Connection", "close");
+            // gRPC-Web: 417 must be translated to a Trailers-Only gRPC-Web
+            // trailer frame so the client can decode the grpc-status.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, err);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, err);
             SendResponse(err);
             CloseConnection();
             return false;
@@ -2303,7 +2307,10 @@ void HttpConnectionHandler::ArmAsyncDeferredDeadline(int heartbeat_sec,
                 // captured at BeginAsyncResponse time so an H1 gRPC-Web
                 // client receives a properly framed Trailers-Only
                 // DEADLINE_EXCEEDED trailer-frame instead of a raw 504.
-                // Wraps are idempotent — no-ops on non-gRPC-Web requests.
+                // Use SynthesizeMiddlewareReject with DeadlineExceeded so the
+                // gateway-driven timeout maps to grpc-status DEADLINE_EXCEEDED(4)
+                // rather than UNAVAILABLE(14) which MaybeSynthesizeGrpcRejectFromHttpStatus
+                // would produce for HTTP 504 (GatewayTimeout kind).
                 {
                     HttpRequest synthetic_req;
                     synthetic_req.is_grpc_          = self->deferred_is_grpc_;
@@ -2311,8 +2318,9 @@ void HttpConnectionHandler::ArmAsyncDeferredDeadline(int heartbeat_sec,
                     synthetic_req.is_grpc_web_text_ = self->deferred_is_grpc_web_text_;
                     synthetic_req.grpc_web_suffix_  = self->deferred_grpc_web_suffix_;
                     synthetic_req.obs_snapshot      = self->deferred_obs_snapshot_;
-                    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
-                        synthetic_req, timeout_resp);
+                    GRPC_NAMESPACE::SynthesizeMiddlewareReject(
+                        synthetic_req, timeout_resp,
+                        GRPC_NAMESPACE::MiddlewareRejectKind::DeadlineExceeded);
                     GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
                         synthetic_req, timeout_resp);
                 }
@@ -2455,6 +2463,10 @@ bool HttpConnectionHandler::DispatchStreamingRouteFromHeaders() {
             HttpResponse err;
             err.Status(HttpStatus::EXPECTATION_FAILED, "Expectation Failed");
             err.Header("Connection", "close");
+            // gRPC-Web: 417 must be translated to a Trailers-Only gRPC-Web
+            // trailer frame so the client can decode the grpc-status.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, err);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, err);
             SendResponse(err);
             CloseConnection();
             return false;

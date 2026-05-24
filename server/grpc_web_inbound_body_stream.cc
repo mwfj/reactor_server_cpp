@@ -103,15 +103,18 @@ http::BodyStreamResult GrpcWebInboundBodyStream::Read(char* buf,
     // a stall because each re-entry drains the full decoded_buffer_
     // before calling FillRawBuffer again.
     if (bytes_read) *bytes_read = 0;
+    // aborted_decode_ is a sticky terminal: once set, ALL subsequent
+    // reads return ABORTED regardless of max_len. Check it first so
+    // a Read(buf, 0) on an aborted stream returns ABORTED, not WOULD_BLOCK.
+    if (aborted_decode_) {
+        return http::BodyStreamResult::ABORTED;
+    }
     // Per BodyStream contract: Read(buf, 0) MUST return WOULD_BLOCK, never
     // OK+0 (which would violate the "NEVER OK + bytes_read==0" invariant).
     // Text-mode with non-empty decoded_buffer_ and max_len==0 would
     // otherwise return OK+0, confusing the consumer.
     if (max_len == 0) {
         return http::BodyStreamResult::WOULD_BLOCK;
-    }
-    if (aborted_decode_) {
-        return http::BodyStreamResult::ABORTED;
     }
     if (mode_ == Mode::Binary) {
         // Transparent pass-through: gRPC-Web binary == gRPC bytes.
@@ -255,20 +258,18 @@ GrpcWebInboundBodyStream::SnapshotForSubmit() {
         decoded_estimate = 1;
     }
     snap.bytes_queued = decoded_estimate;
-    // Inner EOS + non-decodable residue (1-3 raw bytes): signal abort NOW
-    // so the codec picks the ABORT shape before any wire commit. If we
-    // report (eos=true, aborted=false, bytes_queued=1), the H2 codec
-    // commits to a Bodied shape (sends HEADERS), then the first Read
-    // returns ABORTED → RST_STREAM mid-message — a protocol violation.
-    // Setting aborted=true + bytes_queued=0 here lets the codec pick
-    // the abort path cleanly before any HEADERS are sent.
+    // Truncated base64 residue at EOS (1-3 raw bytes that cannot form a
+    // complete 4-byte group): signal aborted so dispatch sites (SendH1StreamingRequest_
+    // and SubmitStreamingRequest) abort BEFORE wire commit. bytes_queued=1 is kept
+    // so the three-shape consumer picks Bodied rather than PureBodyless (the
+    // dispatch site's abort check must fire before the wire-shape decision executes).
     if (snap.eos && raw_total > 0 && raw_total < 4) {
-        logging::Get()->debug(
-            "gRPC-Web wrapper: inner EOS with invalid base64 residue {}b — "
-            "flagging abort in snapshot (downstream OnError will report failure)",
-            raw_total);
         snap.aborted = true;
         snap.bytes_queued = 0;
+        logging::Get()->debug(
+            "gRPC-Web wrapper: inner EOS with non-decodable base64 residue {}b "
+            "— flagging aborted for dispatch-site pre-wire check",
+            raw_total);
     }
     return snap;
 }

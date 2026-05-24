@@ -704,17 +704,32 @@ static int OnFrameRecvCallback(
                     }
                 } else {
                     // Unsupported Expect value — reject with 417.
-                    // TODO: on a gRPC route (req.is_grpc_ == true) this raw
-                    // 417 HTTP status bypasses Trailers-Only synthesis.
-                    // The correct response is grpc-status:3 (INVALID_ARGUMENT)
-                    // via MaybeSynthesizeGrpcRejectFromHttpStatus before submit.
-                    // Currently unreachable on production gRPC paths (gRPC clients
-                    // do not send Expect headers), but must be fixed before any
-                    // gRPC-over-H2 path accepts an Expect header.
+                    // On gRPC / gRPC-Web routes, synthesize the Trailers-Only
+                    // trailer frame so the client gets a grpc-status instead of
+                    // a raw HTTP 417. ClassifyRequest runs inline here (normally
+                    // it runs later at line ~803) so MaybeSynthesizeGrpcRejectFromHttpStatus
+                    // can detect is_grpc_web_ / is_grpc_.
                     logging::Get()->warn("HTTP/2 stream {} unsupported Expect: {}",
                                          frame->hd.stream_id, expect);
                     if (self->Callbacks().request_count_callback)
                         self->Callbacks().request_count_callback();
+                    if (self->Callbacks().resolve_route_options_callback) {
+                        auto opts417 = self->Callbacks().resolve_route_options_callback(
+                            req.method, req.path);
+                        GRPC_NAMESPACE::ClassifyRequest(stream->GetRequest(), opts417);
+                    }
+                    {
+                        HttpResponse err417;
+                        err417.Status(HttpStatus::EXPECTATION_FAILED, "Expectation Failed");
+                        GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, err417);
+                        GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
+                            stream->GetRequest(), err417);
+                        if (self->SubmitResponse(frame->hd.stream_id, err417) == 0) {
+                            stream->MarkRejected();
+                            break;
+                        }
+                        // SubmitResponse failed — fall through to raw nghttp2 submit.
+                    }
                     // submit_response2 queues the HTTP response (END_STREAM).
                     // A silent failure here would leave the client hanging
                     // until request timeout; RST as fallback so the stream

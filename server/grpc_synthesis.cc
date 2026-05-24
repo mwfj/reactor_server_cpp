@@ -38,6 +38,15 @@ std::string PercentEncodeGrpcMessage(std::string_view message) {
 void AssignTrailersOnlyInPlace(HttpResponse& resp,
                                int grpc_status,
                                std::string_view grpc_message) {
+    // Precondition: caller must NOT have set IsGrpcWebRewritten() before
+    // calling this function. RewriteTrailersOnlyForGrpcWeb checks
+    // IsGrpcWebRewritten() as its idempotency gate — if the flag is already
+    // set, the rewrite is silently skipped and the response is emitted as
+    // a raw gRPC Trailers-Only, not as a gRPC-Web in-body trailer frame.
+    // MaybeSynthesizeGrpcRejectFromHttpStatus → SynthesizeMiddlewareReject
+    // → AssignTrailersOnlyInPlace is the canonical call chain; callers that
+    // set MarkGrpcWebRewritten() before this chain short-circuit the bridge.
+
     // Preserve all caller-stamped headers (Connection: close, CORS, etc.).
     // Header() uses set-semantics: replaces any existing grpc/ct header.
     resp.Status(HttpStatus::OK);

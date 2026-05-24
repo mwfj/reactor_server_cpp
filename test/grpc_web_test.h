@@ -193,7 +193,7 @@ inline void TestRewriteTrailersOnlyForGrpcWeb_NonGrpcWeb_NoOp() {
         "");
 }
 
-// ===== IsGrpcWebMediaType — strict media-type parser (A2 body) =====
+// ===== IsGrpcWebMediaType — strict media-type parser =====
 
 inline void TestIsGrpcWebMediaType_BareBinary() {
     bool is_text = true; std::string suffix = "stale";
@@ -375,7 +375,7 @@ inline void TestClassifyRequest_H2_GrpcWebMethod_NonPostRejected() {
         "");
 }
 
-// ===== ClassifyRequest — native gRPC strict media-type (BLOCKER A) =====
+// ===== ClassifyRequest — native gRPC strict media-type =====
 
 inline void TestClassifyRequest_AdmitsBareGrpc() {
     // "application/grpc" bare → admitted as native gRPC under protocol=auto.
@@ -797,9 +797,9 @@ inline void TestFlushAndBuildTrailerFrame_TextFlushesResidueWithPadding() {
     std::vector<std::pair<std::string, std::string>> trailers = {
         {"grpc-status", "0"}};
     std::string out = bridge.FlushAndBuildTrailerFrame(trailers);
-    // Fix #4: residue ("d", 1 byte) + raw trailer frame (19 bytes) are
-    // concatenated THEN encoded as ONE base64 blob. Encoding them as two
-    // independent segments would produce mid-stream '=' padding ("ZA==" +
+    // Residue ("d", 1 byte) + raw trailer frame (19 bytes) are concatenated
+    // THEN encoded as ONE base64 blob. Encoding them as two independent
+    // segments would produce mid-stream '=' padding ("ZA==" +
     // trailer_b64), which strict single-pass decoders truncate at the first
     // '=' — dropping the trailer frame entirely. Single encode guarantees
     // padding appears only at the very end.
@@ -1126,7 +1126,7 @@ inline void TestWrapperSnapshot_TextResidueReportsNonzero() {
         "bytes_queued=" + std::to_string(snap.bytes_queued));
 }
 
-// ===== Finding #1: DecodeAlignedFromRawBuffer padded-group fix =====
+// ===== DecodeAlignedFromRawBuffer — padded-group handling =====
 // These tests exercise the streaming text-mode decoder's handling of padded
 // groups that arrive BEFORE EOS — previously they fell through to WOULD_BLOCK
 // because the aligned decoder stopped before the padded group instead of
@@ -1390,7 +1390,7 @@ inline void TestWrapperBytesQueued_TextResidueReportsNonzero() {
         "BytesQueued=" + std::to_string(queued));
 }
 
-// ===== B1 regression: ValidateStandardBase64Strict padding rules =====
+// ===== ValidateStandardBase64Strict padding rules =====
 
 inline void TestBase64_DecodeStandard_RejectsInterleavedPadding() {
     // "AA=A" — padding byte followed by non-padding is malformed (RFC 4648).
@@ -1412,7 +1412,7 @@ inline void TestBase64_DecodeStandard_RejectsDoublePaddingWithNonPadInBetween() 
         "");
 }
 
-// ===== IMPORTANT A regression: multi-segment base64 (PROTOCOL-WEB §text mode) =====
+// ===== Multi-segment base64 (PROTOCOL-WEB text mode) =====
 
 inline void TestBase64_DecodeStandardMultiSegment_SingleSegmentNopad() {
     // A single unpadded segment ("AAAA") behaves identically to DecodeStandard.
@@ -1499,7 +1499,7 @@ inline void TestDecodeBufferedTextBody_MultiSegment() {
         " err=" + err);
 }
 
-// ===== BLOCKER B regression: EnsureGrpcResponseTrailers =====
+// ===== EnsureGrpcResponseTrailers — synthesis fallbacks =====
 // These tests exercise EnsureGrpcResponseTrailers logic indirectly via
 // BuildTrailerFrame and GrpcStatusName. The synthesis logic lives in
 // proxy_transaction.cc (deeply integrated), so we verify:
@@ -1632,7 +1632,7 @@ inline void TestIsGrpcWebMediaType_AcceptsValidSuffixTokens() {
         ok1 && ok2 && ok3, "");
 }
 
-// ===== Fix #1: SerializeTrailerPayload — -bin values are pass-through =====
+// ===== SerializeTrailerPayload — -bin values are pass-through =====
 
 inline void TestSerializeTrailerPayload_BinValuePassesThroughUnchanged() {
     // gRPC §2.2: binary metadata trailers use the "-bin" suffix convention and
@@ -1682,7 +1682,7 @@ inline void TestSerializeTrailerPayload_BinValueWithPaddingPassesThroughUnchange
         "payload=" + payload);
 }
 
-// ===== Fix #2: AssignTrailersOnlyInPlace preserves caller-stamped headers =====
+// ===== AssignTrailersOnlyInPlace — preserves caller-stamped headers =====
 
 inline void TestSynthesizeMiddlewareReject_PreservesConnectionCloseHeader() {
     // SynthesizeMiddlewareReject must NOT wholesale replace the response.
@@ -1740,7 +1740,7 @@ inline void TestHandleClassifierReject_PreservesCorsHeader() {
         " has_cors=" + std::to_string(has_cors));
 }
 
-// ===== Fix #7b: max_len=0 returns WOULD_BLOCK, never OK+0 =====
+// ===== GrpcWebInboundBodyStream::Read — max_len=0 returns WOULD_BLOCK =====
 
 inline void TestWrapperRead_MaxLenZero_ReturnsWouldBlock() {
     // Read(buf, 0, &got) must return WOULD_BLOCK (not OK+0) even when
@@ -1761,7 +1761,31 @@ inline void TestWrapperRead_MaxLenZero_ReturnsWouldBlock() {
         " got=" + std::to_string(got));
 }
 
-// ===== Fix #8: SnapshotForSubmit truncated residue flags aborted =====
+// When the stream is in terminal aborted_decode_ state, Read(max_len=0) must
+// return ABORTED — NOT WOULD_BLOCK. The aborted check comes first in Read().
+inline void TestWrapperRead_MaxLenZero_OnAbortedStream_ReturnsAborted() {
+    auto inner = detail::MakeInnerStream();
+    auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
+        inner, GrpcWebInboundBodyStream::Mode::Text);
+    // Push 2 raw bytes (not 4 — un-decodable at EOS), then EOS.
+    inner->Push("Yg");  // 2 raw base64 chars
+    inner->CloseEmpty();
+    // Drain via Read to trigger aborted_decode_ = true.
+    char buf[16];
+    size_t got = 0;
+    // First read: FillRawBuffer → DecodeAlignedFromRawBuffer sees residue < 4 at EOS.
+    wrapper->Read(buf, sizeof(buf), &got);
+    // Now stream is aborted. Read with max_len=0 must return ABORTED, not WOULD_BLOCK.
+    got = 99;
+    auto rc = wrapper->Read(buf, 0, &got);
+    TestFramework::RecordTest(
+        "Wrapper text mode: Read(max_len=0) on aborted stream returns ABORTED",
+        rc == http::BodyStreamResult::ABORTED && got == 0,
+        "rc=" + std::to_string(static_cast<int>(rc)) +
+        " got=" + std::to_string(got));
+}
+
+// ===== SnapshotForSubmit truncated residue flags aborted =====
 
 inline void TestGrpcWebInboundBodyStream_TextMode_TruncatedResidueAtEosFlagsAbortInSnapshot() {
     // When EOS arrives with 1-3 un-decodable raw bytes in the residue buffer,
@@ -1785,7 +1809,7 @@ inline void TestGrpcWebInboundBodyStream_TextMode_TruncatedResidueAtEosFlagsAbor
         " bytes_queued=" + std::to_string(snap.bytes_queued));
 }
 
-// ===== Fix #6: RewriteTrailersOnlyForGrpcWeb UNKNOWN synthesis sets snapshot =====
+// ===== RewriteTrailersOnlyForGrpcWeb — UNKNOWN synthesis updates snapshot =====
 
 inline void TestRewriteTrailersOnlyForGrpcWeb_EmptyTrailers_SetsSnapshotUnknown() {
     // When RewriteTrailersOnlyForGrpcWeb encounters a Trailers-Only response
@@ -1836,11 +1860,10 @@ inline void RunAllTests() {
     TestBase64_DecodeStandard_RejectsNonMultipleOf4();
     TestBase64_DecodeStandard_RejectsInvalidChar();
     TestBase64_DecodeStandard_RejectsMisplacedPadding();
-    // B1 regression: padding interleaving
     TestBase64_DecodeStandard_RejectsInterleavedPadding();
     TestBase64_DecodeStandard_RejectsDoublePaddingWithNonPadInBetween();
     TestRewriteTrailersOnlyForGrpcWeb_NonGrpcWeb_NoOp();
-    // A2 — strict media-type parser
+    // gRPC-Web media-type parser
     TestIsGrpcWebMediaType_BareBinary();
     TestIsGrpcWebMediaType_BareText();
     TestIsGrpcWebMediaType_BinaryProto();
@@ -1852,37 +1875,37 @@ inline void RunAllTests() {
     TestIsGrpcWebMediaType_RejectsPlainGrpc();
     TestIsGrpcWebMediaType_RejectsEmpty();
     TestIsGrpcWebMediaType_PlusSuffixWithParam();
-    // B2 regression: bare '+' and invalid suffix chars rejected
+    // Bare '+' and invalid suffix chars rejected
     TestIsGrpcWebMediaType_RejectsBarePlusBinary();
     TestIsGrpcWebMediaType_RejectsBarePlusText();
     TestIsGrpcWebMediaType_RejectsSuffixWithSlash();
     TestIsGrpcWebMediaType_RejectsSuffixWithAt();
     TestIsGrpcWebMediaType_AcceptsValidSuffixTokens();
-    // A2 — H2 classifier extension
+    // H2 classifier extension for gRPC-Web
     TestClassifyRequest_H2_BridgeEnabled_AdmitsGrpcWebBinary();
     TestClassifyRequest_H2_BridgeEnabled_AdmitsGrpcWebText();
     TestClassifyRequest_H2_BridgeDisabled_RejectsGrpcWeb();
     TestClassifyRequest_H2_RestProtocol_SuppressesGrpcWeb();
     TestClassifyRequest_H2_GrpcWebMethod_NonPostRejected();
-    // BLOCKER A — native gRPC strict media-type parser
+    // Native gRPC strict media-type parser
     TestClassifyRequest_AdmitsBareGrpc();
     TestClassifyRequest_AdmitsGrpcPlusProto();
     TestClassifyRequest_RejectsGrpcWebsocketAsAuto();
     TestClassifyRequest_RejectsGrpcWebExtrasAsAuto();
     TestClassifyRequest_RejectsGrpcFooAsAuto();
-    // IMPORTANT B — empty service/method path segment rejection
+    // Empty service/method path segment rejection
     TestClassifyRequest_EmptyServiceRejected();
     TestClassifyRequest_EmptyMethodRejected();
     TestMaybeClassifyGrpcWebOnH1_EmptyServiceRejected();
     TestMaybeClassifyGrpcWebOnH1_EmptyMethodRejected();
-    // A2 — H1 hook
+    // H1 classifier hook for gRPC-Web
     TestMaybeClassifyGrpcWebOnH1_AdmitsBinary();
     TestMaybeClassifyGrpcWebOnH1_RejectsRawGrpc();
     TestMaybeClassifyGrpcWebOnH1_BridgeDisabled_NoOp();
     TestMaybeClassifyGrpcWebOnH1_H2RequestNoOp();
     TestMaybeClassifyGrpcWebOnH1_NonPostRejected();
     TestMaybeClassifyGrpcWebOnH1_BadGrpcTimeoutRejected();
-    // A3 — bridge class + trailer-frame + rewrite + error factory
+    // Bridge class: trailer-frame, rewrite, error factory
     TestBuildTrailerFrame_SingleStatusByteExact();
     TestBuildTrailerFrame_MultiLineByteExact();
     TestBuildTrailerFrame_GrpcMessagePassthrough_NoDoubleEncoding();
@@ -1906,7 +1929,7 @@ inline void RunAllTests() {
     TestRewrite_NonTrailersOnly_NoOp();
     TestRewrite_AlreadyRewritten_NoOp();
     TestMakeGrpcWebErrorResponse_BodyIsTrailerFrame();
-    // A4a — decorator Read matrix + Snapshot residue
+    // Inbound body stream decorator: Read matrix + Snapshot residue
     TestWrapperRead_BinaryPassthrough();
     TestWrapperRead_TextReturnsWouldBlockOnEmptyResidue();
     TestWrapperRead_TextCleanEos();
@@ -1915,13 +1938,13 @@ inline void RunAllTests() {
     TestWrapperRead_TextEosWithFinalPadGroup();
     TestWrapperRead_TextDecodeFailureAborts();
     TestWrapperSnapshot_TextResidueReportsNonzero();
-    // Finding #1: padded-group decode before EOS
+    // Padded-group decode before EOS
     TestWrapperRead_TextMode_PaddedShortSegment_BeforeEos();
     TestWrapperRead_TextMode_MultiPaddedSegments_AtEos();
     TestWrapperRead_TextMode_PaddedSegmentSplit_Across_Reads();
     // Integration tests live in grpc_proxy_test.h's wire-level harness
     // for cross-component validation against the actual H2 codec.
-    // IMPORTANT A: multi-segment base64 (PROTOCOL-WEB text-mode streaming)
+    // Multi-segment base64 (text-mode streaming)
     TestBase64_DecodeStandardMultiSegment_SingleSegmentNopad();
     TestBase64_DecodeStandardMultiSegment_SingleSegmentWithPad();
     TestBase64_DecodeStandardMultiSegment_PaddedThenPadded();
@@ -1929,34 +1952,34 @@ inline void RunAllTests() {
     TestBase64_DecodeStandardMultiSegment_RejectsInvalidChar();
     TestBase64_DecodeStandardMultiSegment_EmptyInput();
     TestDecodeBufferedTextBody_MultiSegment();
-    // BLOCKER B: EnsureGrpcResponseTrailers synthesis paths
+    // EnsureGrpcResponseTrailers synthesis paths
     TestEnsureGrpcResponseTrailers_SynthesizesWhenOnlyCustomTrailers();
     TestEnsureGrpcResponseTrailers_SynthesizesWhenMalformedStatus();
     TestEnsureGrpcResponseTrailers_OutOfRangeStatus();
     TestEnsureGrpcResponseTrailers_PreservesValidStatus();
-    // --- xhigh review fix regression tests ---
-    // F1: GrpcWebBridge::Reset clears partial_outbound_buffer_ residue.
+    // GrpcWebBridge::Reset clears partial_outbound_buffer_ residue.
     TestBridge_ResetClearsResidue();
-    // F2: DecodeBufferedTextBody decoded size != pre-decode size (caller must update CL).
+    // DecodeBufferedTextBody decoded size != pre-decode size (caller must update CL).
     TestBridge_DecodeBufferedTextBody_ReturnsCorrectSize();
-    // F3: Empty trailer frame is syntactically valid but has no grpc-status.
+    // Empty trailer frame is syntactically valid but has no grpc-status.
     TestBuildTrailerFrame_EmptyTrailers_IsValidButMissingStatus();
-    // F5: base64::DecodeStandard rejects size > INT_MAX.
+    // base64::DecodeStandard rejects size > INT_MAX.
     TestBase64_DecodeStandard_RejectsHugeInput();
-    // F7: BytesQueued clamp mirrors SnapshotForSubmit.
+    // BytesQueued clamp mirrors SnapshotForSubmit.
     TestWrapperBytesQueued_TextResidueReportsNonzero();
-    // --- round-7 review fix regression tests ---
-    // Fix #1: -bin trailer values pass through without double-encoding.
+    // -bin trailer values pass through without double-encoding.
     TestSerializeTrailerPayload_BinValuePassesThroughUnchanged();
     TestSerializeTrailerPayload_BinValueWithPaddingPassesThroughUnchanged();
-    // Fix #2: AssignTrailersOnlyInPlace preserves caller-stamped headers.
+    // AssignTrailersOnlyInPlace preserves caller-stamped headers.
     TestSynthesizeMiddlewareReject_PreservesConnectionCloseHeader();
     TestHandleClassifierReject_PreservesCorsHeader();
-    // Fix #6: RewriteTrailersOnlyForGrpcWeb UNKNOWN synthesis marks rewritten.
+    // RewriteTrailersOnlyForGrpcWeb UNKNOWN synthesis marks rewritten.
     TestRewriteTrailersOnlyForGrpcWeb_EmptyTrailers_SetsSnapshotUnknown();
-    // Fix #7b: max_len=0 returns WOULD_BLOCK, never OK+0.
+    // max_len=0 returns WOULD_BLOCK, never OK+0.
     TestWrapperRead_MaxLenZero_ReturnsWouldBlock();
-    // Fix #8: SnapshotForSubmit flags aborted on truncated text residue at EOS.
+    // max_len=0 on aborted stream returns ABORTED (not WOULD_BLOCK).
+    TestWrapperRead_MaxLenZero_OnAbortedStream_ReturnsAborted();
+    // SnapshotForSubmit: truncated text residue at EOS dispatches abort at wire-commit sites.
     TestGrpcWebInboundBodyStream_TextMode_TruncatedResidueAtEosFlagsAbortInSnapshot();
 }
 

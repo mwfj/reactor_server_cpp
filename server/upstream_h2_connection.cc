@@ -1669,6 +1669,7 @@ int32_t UpstreamH2Connection::SubmitStreamingRequest(
     // the HEADERS frame. EmptyBodyWithTrailers and Bodied both use the
     // non-null-provider path (StreamingDataSourceReadCallback).
     const auto snap = body_stream->SnapshotForSubmit();
+
     const bool pure_bodyless =
         snap.eos && !snap.has_trailers && snap.bytes_queued == 0;
 

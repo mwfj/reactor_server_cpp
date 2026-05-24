@@ -3822,7 +3822,7 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
             // on a gRPC route, malformed grpc-timeout, sub-ms timeout)
             // would otherwise contact the upstream or run middleware on
             // structurally invalid input. FinalizeIfSnapshot owns both
-            // both gRPC wraps (MaybeSynthesizeGrpcRejectFromHttpStatus
+            // gRPC wraps (MaybeSynthesizeGrpcRejectFromHttpStatus
             // + RewriteTrailersOnlyForGrpcWeb) for H1 paths
             // — see the wrap-ownership asymmetry note above the H2
             // submit lambda. H2 carries through Http2Session's existing

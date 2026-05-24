@@ -252,6 +252,9 @@ Malformed inbound (e.g. invalid base64 in text mode) maps to `RESULT_PARSE_ERROR
 | Trailer-status retry only for Trailers-Only shape (zero body bytes) | DATA-then-trailers with body forwarded cannot be retried — body was already sent to client. |
 | Trailer forwarding overrides operator `forward_trailers` knob | By design — gRPC requires trailers regardless. Non-gRPC routes still respect the operator setting. |
 | `proxy.protocol` change requires restart | Live SIGHUP cannot toggle the mode for an already-registered route. The "restart required" warning fires on the affected fields. |
+| H2 async safety-cap (`http2.max_concurrent_streams` or `async_stream_timeout_ms`) expires a gRPC-Web stream with a bare RST_STREAM | The cap fires `NGHTTP2_CANCEL` without a Trailers-Only `grpc-status: 14` (UNAVAILABLE) HEADERS frame first — gRPC-Web clients see the abort as UNKNOWN/INTERNAL. A `TODO:` is in `server/http2_session.cc::ResetExpiredStreams`. Until fixed, size the async timeout generously relative to the upstream's p99 latency. |
+| H2 `Expect:` value rejection on a gRPC stream emits raw HTTP 417 instead of Trailers-Only `INVALID_ARGUMENT` | gRPC clients never send `Expect:` headers in practice, so this path is unreachable from production traffic. The fix requires routing the 417 through `MaybeSynthesizeGrpcRejectFromHttpStatus` at the H2 Expect-handling site in `server/http2_session.cc`. |
+| `Expect: 100-continue` on an H1 gRPC-Web route sends `100 Continue` before the client forwards the body | The gateway correctly issues `100 Continue` per RFC 7231 §5.1.1 on the streaming path. Clients that withhold the body until receiving `100` will not observe a Trailers-Only response until they send the body. This is correct behavior; no workaround is needed for well-formed clients. |
 
 ## Troubleshooting
 
