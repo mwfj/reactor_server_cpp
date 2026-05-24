@@ -1479,6 +1479,13 @@ void HttpConnectionHandler::HandleParseError() {
     switch (parser_.GetErrorType()) {
         case HttpParser::ParseError::BODY_TOO_LARGE:
             err_resp = HttpResponse::PayloadTooLarge();
+            // gRPC-Web: body-too-large must become a Trailers-Only
+            // RESOURCE_EXHAUSTED frame, not a raw HTTP 413.
+            // The H1 classifier ran at headers-complete so is_grpc_web_ is set.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                parser_.GetRequest(), err_resp);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
+                parser_.GetRequest(), err_resp);
             break;
         case HttpParser::ParseError::HEADER_TOO_LARGE:
             err_resp = HttpResponse::HeaderTooLarge();

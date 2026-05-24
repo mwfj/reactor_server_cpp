@@ -1260,6 +1260,15 @@ void Http2ConnectionHandler::OnRawData(
     // Send pending frames (responses, WINDOW_UPDATEs, etc.)
     session_->SendPendingFrames();
 
+    // After the initial flush, send deferred RST_STREAMs for rejected
+    // buffered-route streams (e.g. Expect-reject with a gRPC-Web body).
+    // These were marked RstPendingAfterResponse() instead of submitting
+    // RST inline so the RST arrives AFTER the response DATA + END_STREAM
+    // rather than racing them. SendPendingFrames above has now serialized
+    // the complete response; DrainRstPendingAfterResponse submits the RST
+    // and flushes it in one additional SendPendingFrames call.
+    session_->DrainRstPendingAfterResponse();
+
     // Drain post-receive tasks (e.g. streaming-sender finalisers
     // deferred from inside ReceiveData). Runs AFTER the flush so
     // FindStream / stream_close_error_codes_ reflect the final state

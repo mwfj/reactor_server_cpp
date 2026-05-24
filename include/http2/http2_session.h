@@ -190,6 +190,11 @@ public:
     void ResetStream(int32_t stream_id, uint32_t error_code);
     int ResumeStreamData(int32_t stream_id);
 
+    // Drain deferred RST_STREAMs for rejected, response-submitted streams.
+    // Called from OnRawData after SendPendingFrames so the RST goes out after
+    // the response DATA + END_STREAM, not before (which would race DATA frames).
+    void DrainRstPendingAfterResponse();
+
     // Check if the session is still alive
     bool IsAlive() const;
 

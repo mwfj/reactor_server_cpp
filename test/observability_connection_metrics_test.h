@@ -494,8 +494,18 @@ inline void TestNetAcceptedIsMonotonic() {
             ::close(fd);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        // Let the dispatcher drain the accept queue.
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        // Poll until the dispatcher drains the accept queue or 2 s elapse.
+        // A fixed 200 ms sleep is insufficient on slow CI runners.
+        {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (std::chrono::steady_clock::now() < deadline) {
+                auto snap_poll = fix.manager->meter_provider()->Snapshot();
+                double delta_poll = SumCounter(snap_poll,
+                    "reactor.net.connections.accepted") - accepted_before;
+                if (delta_poll >= static_cast<double>(N)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
 
         auto snap_after = fix.manager->meter_provider()->Snapshot();
         double accepted_after = SumCounter(snap_after,

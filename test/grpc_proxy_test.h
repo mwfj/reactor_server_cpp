@@ -2603,7 +2603,8 @@ inline void TestGW16b_H1UpstreamGrpcStatusTrailerNoDeclaration() {
             if (client_fd < 0) return;
             // Read until the HTTP request headers end (\r\n\r\n).
             std::string req_buf;
-            char drain_buf[4096];
+            static constexpr size_t kDrainBufBytes = 4096;
+            char drain_buf[kDrainBufBytes];
             while (req_buf.find("\r\n\r\n") == std::string::npos) {
                 ssize_t n = recv(client_fd, drain_buf, sizeof(drain_buf), 0);
                 if (n <= 0) break;
@@ -2772,6 +2773,510 @@ inline void TestGW18_GrpcWebOversizeContentLengthEmitsResourceExhaustedTrailerFr
     }
 }
 
+// ---------------------------------------------------------------------------
+// GW17: H1 gRPC-Web text-mode proxy: client sends a body with invalid base64
+//       characters ("!!!!").  ProxyTransaction::Start decodes the buffered
+//       text body before submission; DecodeBufferedTextBody returns false and
+//       LocalAbortAndDeliver(RESULT_PARSE_ERROR, INTERNAL, ...) fires.  The
+//       gateway must respond with HTTP 200 + an in-body gRPC-Web trailer frame
+//       containing grpc-status: 13 (INTERNAL), NOT grpc-status: 8
+//       (RESOURCE_EXHAUSTED).
+//
+//       Exercises the buffered text decode failure → INTERNAL path that the
+//       snap.aborted guard mirrors for streaming routes.  End-to-end coverage
+//       of the gRPC-Web decode-failure → INTERNAL emission chain.
+// ---------------------------------------------------------------------------
+inline void TestGW17_H1ProxyTextInvalidBase64EmitsInternalTrailerFrame() {
+    std::cout << "\n[TEST] GW17: H1 gRPC-Web proxy buffered text: invalid base64 → "
+                 "HTTP 200 + trailer frame grpc-status:13 (INTERNAL)..."
+              << std::endl;
+    try {
+        // Backend: H1 server that would echo 200, but the decode failure fires
+        // before the request reaches the upstream.
+        ServerConfig backend_cfg;
+        backend_cfg.bind_host      = "127.0.0.1";
+        backend_cfg.bind_port      = 0;
+        backend_cfg.worker_threads = 2;
+        backend_cfg.http2.enabled  = false;
+        HttpServer backend(backend_cfg);
+        backend.Post("/svc.Txt/Unary",
+                     [](const HttpRequest&, HttpResponse& resp) {
+                         resp.Status(200).Header("content-type", "application/grpc");
+                     });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        // Gateway: H1 inbound, buffered proxy (default), gRPC-Web enabled.
+        UpstreamConfig uc =
+            MakeGrpcProxyUpstreamConfig("127.0.0.1", backend_runner.GetPort(),
+                                        "/svc.Txt/Unary");
+        uc.proxy.grpc_web.enabled = true;
+
+        ServerConfig gw_cfg;
+        gw_cfg.bind_host      = "127.0.0.1";
+        gw_cfg.bind_port      = 0;
+        gw_cfg.worker_threads = 2;
+        gw_cfg.http2.enabled  = false;
+        gw_cfg.upstreams.push_back(std::move(uc));
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+        const int gw_port = gw_runner.GetPort();
+
+        // "!!!!" contains invalid base64 characters — rejected by
+        // DecodeBufferedTextBody → LocalAbortAndDeliver(RESULT_PARSE_ERROR).
+        const std::string bad_b64 = "!!!!";
+        const std::string request =
+            "POST /svc.Txt/Unary HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/grpc-web-text\r\n"
+            "Content-Length: " + std::to_string(bad_b64.size()) + "\r\n"
+            "Connection: close\r\n"
+            "\r\n" + bad_b64;
+
+        const std::string raw = TestHttpClient::SendHttpRequest(gw_port, request, 5000);
+        bool pass = true;
+        std::string err;
+
+        if (raw.empty()) {
+            pass = false; err = "empty response (timeout or connect failure)";
+        } else {
+            const bool got_200 = TestHttpClient::HasStatus(raw, 200);
+            if (!got_200) {
+                auto lf = raw.find('\n');
+                err += "expected HTTP 200, got: '" +
+                       (lf != std::string::npos ? raw.substr(0, lf) : raw) + "'; ";
+                pass = false;
+            }
+            if (got_200) {
+                // The request content-type is grpc-web-text so the gateway
+                // mirrors that encoding in the response — the response body
+                // is base64-encoded binary.  Decode it first, then search
+                // for the 0x80 in-body trailer frame marker.
+                const std::string encoded_body = TestHttpClient::ExtractBody(raw);
+                std::string body;
+                if (!UTIL_NAMESPACE::DecodeStandard(encoded_body, &body)) {
+                    pass = false;
+                    err += "body is not valid base64; encoded='" +
+                           encoded_body.substr(0, 80) + "'; ";
+                } else {
+                    const size_t frame_pos = body.find('\x80');
+                    if (frame_pos == std::string::npos || body.size() < frame_pos + 6) {
+                        pass = false;
+                        err += "0x80 trailer frame marker not found; body.size=" +
+                               std::to_string(body.size()) + " encoded='" +
+                               encoded_body.substr(0, 80) + "'; ";
+                    } else {
+                        const std::string payload = body.substr(frame_pos + 5);
+                        if (payload.find("grpc-status: 13") == std::string::npos &&
+                            payload.find("grpc-status:13") == std::string::npos) {
+                            pass = false;
+                            err += "grpc-status:13 (INTERNAL) not found; payload='" +
+                                   payload.substr(0, 80) + "'; ";
+                        }
+                        if (payload.find("grpc-status: 8") != std::string::npos ||
+                            payload.find("grpc-status:8") != std::string::npos) {
+                            pass = false;
+                            err += "got RESOURCE_EXHAUSTED(8) instead of INTERNAL(13); ";
+                        }
+                    }
+                }
+            }
+        }
+
+        TestFramework::RecordTest(
+            "GW17: H1 gRPC-Web proxy text: invalid base64 → 200 + trailer frame grpc-status:13",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW17: H1 gRPC-Web proxy text: invalid base64 → 200 + trailer frame grpc-status:13",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GW19: H2 gRPC-Web client sends a DATA body that exceeds max_body_size.
+//       The gateway must respond with HTTP 200 + an in-body gRPC-Web trailer
+//       frame with grpc-status: 8 (RESOURCE_EXHAUSTED) rather than an opaque
+//       RST_STREAM.
+//
+//       Exercises the DATA-overflow synthesis block in Http2Session's
+//       on_data_chunk_recv_callback (buffered-route path).
+// ---------------------------------------------------------------------------
+inline void TestGW19_H2DataOverflowEmitsResourceExhaustedTrailerFrame() {
+    std::cout << "\n[TEST] GW19: H2 gRPC-Web DATA overflow → "
+                 "HTTP 200 + trailer frame grpc-status:8 (RESOURCE_EXHAUSTED)..."
+              << std::endl;
+    try {
+        ServerConfig cfg;
+        cfg.bind_host      = "127.0.0.1";
+        cfg.bind_port      = 0;
+        cfg.worker_threads = 2;
+        cfg.http2.enabled  = true;
+        cfg.max_body_size  = 32;  // tiny cap so a 64-byte body overflows
+
+        HttpServer server(cfg);
+
+        http::RouteOptions opts;
+        opts.protocol         = http::RouteProtocol::Grpc;
+        opts.grpc_web_enabled = true;
+        server.RouteAsync(
+            "POST", "/svc.Data/Unary",
+            [](const HttpRequest&,
+               HttpRouter::InterimResponseSender,
+               HttpRouter::ResourcePusher,
+               HttpRouter::StreamingResponseSender,
+               HttpRouter::AsyncCompletionCallback complete) {
+                HttpResponse resp;
+                resp.Status(200);
+                complete(std::move(resp));
+            }, opts);
+
+        TestServerRunner<HttpServer> runner(server);
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", runner.GetPort())) {
+            pass = false; err = "connect failed";
+        } else {
+            // 64-byte body exceeds the 32-byte cap.  The DATA callback fires
+            // and must synthesize the trailer frame before RST'ing the stream.
+            const std::string big_body(64, '\x00');
+            auto resp = client.SendRequest(
+                "POST", "/svc.Data/Unary", big_body,
+                {{"content-type", "application/grpc-web"}});
+            if (resp.error) { pass = false; err += "client error; "; }
+            if (resp.status != 200) {
+                pass = false;
+                err += "status=" + std::to_string(resp.status) + "; ";
+            }
+            if (resp.status == 200) {
+                // In-body trailer frame starts with 0x80
+                if (resp.body.size() < 5 ||
+                    static_cast<unsigned char>(resp.body[0]) != 0x80) {
+                    pass = false;
+                    err += "200 response without 0x80 trailer frame; body.size=" +
+                           std::to_string(resp.body.size()) + "; ";
+                } else {
+                    const std::string payload = resp.body.substr(5);
+                    if (payload.find("grpc-status: 8") == std::string::npos &&
+                        payload.find("grpc-status:8") == std::string::npos) {
+                        pass = false;
+                        err += "grpc-status:8 (RESOURCE_EXHAUSTED) not found; payload='" +
+                               payload.substr(0, 80) + "'; ";
+                    }
+                }
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "GW19: H2 gRPC-Web DATA overflow → 200 + trailer frame grpc-status:8",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW19: H2 gRPC-Web DATA overflow → 200 + trailer frame grpc-status:8",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GW20: H2 gRPC-Web client sends Content-Length exceeding max_body_size.
+//       The gateway detects the oversize at HEADERS-complete time (before any
+//       DATA arrives) and must respond with HTTP 200 + an in-body gRPC-Web
+//       trailer frame with grpc-status: 8 (RESOURCE_EXHAUSTED) rather than an
+//       opaque RST_STREAM.
+//
+//       Exercises the Content-Length overflow synthesis block in Http2Session's
+//       on_frame_recv_callback HEADERS case (buffered-route path).
+// ---------------------------------------------------------------------------
+inline void TestGW20_H2ContentLengthOverflowEmitsResourceExhaustedTrailerFrame() {
+    std::cout << "\n[TEST] GW20: H2 gRPC-Web Content-Length overflow → "
+                 "HTTP 200 + trailer frame grpc-status:8 (RESOURCE_EXHAUSTED)..."
+              << std::endl;
+    try {
+        ServerConfig cfg;
+        cfg.bind_host      = "127.0.0.1";
+        cfg.bind_port      = 0;
+        cfg.worker_threads = 2;
+        cfg.http2.enabled  = true;
+        cfg.max_body_size  = 32;  // tiny cap so content-length:128 fires 413
+
+        HttpServer server(cfg);
+
+        http::RouteOptions opts;
+        opts.protocol         = http::RouteProtocol::Grpc;
+        opts.grpc_web_enabled = true;
+        server.RouteAsync(
+            "POST", "/svc.CL/Unary",
+            [](const HttpRequest&,
+               HttpRouter::InterimResponseSender,
+               HttpRouter::ResourcePusher,
+               HttpRouter::StreamingResponseSender,
+               HttpRouter::AsyncCompletionCallback complete) {
+                HttpResponse resp;
+                resp.Status(200);
+                complete(std::move(resp));
+            }, opts);
+
+        TestServerRunner<HttpServer> runner(server);
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", runner.GetPort())) {
+            pass = false; err = "connect failed";
+        } else {
+            // Send HEADERS with content-length: 128 (exceeds 32-byte cap)
+            // AND a body of exactly 128 bytes so nghttp2's CL validation
+            // (nghttp2_http.c:602 content_length != recv_content_length) passes.
+            // Without the matching body length, nghttp2 fires a session-level
+            // GOAWAY before our response reaches the client.
+            //
+            // The server's HEADERS-time CL check fires first (line 607 of
+            // http2_session.cc) and sends the 200+trailer-frame response,
+            // marking the stream rejected. Subsequent DATA frames on the
+            // rejected stream are refunded and discarded; END_STREAM on the
+            // final DATA frame triggers nghttp2's CL validation against
+            // recv_content_length=128 == content_length=128, which passes.
+            const std::string body_128(128, '\x00');
+            auto resp = client.SendRequest(
+                "POST", "/svc.CL/Unary", body_128,
+                {{"content-type", "application/grpc-web"},
+                 {"content-length", "128"}});
+            if (resp.error) { pass = false; err += "client error; "; }
+            if (resp.status != 200) {
+                pass = false;
+                err += "status=" + std::to_string(resp.status) + "; ";
+            }
+            if (resp.status == 200) {
+                if (resp.body.size() < 5 ||
+                    static_cast<unsigned char>(resp.body[0]) != 0x80) {
+                    pass = false;
+                    err += "200 response without 0x80 trailer frame; body.size=" +
+                           std::to_string(resp.body.size()) + "; ";
+                } else {
+                    const std::string payload = resp.body.substr(5);
+                    if (payload.find("grpc-status: 8") == std::string::npos &&
+                        payload.find("grpc-status:8") == std::string::npos) {
+                        pass = false;
+                        err += "grpc-status:8 (RESOURCE_EXHAUSTED) not found; payload='" +
+                               payload.substr(0, 80) + "'; ";
+                    }
+                }
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "GW20: H2 gRPC-Web Content-Length overflow → 200 + trailer frame grpc-status:8",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW20: H2 gRPC-Web Content-Length overflow → 200 + trailer frame grpc-status:8",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GW21: H2 gRPC-Web text-mode proxy: client sends a body with a truncated
+//       base64 group (3 bytes).  The GrpcWebInboundBodyStream wrapper detects
+//       the non-decodable residue at EOS and sets snap.aborted=true.  The H2
+//       pre-commit guard in SubmitStreamingRequest must classify this as
+//       RESULT_PARSE_ERROR (→ grpc-status: 13 INTERNAL), NOT as
+//       RESULT_REQUEST_BODY_LIMIT_EXCEEDED (→ grpc-status: 8 RESOURCE_EXHAUSTED).
+//
+//       Exercises the BLOCKER #3 fix: IsGrpcWebBridgeDecodeFailureReason in
+//       the snap.aborted branch of SubmitStreamingRequest.
+// ---------------------------------------------------------------------------
+inline void TestGW21_H2StreamingTextTruncatedBase64EmitsInternalTrailerFrame() {
+    std::cout << "\n[TEST] GW21: H2 gRPC-Web streaming text: truncated base64 residue → "
+                 "HTTP 200 + trailer frame grpc-status:13 (INTERNAL)..."
+              << std::endl;
+    try {
+        // Backend: H1 server, accepts connections.  The abort fires before
+        // the request reaches the upstream so the backend does not need to
+        // send any specific response.
+        ServerConfig backend_cfg;
+        backend_cfg.bind_host      = "127.0.0.1";
+        backend_cfg.bind_port      = 0;
+        backend_cfg.worker_threads = 2;
+        backend_cfg.http2.enabled  = false;
+        HttpServer backend(backend_cfg);
+        backend.Post("/svc.Txt/Unary",
+                     [](const HttpRequest&, HttpResponse& resp) {
+                         resp.Status(200).Header("content-type", "application/grpc");
+                     });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        // Gateway: H2 inbound, streaming proxy, gRPC-Web enabled.
+        UpstreamConfig uc =
+            MakeGrpcProxyUpstreamConfig("127.0.0.1", backend_runner.GetPort(),
+                                        "/svc.Txt/Unary");
+        uc.proxy.grpc_web.enabled = true;
+
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+        gw_cfg.upstreams.push_back(std::move(uc));
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
+            pass = false; err = "connect failed";
+        } else {
+            // "AAA" is 3 bytes — a truncated base64 group.  The wrapper
+            // sets snap.aborted=true at snapshot time; the H2 pre-commit
+            // guard must produce INTERNAL(13), not RESOURCE_EXHAUSTED(8).
+            const std::string truncated_b64 = "AAA";
+            auto resp = client.SendRequest(
+                "POST", "/svc.Txt/Unary", truncated_b64,
+                {{"content-type", "application/grpc-web-text"}});
+            if (resp.error) { pass = false; err += "client error; "; }
+            if (resp.status != 200) {
+                pass = false;
+                err += "status=" + std::to_string(resp.status) + "; ";
+            }
+            if (resp.status == 200) {
+                // The inbound content-type is grpc-web-text so the gateway
+                // base64-encodes the response body.  Decode it first, then
+                // search for the 0x80 in-body trailer frame marker.
+                std::string body;
+                if (!UTIL_NAMESPACE::DecodeStandard(resp.body, &body)) {
+                    pass = false;
+                    err += "H2 response body not valid base64; encoded='" +
+                           resp.body.substr(0, 80) + "'; ";
+                } else if (body.size() < 5 ||
+                           static_cast<unsigned char>(body[0]) != 0x80) {
+                    pass = false;
+                    err += "0x80 trailer frame marker not found; decoded.size=" +
+                           std::to_string(body.size()) + " encoded='" +
+                           resp.body.substr(0, 80) + "'; ";
+                } else {
+                    const std::string payload = body.substr(5);
+                    if (payload.find("grpc-status: 13") == std::string::npos &&
+                        payload.find("grpc-status:13") == std::string::npos) {
+                        pass = false;
+                        err += "grpc-status:13 (INTERNAL) not found; payload='" +
+                               payload.substr(0, 80) + "'; ";
+                    }
+                    if (payload.find("grpc-status: 8") != std::string::npos ||
+                        payload.find("grpc-status:8") != std::string::npos) {
+                        pass = false;
+                        err += "got RESOURCE_EXHAUSTED(8) instead of INTERNAL(13); ";
+                    }
+                }
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "GW21: H2 gRPC-Web streaming text: truncated base64 → 200 + trailer frame grpc-status:13",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW21: H2 gRPC-Web streaming text: truncated base64 → 200 + trailer frame grpc-status:13",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GW22: H2 gRPC-Web route: unsupported Expect value is rejected as a
+//       Trailers-Only gRPC-Web trailer frame, and the server sends a cleanup
+//       RST_STREAM after the response to avoid leaving the request side open.
+//
+//       Without the RST fix, the server sends the 417-synthesis response with
+//       END_STREAM on the response side but keeps the H2 stream half-open,
+//       waiting for more DATA from the client.  The cleanup RST closes the
+//       request side so the client's stream finishes promptly.
+//
+//       We verify: HTTP 200, in-body trailer frame with grpc-status: 9
+//       (FAILED_PRECONDITION), and the stream finishes cleanly (no timeout).
+// ---------------------------------------------------------------------------
+inline void TestGW22_H2ExpectRejectionEmitsGrpcWebTrailerFrameAndCleansUp() {
+    std::cout << "\n[TEST] GW22: H2 gRPC-Web unsupported Expect → "
+                 "200 + trailer frame grpc-status:9 + cleanup RST..."
+              << std::endl;
+    try {
+        ServerConfig cfg;
+        cfg.bind_host      = "127.0.0.1";
+        cfg.bind_port      = 0;
+        cfg.worker_threads = 2;
+        cfg.http2.enabled  = true;
+        HttpServer server(cfg);
+
+        http::RouteOptions opts;
+        opts.protocol         = http::RouteProtocol::Grpc;
+        opts.grpc_web_enabled = true;
+        server.RouteAsync(
+            "POST", "/svc.Exp/Unary",
+            [](const HttpRequest&,
+               HttpRouter::InterimResponseSender,
+               HttpRouter::ResourcePusher,
+               HttpRouter::StreamingResponseSender,
+               HttpRouter::AsyncCompletionCallback complete) {
+                HttpResponse resp;
+                resp.Status(200);
+                complete(std::move(resp));
+            }, opts);
+
+        TestServerRunner<HttpServer> runner(server);
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", runner.GetPort())) {
+            pass = false; err = "connect failed";
+        } else {
+            // Send HEADERS with an unsupported Expect value and a body
+            // (so END_STREAM is NOT on the HEADERS frame).  The server must
+            // send the rejection response AND an RST to cleanly close the
+            // request side.
+            const std::string pending_body(16, '\x00');
+            auto resp = client.SendRequest(
+                "POST", "/svc.Exp/Unary", pending_body,
+                {{"content-type", "application/grpc-web"},
+                 {"expect", "nope"}});
+            // The stream should close promptly (not time out at 8 s).
+            if (resp.error) { pass = false; err += "client error (timeout?); "; }
+            if (resp.status != 200) {
+                pass = false;
+                err += "status=" + std::to_string(resp.status) + "; ";
+            }
+            if (resp.status == 200) {
+                if (resp.body.size() < 5 ||
+                    static_cast<unsigned char>(resp.body[0]) != 0x80) {
+                    pass = false;
+                    err += "200 response without 0x80 trailer frame; body.size=" +
+                           std::to_string(resp.body.size()) + "; ";
+                } else {
+                    const std::string payload = resp.body.substr(5);
+                    // grpc-status: 9 (FAILED_PRECONDITION)
+                    if (payload.find("grpc-status: 9") == std::string::npos &&
+                        payload.find("grpc-status:9") == std::string::npos) {
+                        pass = false;
+                        err += "grpc-status:9 (FAILED_PRECONDITION) not found; payload='" +
+                               payload.substr(0, 80) + "'; ";
+                    }
+                }
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "GW22: H2 gRPC-Web unsupported Expect → 200 + trailer frame grpc-status:9 + RST",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW22: H2 gRPC-Web unsupported Expect → 200 + trailer frame grpc-status:9 + RST",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
@@ -2796,6 +3301,11 @@ inline void RunAllTests() {
     TestGW16_H1UpstreamGrpcStatusTrailerPassesThroughToFrame();
     TestGW16b_H1UpstreamGrpcStatusTrailerNoDeclaration();
     TestGW18_GrpcWebOversizeContentLengthEmitsResourceExhaustedTrailerFrame();
+    TestGW17_H1ProxyTextInvalidBase64EmitsInternalTrailerFrame();
+    TestGW19_H2DataOverflowEmitsResourceExhaustedTrailerFrame();
+    TestGW20_H2ContentLengthOverflowEmitsResourceExhaustedTrailerFrame();
+    TestGW21_H2StreamingTextTruncatedBase64EmitsInternalTrailerFrame();
+    TestGW22_H2ExpectRejectionEmitsGrpcWebTrailerFrameAndCleansUp();
     TestG5_ProxyForwardsUpstreamGrpcTrailers();
     TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded();
     TestG7_CircuitOpenIsTrailersOnlyUnavailable();

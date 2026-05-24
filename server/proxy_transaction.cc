@@ -1524,13 +1524,16 @@ void ProxyTransaction::SendH1StreamingRequest_(
     // gRPC-Web text-mode with non-decodable residue at EOS) sets
     // snap.aborted=true. Abort here so no HEADERS reach the upstream.
     if (snap.aborted) {
+        const std::string& snap_reason = body_stream_->AbortReason();
         logging::Get()->warn(
-            "H1 streaming: body_stream aborted at snapshot (fd={} service={}) "
+            "H1 streaming: body_stream aborted at snapshot (fd={} service={} reason={}) "
             "— aborting before wire commit",
-            client_fd_, service_name_);
+            client_fd_, service_name_, snap_reason);
         ReleaseBreakerAdmissionNeutral();
-        OnError(RESULT_REQUEST_BODY_LIMIT_EXCEEDED,
-                "h1 streaming: body stream aborted before wire commit");
+        const int snap_result = GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason(snap_reason)
+                                ? RESULT_PARSE_ERROR
+                                : RESULT_REQUEST_BODY_LIMIT_EXCEEDED;
+        OnError(snap_result, "h1 streaming: body stream aborted before wire commit: " + snap_reason);
         return;
     }
 
@@ -2029,18 +2032,21 @@ void ProxyTransaction::DispatchH2() {
         // snap.aborted=true. Abort here so no HEADERS reach the upstream.
         const auto snap = body_stream_->SnapshotForSubmit();
         if (snap.aborted) {
+            const std::string& snap_reason = body_stream_->AbortReason();
             logging::Get()->warn(
-                "H2 streaming: body_stream aborted at snapshot (fd={} service={}) "
+                "H2 streaming: body_stream aborted at snapshot (fd={} service={} reason={}) "
                 "— aborting before wire commit",
-                client_fd_, service_name_);
+                client_fd_, service_name_, snap_reason);
             ++h2_send_stall_generation_;
             ++h2_response_timeout_generation_;
             h2_path_ = false;
             h2_response_timeout_armed_ = false;
             h2_request_fully_sent_ = false;
             ReleaseBreakerAdmissionNeutral();
-            OnError(RESULT_REQUEST_BODY_LIMIT_EXCEEDED,
-                    "h2 streaming: body stream aborted before wire commit");
+            const int snap_result = GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason(snap_reason)
+                                    ? RESULT_PARSE_ERROR
+                                    : RESULT_REQUEST_BODY_LIMIT_EXCEEDED;
+            OnError(snap_result, "h2 streaming: body stream aborted before wire commit: " + snap_reason);
             return;
         }
 

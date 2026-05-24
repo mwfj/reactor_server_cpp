@@ -264,6 +264,14 @@ GrpcWebInboundBodyStream::SnapshotForSubmit() {
     // so the three-shape consumer picks Bodied rather than PureBodyless (the
     // dispatch site's abort check must fire before the wire-shape decision executes).
     if (snap.eos && raw_total > 0 && raw_total < 4) {
+        // Mirror the same terminal state that Read() sets so AbortReason()
+        // returns kReasonTruncated when the dispatch site consults it
+        // immediately after observing snap.aborted=true. Without this
+        // sync, AbortReason() falls through to inner_->AbortReason() (empty
+        // string) and IsGrpcWebBridgeDecodeFailureReason returns false,
+        // misclassifying the failure as RESULT_REQUEST_BODY_LIMIT_EXCEEDED.
+        aborted_decode_ = true;
+        decode_abort_reason_ = kReasonTruncated;
         snap.aborted = true;
         snap.bytes_queued = 0;
         logging::Get()->debug(

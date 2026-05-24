@@ -989,13 +989,17 @@ inline std::shared_ptr<http::ChunkQueueBodyStream> MakeInnerStream() {
 }
 }  // namespace detail
 
+// Buffer sizes for the GrpcWebInboundBodyStream Read-matrix tests below.
+static constexpr size_t kReadBuf16  = 16;
+static constexpr size_t kReadBuf64  = 64;
+
 inline void TestWrapperRead_BinaryPassthrough() {
     auto inner = detail::MakeInnerStream();
     auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
         inner, GrpcWebInboundBodyStream::Mode::Binary);
     inner->Push("hello");
     inner->CloseEmpty();
-    char buf[64] = {};
+    char buf[kReadBuf64] = {};
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     bool ok = rc == http::BodyStreamResult::OK && got == 5 &&
@@ -1012,7 +1016,7 @@ inline void TestWrapperRead_TextReturnsWouldBlockOnEmptyResidue() {
     auto inner = detail::MakeInnerStream();
     auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
         inner, GrpcWebInboundBodyStream::Mode::Text);
-    char buf[64] = {};
+    char buf[kReadBuf64] = {};
     size_t got = 99;  // sentinel
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     TestFramework::RecordTest(
@@ -1026,7 +1030,7 @@ inline void TestWrapperRead_TextCleanEos() {
     auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
         inner, GrpcWebInboundBodyStream::Mode::Text);
     inner->CloseEmpty();
-    char buf[16];
+    char buf[kReadBuf16];
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     TestFramework::RecordTest(
@@ -1043,7 +1047,7 @@ inline void TestWrapperRead_TextRoundTrip() {
     std::string encoded = UTIL_NAMESPACE::EncodeNoNewline(raw);
     inner->Push(encoded);
     inner->CloseEmpty();
-    char buf[64] = {};
+    char buf[kReadBuf64] = {};
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     bool ok = rc == http::BodyStreamResult::OK && got == 6 &&
@@ -1063,7 +1067,7 @@ inline void TestWrapperRead_TextEosWithTruncatedResidue() {
     // Push 2 raw bytes (invalid base64 final-group length) then EOS.
     inner->Push("YQ");  // missing == padding
     inner->CloseEmpty();
-    char buf[16];
+    char buf[kReadBuf16];
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     TestFramework::RecordTest(
@@ -1082,7 +1086,7 @@ inline void TestWrapperRead_TextEosWithFinalPadGroup() {
     // "a" → "YQ==" (4 chars including padding)
     inner->Push("YQ==");
     inner->CloseEmpty();
-    char buf[16] = {};
+    char buf[kReadBuf16] = {};
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     bool ok = rc == http::BodyStreamResult::OK && got == 1 &&
@@ -1102,7 +1106,7 @@ inline void TestWrapperRead_TextDecodeFailureAborts() {
     // 4 chars including invalid byte '@'
     inner->Push("Y@==");
     inner->CloseEmpty();
-    char buf[16];
+    char buf[kReadBuf16];
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     TestFramework::RecordTest(
@@ -1142,7 +1146,7 @@ inline void TestWrapperRead_TextMode_PaddedShortSegment_BeforeEos() {
         inner, GrpcWebInboundBodyStream::Mode::Text);
     inner->Push("YQ==");
     // No EOS yet — producer is still open.
-    char buf[16] = {};
+    char buf[kReadBuf16] = {};
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     bool first_ok = rc == http::BodyStreamResult::OK && got == 1 &&
@@ -1171,7 +1175,7 @@ inline void TestWrapperRead_TextMode_MultiPaddedSegments_AtEos() {
     inner->Push("AA==AA==");
     inner->CloseEmpty();
 
-    char buf[16] = {};
+    char buf[kReadBuf16] = {};
     // First Read: decodes first padded group "AA==" → 1 byte.
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
@@ -1205,7 +1209,7 @@ inline void TestWrapperRead_TextMode_PaddedSegmentSplit_Across_Reads() {
 
     // First segment only — no EOS.
     inner->Push("AA==");
-    char buf[16] = {};
+    char buf[kReadBuf16] = {};
     size_t got = 0;
     auto rc = wrapper->Read(buf, sizeof(buf), &got);
     bool first_ok = rc == http::BodyStreamResult::OK && got == 1;
@@ -1575,7 +1579,7 @@ inline void TestEnsureGrpcResponseTrailers_PreservesValidStatus() {
         "payload=" + payload);
 }
 
-// ===== B2 regression: IsGrpcWebMediaType suffix validation =====
+// ===== IsGrpcWebMediaType suffix validation =====
 
 inline void TestIsGrpcWebMediaType_RejectsBarePlusBinary() {
     // "application/grpc-web+" — bare '+' with no suffix body must be rejected.
@@ -1752,7 +1756,7 @@ inline void TestWrapperRead_MaxLenZero_ReturnsWouldBlock() {
         inner, GrpcWebInboundBodyStream::Mode::Text);
     // Push a valid 4-char base64 group so decoded_buffer_ is non-empty.
     inner->Push("YWJj");  // base64("abc")
-    char buf[16];
+    char buf[kReadBuf16];
     size_t got = 99;  // sentinel
     auto rc = wrapper->Read(buf, 0, &got);
     TestFramework::RecordTest(
@@ -1772,7 +1776,7 @@ inline void TestWrapperRead_MaxLenZero_OnAbortedStream_ReturnsAborted() {
     inner->Push("Yg");  // 2 raw base64 chars
     inner->CloseEmpty();
     // Drain via Read to trigger aborted_decode_ = true.
-    char buf[16];
+    char buf[kReadBuf16];
     size_t got = 0;
     // First read: FillRawBuffer → DecodeAlignedFromRawBuffer sees residue < 4 at EOS.
     wrapper->Read(buf, sizeof(buf), &got);
@@ -1855,7 +1859,6 @@ inline void TestRewriteTrailersOnlyForGrpcWeb_EmptyTrailers_SetsSnapshotUnknown(
 
 inline void RunAllTests() {
     std::cout << "\n========== gRPC-Web suite ==========\n";
-    // A1 scaffolding
     TestHttpRequest_GrpcWebFields_DefaultFalse();
     TestHttpRequest_Reset_ClearsGrpcWebFields();
     TestHttpResponse_ClearTrailerState_ClearsBoth();

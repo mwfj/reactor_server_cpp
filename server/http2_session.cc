@@ -336,6 +336,22 @@ static int OnDataChunkRecvCallback(
     auto* stream = self->FindStream(stream_id);
     if (!stream) return 0;
 
+    // If the stream is already rejected AND a final response was already
+    // submitted (e.g. a CL-overflow or Expect-reject synthesized a gRPC-Web
+    // trailer frame), silently refund the incoming DATA chunk to the
+    // connection flow-control window and skip all further processing.
+    // Without this gate the body-size overflow check below fires a SECOND
+    // time (because already_seen is still 0 for buffered routes that never
+    // called AppendBody) and falls through the "second SubmitResponse fails
+    // → RST_STREAM" path, which races the DATA frames from the already-queued
+    // response and prevents the client from receiving the body.
+    if (stream->IsRejected() && stream->FinalResponseSubmitted()) {
+        if (len > 0) {
+            nghttp2_session_consume_connection(session, static_cast<size_t>(len));
+        }
+        return 0;
+    }
+
     // Check body size limit. Streaming uses `pushed_body_bytes`; buffered
     // uses `AccumulatedBodySize`. The two are mutually exclusive (streaming
     // never calls AppendBody; buffered never bumps pushed_body_bytes), so
@@ -397,8 +413,26 @@ static int OnDataChunkRecvCallback(
             return 0;
         }
         // Buffered route: no handler is running yet (dispatch is at
-        // message-complete), no 413-via-SubmitResponse path. Stream is
-        // rejected outright — peer sees RST_STREAM immediately.
+        // message-complete). For gRPC/gRPC-Web requests, synthesize a
+        // Trailers-Only RESOURCE_EXHAUSTED response so the client gets a
+        // grpc-status frame instead of an opaque RST_STREAM. Classification
+        // has already run (at HEADERS-complete, line ~818) so is_grpc_web_
+        // is populated on the request.
+        {
+            const auto& r = stream->GetRequest();
+            if (r.is_grpc_ || r.is_grpc_web_) {
+                HttpResponse cap_err;
+                cap_err.Status(HttpStatus::PAYLOAD_TOO_LARGE, "Payload Too Large");
+                GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(r, cap_err);
+                GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(r, cap_err);
+                if (self->SubmitResponse(stream_id, cap_err) == 0) {
+                    stream->MarkRejected();
+                    self->FinalizeAbortedStreamFlowControl(stream_id);
+                    return 0;
+                }
+                // SubmitResponse failed — fall through to RST.
+            }
+        }
         stream->MarkRejected();
         int rv = nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE,
                                            stream_id, NGHTTP2_CANCEL);
@@ -626,6 +660,27 @@ static int OnFrameRecvCallback(
                 if (!routed_to_streaming_413) {
                     if (self->Callbacks().request_count_callback)
                         self->Callbacks().request_count_callback();
+                    // Classify inline if not already done (e.g. END_STREAM
+                    // was on HEADERS so the block above was skipped).
+                    if (!req.is_grpc_ && !req.is_grpc_web_ &&
+                        self->Callbacks().resolve_route_options_callback) {
+                        auto opts_cl = self->Callbacks().resolve_route_options_callback(
+                            req.method, req.path);
+                        GRPC_NAMESPACE::ClassifyRequest(stream->GetRequest(), opts_cl);
+                    }
+                    // gRPC/gRPC-Web: emit Trailers-Only RESOURCE_EXHAUSTED
+                    // instead of raw RST so the client gets a grpc-status.
+                    if (req.is_grpc_ || req.is_grpc_web_) {
+                        HttpResponse cap_err;
+                        cap_err.Status(HttpStatus::PAYLOAD_TOO_LARGE, "Payload Too Large");
+                        GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, cap_err);
+                        GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, cap_err);
+                        if (self->SubmitResponse(frame->hd.stream_id, cap_err) == 0) {
+                            stream->MarkRejected();
+                            break;
+                        }
+                        // SubmitResponse failed — fall through to RST.
+                    }
                     nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE,
                                               frame->hd.stream_id, NGHTTP2_CANCEL);
                     stream->MarkRejected();
@@ -726,6 +781,28 @@ static int OnFrameRecvCallback(
                             stream->GetRequest(), err417);
                         if (self->SubmitResponse(frame->hd.stream_id, err417) == 0) {
                             stream->MarkRejected();
+                            // When the response has a body (gRPC-Web in-body
+                            // trailer frame), submitting RST_STREAM inline
+                            // transitions the stream to CLOSING inside nghttp2
+                            // (nghttp2_session.c:1164) before SendPendingFrames
+                            // runs.  nghttp2 then sends HEADERS → RST_STREAM
+                            // from ob_reg — the DATA source is never consulted
+                            // because the stream is already CLOSING by the time
+                            // the stream scheduler is reached.  The client gets
+                            // HEADERS + RST with no body.
+                            //
+                            // Fix: defer the RST to after SendPendingFrames via
+                            // MarkRstPendingAfterResponse.  OnRawData drains this
+                            // flag post-flush so RST goes out AFTER the DATA +
+                            // END_STREAM are on the wire.  For bodyless responses
+                            // (nghttp2_submit_response2 with no data provider —
+                            // non-gRPC 417 fallback below), the HEADERS carry
+                            // END_STREAM and the inline RST would be harmless; we
+                            // still defer for consistency and to keep the code path
+                            // identical regardless of response shape.
+                            if (!(frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
+                                stream->MarkRstPendingAfterResponse();
+                            }
                             break;
                         }
                         // SubmitResponse failed — fall through to raw nghttp2 submit.
@@ -2340,6 +2417,33 @@ void Http2Session::ResetStream(int32_t stream_id, uint32_t error_code) {
         return;
     }
     SendPendingFrames();
+}
+
+void Http2Session::DrainRstPendingAfterResponse() {
+    // Collect stream IDs to RST — don't mutate streams_ while iterating.
+    // Only drain streams that have already had a final response submitted.
+    // Streaming routes set RstPendingAfterResponse() early (at body-overflow
+    // detection time in OnDataChunkRecvCallback) but FinalResponseSubmitted()
+    // only becomes true later when the async handler calls complete() →
+    // SubmitStreamResponse. Those are drained by SubmitStreamResponse directly.
+    // Buffered-route streams (e.g. Expect-reject + gRPC-Web body) call
+    // SubmitResponse inline before this function runs, so FinalResponseSubmitted
+    // is already set — those are safe to RST here.
+    std::vector<int32_t> to_rst;
+    for (auto& [id, stream] : streams_) {
+        if (stream->RstPendingAfterResponse() && stream->FinalResponseSubmitted()) {
+            to_rst.push_back(id);
+        }
+    }
+    for (int32_t id : to_rst) {
+        auto* s = FindStream(id);
+        if (s && s->RstPendingAfterResponse() && s->FinalResponseSubmitted()) {
+            ResetStream(id, NGHTTP2_NO_ERROR);
+        }
+    }
+    if (!to_rst.empty()) {
+        SendPendingFrames();
+    }
 }
 
 int Http2Session::ResumeStreamData(int32_t stream_id) {
