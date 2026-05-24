@@ -2089,6 +2089,100 @@ inline void TestGW11_H1AsyncHandlerTrailersOnlyTextMode() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// GW12: Upstream gRPC-Web response with HTTP 500 + grpc-status:7 (PERMISSION_DENIED).
+//       The bridge rewrites the response (IsGrpcWebRewritten=true). The
+//       downstream async-completion path must NOT call
+//       SynthesizeMiddlewareReject on an already-rewritten response — doing
+//       so would clobber grpc-status:7 with grpc-status:13 (INTERNAL).
+//       Per https://github.com/grpc/grpc/blob/master/doc/http-grpc-status-mapping.md:
+//       if grpc-status is present on the wire, use it; HTTP→gRPC mapping
+//       applies only when grpc-status is absent.
+//
+//       The H2 variant exercises the same gate at the H2 async-completion site.
+// ---------------------------------------------------------------------------
+inline void TestGW12_UpstreamGrpcStatusPreservedOverHttpSynthesis() {
+    std::cout << "\n[TEST] GW12: gRPC-Web: upstream HTTP 500 + grpc-status:7 — "
+                 "bridge preserves grpc-status:7, does NOT synthesize INTERNAL(13)..."
+              << std::endl;
+    try {
+        // Backend: returns HTTP 500 with content-type grpc and a grpc-status:7
+        // trailer. This is a legitimate gRPC response — the upstream decided
+        // to signal PERMISSION_DENIED via the trailer mechanism.
+        ServerConfig backend_cfg = MakeGrpcProxyTestConfig();
+        backend_cfg.http2.enabled = false;
+        HttpServer backend(backend_cfg);
+
+        backend.Post(
+            "/svc.Web/PermDenied",
+            [](const HttpRequest&, HttpResponse& resp) {
+                resp.Status(HttpStatus::INTERNAL_SERVER_ERROR)
+                    .Header("content-type", "application/grpc")
+                    .Header("grpc-status",  "7")
+                    .Header("grpc-message", "permission denied");
+            });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+        UpstreamConfig uc = MakeGrpcProxyUpstreamConfig(
+            "127.0.0.1", backend_runner.GetPort(), "/svc.Web/PermDenied");
+        uc.proxy.grpc_web.enabled = true;
+        gw_cfg.upstreams.push_back(uc);
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
+            pass = false;
+            err = "connect failed";
+        } else {
+            auto resp = client.SendRequest(
+                "POST", "/svc.Web/PermDenied", "",
+                {{"content-type", "application/grpc-web"}});
+            if (resp.error) { pass = false; err += "client error; "; }
+            // gRPC-Web carrier MUST be 200 regardless of upstream HTTP status.
+            if (resp.status != 200) {
+                pass = false;
+                err += "carrier status=" + std::to_string(resp.status) +
+                       " (want 200); ";
+            }
+            // The in-body trailer frame must carry grpc-status:7 (PERMISSION_DENIED),
+            // NOT grpc-status:13 (INTERNAL) that HTTP→gRPC synthesis would produce.
+            const bool has_perm_denied =
+                resp.body.find("grpc-status: 7") != std::string::npos ||
+                resp.body.find("grpc-status:7") != std::string::npos;
+            const bool has_internal =
+                resp.body.find("grpc-status: 13") != std::string::npos ||
+                resp.body.find("grpc-status:13") != std::string::npos;
+            if (!has_perm_denied) {
+                pass = false;
+                err += "expected grpc-status:7 (PERMISSION_DENIED) in body; ";
+            }
+            if (has_internal) {
+                pass = false;
+                err += "synthesis clobbered with grpc-status:13 (INTERNAL); ";
+            }
+            // grpc-status must not appear as a bare HTTP response header.
+            if (FindTrailer(resp.headers, "grpc-status") != nullptr) {
+                pass = false;
+                err += "grpc-status leaked into response headers; ";
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "GW12: upstream grpc-status:7 preserved over HTTP→gRPC synthesis",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW12: upstream grpc-status:7 preserved over HTTP→gRPC synthesis",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
@@ -2106,6 +2200,7 @@ inline void RunAllTests() {
     TestGW9_H1AsyncHandlerErrorSynthesizesInternal();
     TestGW10_H1AsyncSafetyCapEmitsDeadlineExceededTrailerFrame();
     TestGW11_H1AsyncHandlerTrailersOnlyTextMode();
+    TestGW12_UpstreamGrpcStatusPreservedOverHttpSynthesis();
     TestG5_ProxyForwardsUpstreamGrpcTrailers();
     TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded();
     TestG7_CircuitOpenIsTrailersOnlyUnavailable();

@@ -1,6 +1,5 @@
 #include "http2/http2_session.h"
 #include "http2/http2_connection_handler.h"
-#include "grpc/grpc_status.h"
 #include "grpc/grpc_synthesis.h"
 #include "grpc/grpc_web_bridge.h"
 #include "http/http_response.h"
@@ -9,7 +8,6 @@
 #include "http/http2_trailer_sanitizer.h"
 #include "http/body_stream_impl.h"
 #include "log/logger.h"
-#include "observability/observability_snapshot.h"
 
 #include <nghttp2/nghttp2.h>
 
@@ -2449,6 +2447,9 @@ size_t Http2Session::ResetExpiredStreams(int parse_timeout_sec,
                     "HTTP/2 async stream {} exceeded async cap ({}s) "
                     "without completion; RST'ing to release slot",
                     id, effective_cap);
+                // TODO: gRPC streams that hit the cap should emit a Trailers-Only
+                // UNAVAILABLE response before RST instead of a bare RST_STREAM.
+                // See pitfalls/GRPC.md "H2 async safety-cap fires raw RST_STREAM".
                 stream->MarkRejected();
                 nghttp2_submit_rst_stream(impl_->session, NGHTTP2_FLAG_NONE,
                                           id, NGHTTP2_CANCEL);

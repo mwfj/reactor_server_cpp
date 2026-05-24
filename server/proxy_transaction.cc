@@ -4503,6 +4503,12 @@ HttpResponse ProxyTransaction::BuildClientResponse() {
             GRPC_NAMESPACE::ComputeClientFacingContentType(
                 is_grpc_web_text_, grpc_web_suffix_));
         response.ClearPreservedContentLength();
+        // gRPC-Web carrier MUST be HTTP 200 regardless of the upstream HTTP
+        // error status. The error outcome is encoded inside the in-body trailer
+        // frame (grpc-status). Setting 200 here prevents the async-completion
+        // closure's MaybeSynthesizeGrpcRejectFromHttpStatus from clobbering
+        // the upstream's authoritative grpc-status with an HTTP→gRPC mapping.
+        response.Status(HttpStatus::OK);
         response.MarkGrpcWebRewritten();
         // Strip gRPC trailer-class fields from the HTTP response headers.
         // For gRPC-Web, these travel as bytes inside the in-body trailer
@@ -4589,6 +4595,11 @@ HttpResponse ProxyTransaction::BuildStreamingHeadersResponse() const {
             GRPC_NAMESPACE::ComputeClientFacingContentType(
                 is_grpc_web_text_, grpc_web_suffix_));
         response.ClearPreservedContentLength();
+        // gRPC-Web carrier MUST be HTTP 200 regardless of the upstream HTTP
+        // error status. The error outcome is encoded inside the in-body trailer
+        // frame (grpc-status). Setting 200 here prevents the H2 client from
+        // seeing a :status 5xx or 4xx that is meaningless at the gRPC-Web layer.
+        response.Status(HttpStatus::OK);
         // Strip gRPC trailer-class fields from the HTTP response headers.
         // For gRPC-Web, these travel as bytes inside the in-body trailer
         // frame, not as HTTP headers. Leaving them in the HTTP headers

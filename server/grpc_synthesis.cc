@@ -109,6 +109,14 @@ bool MaybeSynthesizeGrpcRejectFromHttpStatus(const HttpRequest& req,
 bool SynthesizeMiddlewareReject(const HttpRequest& req,
                                 HttpResponse& resp,
                                 MiddlewareRejectKind kind) {
+    // A bridge-rewritten response already carries grpc-status inside an
+    // in-body trailer frame. Re-synthesizing would clobber the upstream's
+    // authoritative grpc-status with an HTTP-derived one, violating the
+    // rule that grpc-status on the wire takes precedence over HTTP→gRPC
+    // mapping. This guard must precede all other checks.
+    if (resp.IsGrpcWebRewritten()) {
+        return false;
+    }
     if (!req.is_grpc_) {
         return false;
     }

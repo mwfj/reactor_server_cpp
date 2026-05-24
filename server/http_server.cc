@@ -792,6 +792,15 @@ static HttpResponse MergeAsyncResponseHeaders(
     for (const auto& [k, v] : final_resp.GetTrailers()) {
         merged.Trailer(k, v);
     }
+    // Preserve the gRPC-Web bridge-rewritten marker. The async-completion
+    // closure calls MaybeSynthesizeGrpcRejectFromHttpStatus which guards on
+    // IsGrpcWebRewritten() to avoid clobbering the upstream's grpc-status that
+    // already lives in the in-body trailer frame. Without this copy the guard
+    // would miss: the merged response is a fresh HttpResponse with the flag
+    // cleared, so the synthesis would overwrite the authoritative grpc-status.
+    if (final_resp.IsGrpcWebRewritten()) {
+        merged.MarkGrpcWebRewritten();
+    }
 
     std::unordered_set<std::string> final_non_repeatable;
     std::vector<const std::pair<std::string, std::string>*> final_headers_to_append;

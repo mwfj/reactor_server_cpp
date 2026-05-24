@@ -2,6 +2,7 @@
 
 #include "base64.h"
 #include "grpc/grpc_reject_kind.h"
+#include "grpc/grpc_status.h"
 #include "grpc/grpc_synthesis.h"
 #include "grpc/grpc_timeout.h"
 #include "http/http_status.h"
@@ -481,8 +482,10 @@ void RewriteTrailersOnlyForGrpcWeb(HttpRequest& req, HttpResponse& resp) {
         logging::Get()->error(
             "gRPC-Web rewrite: Trailers-Only response carries no grpc-status — "
             "synthesizing UNKNOWN for wire framing");
-        trailers.emplace_back("grpc-status", "2");
-        trailers.emplace_back("grpc-message", "UNKNOWN");
+        trailers.emplace_back("grpc-status",
+            std::to_string(GrpcStatus::UNKNOWN));
+        trailers.emplace_back("grpc-message",
+            PercentEncodeGrpcMessage(GrpcStatusName(GrpcStatus::UNKNOWN)));
     }
     GrpcWebBridge bridge(text_mode ? GrpcWebBridge::Mode::Text
                                    : GrpcWebBridge::Mode::Binary,
@@ -499,6 +502,7 @@ void RewriteTrailersOnlyForGrpcWeb(HttpRequest& req, HttpResponse& resp) {
     resp.ClearPreservedContentLength();   // codec computes from new body size
     resp.ClearTrailerState();             // strips IsTrailersOnly + trailers
     resp.MarkGrpcWebRewritten();
+    resp.Status(HttpStatus::OK);  // gRPC-Web carrier MUST be HTTP 200; error lives in the in-body trailer frame
     logging::Get()->debug(
         "gRPC-Web rewrite: Trailers-Only → in-stream trailer frame "
         "(text_mode={}, body_size={})",

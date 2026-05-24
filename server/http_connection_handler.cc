@@ -819,6 +819,10 @@ HttpConnectionHandler::CreateStreamingResponseSender(
         self->deferred_keep_alive_ = true;
         self->deferred_start_ = std::chrono::steady_clock::time_point{};
         self->deferred_obs_snapshot_.reset();
+        self->deferred_is_grpc_          = false;
+        self->deferred_is_grpc_web_      = false;
+        self->deferred_is_grpc_web_text_ = false;
+        self->deferred_grpc_web_suffix_.clear();
         self->async_abort_hook_ = nullptr;
 
         if (self->conn_->IsClosing()) {
@@ -855,6 +859,10 @@ HttpConnectionHandler::CreateStreamingResponseSender(
         self->deferred_pending_buf_.clear();
         self->deferred_start_ = std::chrono::steady_clock::time_point{};
         self->deferred_obs_snapshot_.reset();
+        self->deferred_is_grpc_          = false;
+        self->deferred_is_grpc_web_      = false;
+        self->deferred_is_grpc_web_text_ = false;
+        self->deferred_grpc_web_suffix_.clear();
         self->async_abort_hook_ = nullptr;
         self->conn_->SetShutdownExempt(false);
         self->conn_->ClearDeadline();
