@@ -879,8 +879,9 @@ void ProxyTransaction::Start() {
         std::string err;
         if (!grpc_web_bridge_->DecodeBufferedTextBody(request_body_, &err)) {
             logging::Get()->warn(
-                "gRPC-Web buffered text decode failed: reason={} body_size={}",
-                err, request_body_.size());
+                "gRPC-Web buffered text decode failed fd={} service={}: "
+                "reason={} body_size={}",
+                client_fd_, service_name_, err, request_body_.size());
             // Wire status: RESULT_PARSE_ERROR → INTERNAL via the
             // standard mapper. LocalAbortAndDeliver synthesizes a
             // Trailers-Only response which the FinalizeIfSnapshot wrap
@@ -1097,7 +1098,7 @@ bool ProxyTransaction::PrepareAttemptAdmission() {
                         GRPC_NAMESPACE::MapProxyResultToGrpcStatus(
                             RESULT_RETRY_BUDGET_EXHAUSTED));
                 }
-                DeliverResponse(MakeGrpcErrorResponse(RESULT_RETRY_BUDGET_EXHAUSTED));
+                DeliverResponse(MakeGrpcTerminalResponse(RESULT_RETRY_BUDGET_EXHAUSTED));
             } else {
                 DeliverResponse(MakeRetryBudgetResponse());
             }
@@ -2022,6 +2023,27 @@ void ProxyTransaction::DispatchH2() {
         if (is_grpc_web_text_) {
             rewritten_headers_.erase("content-length");
         }
+
+        // Abort check BEFORE any wire commit: a truncated base64 body (e.g.
+        // gRPC-Web text-mode with non-decodable residue at EOS) sets
+        // snap.aborted=true. Abort here so no HEADERS reach the upstream.
+        const auto snap = body_stream_->SnapshotForSubmit();
+        if (snap.aborted) {
+            logging::Get()->warn(
+                "H2 streaming: body_stream aborted at snapshot (fd={} service={}) "
+                "— aborting before wire commit",
+                client_fd_, service_name_);
+            ++h2_send_stall_generation_;
+            ++h2_response_timeout_generation_;
+            h2_path_ = false;
+            h2_response_timeout_armed_ = false;
+            h2_request_fully_sent_ = false;
+            ReleaseBreakerAdmissionNeutral();
+            OnError(RESULT_REQUEST_BODY_LIMIT_EXCEEDED,
+                    "h2 streaming: body stream aborted before wire commit");
+            return;
+        }
+
         // Wire consumer dispatcher BEFORE SubmitStreamingRequest's first
         // WaitForData/Read — body_stream_ was constructed on the inbound
         // dispatcher; the real consumer is the outbound dispatcher that owns
@@ -2194,7 +2216,7 @@ void ProxyTransaction::OnCheckoutError(int error_code) {
                 obs_snapshot_->set_grpc_response_status(
                     GRPC_NAMESPACE::MapProxyResultToGrpcStatus(RESULT_CIRCUIT_OPEN));
             }
-            DeliverResponse(MakeGrpcErrorResponse(RESULT_CIRCUIT_OPEN));
+            DeliverResponse(MakeGrpcTerminalResponse(RESULT_CIRCUIT_OPEN));
         } else {
             DeliverResponse(MakeCircuitOpenResponse());
         }
@@ -2939,7 +2961,9 @@ void ProxyTransaction::OnResponseComplete() {
             if (response_trailers_.empty()) {
                 logging::Get()->error(
                     "BUG: response_trailers_ empty in streaming terminal after "
-                    "EnsureGrpcResponseTrailers — calling again as fallback");
+                    "EnsureGrpcResponseTrailers — calling again as fallback "
+                    "fd={} service={} attempt={}",
+                    client_fd_, service_name_, attempt_);
                 EnsureGrpcResponseTrailers();
             }
             std::string trailer_bytes =
@@ -2980,7 +3004,9 @@ void ProxyTransaction::OnResponseComplete() {
         if (response_trailers_.empty()) {
             logging::Get()->error(
                 "BUG: response_trailers_ empty in buffered terminal after "
-                "EnsureGrpcResponseTrailers — calling again as fallback");
+                "EnsureGrpcResponseTrailers — calling again as fallback "
+                "fd={} service={} attempt={}",
+                client_fd_, service_name_, attempt_);
             EnsureGrpcResponseTrailers();
         }
         std::string trailer_bytes =
@@ -3307,7 +3333,7 @@ void ProxyTransaction::DeliverTerminalError(int result_code,
         if (obs_snapshot_) {
             obs_snapshot_->set_grpc_response_status(grpc_status);
         }
-        error_response = MakeGrpcErrorResponse(result_code);
+        error_response = MakeGrpcTerminalResponse(result_code);
     } else if (result_code == RESULT_CIRCUIT_OPEN) {
         error_response = MakeCircuitOpenResponse();
     } else {
@@ -5362,7 +5388,7 @@ bool ProxyTransaction::ConsultBreaker() {
                 obs_snapshot_->set_grpc_response_status(
                     GRPC_NAMESPACE::MapProxyResultToGrpcStatus(RESULT_CIRCUIT_OPEN));
             }
-            DeliverResponse(MakeGrpcErrorResponse(RESULT_CIRCUIT_OPEN));
+            DeliverResponse(MakeGrpcTerminalResponse(RESULT_CIRCUIT_OPEN));
         } else {
             DeliverResponse(MakeCircuitOpenResponse());
         }
@@ -5593,6 +5619,24 @@ HttpResponse ProxyTransaction::MakeGrpcErrorResponse(int result_code) {
     const int grpc_status = GRPC_NAMESPACE::MapProxyResultToGrpcStatus(result_code);
     return GRPC_NAMESPACE::MakeTrailersOnlyResponse(
         grpc_status, GRPC_NAMESPACE::GrpcStatusName(grpc_status));
+}
+
+HttpResponse ProxyTransaction::MakeGrpcTerminalResponse(int result_code) {
+    const int grpc_status = GRPC_NAMESPACE::MapProxyResultToGrpcStatus(result_code);
+    if (is_grpc_web_) {
+        // gRPC-Web: encode the error as an in-body trailer frame (HTTP 200
+        // + 0x80-flagged frame) so gRPC-Web clients can parse the status.
+        // A raw Trailers-Only response is only valid for native gRPC-over-H2.
+        HttpRequest synthetic_req;
+        synthetic_req.is_grpc_web_ = true;
+        synthetic_req.is_grpc_web_text_ = is_grpc_web_text_;
+        synthetic_req.grpc_web_suffix_ = grpc_web_suffix_;
+        synthetic_req.is_grpc_ = true;
+        return GRPC_NAMESPACE::MakeGrpcWebErrorResponse(
+            synthetic_req, grpc_status,
+            std::string(GRPC_NAMESPACE::GrpcStatusName(grpc_status)));
+    }
+    return MakeGrpcErrorResponse(result_code);
 }
 
 void ProxyTransaction::ArmGrpcDeadline() {

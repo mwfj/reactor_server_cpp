@@ -2433,6 +2433,10 @@ bool HttpConnectionHandler::DispatchStreamingRouteFromHeaders() {
         }
         HttpResponse err = HttpResponse::PayloadTooLarge();
         err.Header("Connection", "close");
+        // gRPC-Web: 413 must be translated to a Trailers-Only gRPC-Web
+        // trailer frame so the client can decode the grpc-status.
+        GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, err);
+        GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, err);
         SendResponse(err);
         CloseConnection();
         return false;
@@ -2631,6 +2635,10 @@ void HttpConnectionHandler::HandleIncompleteRequest() {
             count_request();
             HttpResponse err = HttpResponse::PayloadTooLarge();
             err.Header("Connection", "close");
+            // gRPC-Web: 413 must be translated to a Trailers-Only gRPC-Web
+            // trailer frame so the client can decode the grpc-status.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(partial, err);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(partial, err);
             SendResponse(err);
             CloseConnection();
             return;
@@ -2673,6 +2681,10 @@ void HttpConnectionHandler::HandleIncompleteRequest() {
                 HttpResponse err;
                 err.Status(HttpStatus::EXPECTATION_FAILED, "Expectation Failed");
                 err.Header("Connection", "close");
+                // gRPC-Web: 417 must be translated to a Trailers-Only gRPC-Web
+                // trailer frame so the client can decode the grpc-status.
+                GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(partial, err);
+                GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(partial, err);
                 SendResponse(err);
                 CloseConnection();
                 return;

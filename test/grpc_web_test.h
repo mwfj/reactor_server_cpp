@@ -11,6 +11,7 @@
 #include "http/http_response.h"
 #include "http/http_status.h"
 #include "http/route_options.h"
+#include "observability/observability_snapshot.h"
 #include "upstream/grpc_web_inbound_body_stream.h"
 
 #include <iostream>
@@ -185,7 +186,7 @@ inline void TestRewriteTrailersOnlyForGrpcWeb_NonGrpcWeb_NoOp() {
     resp.Trailer("grpc-status", "0");
     GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, resp);
     // Stub is a no-op AND the gate (!is_grpc_web_) would short-circuit
-    // even after A3 fills the body — assert both conditions hold.
+    // even after the body is filled — assert both conditions hold.
     TestFramework::RecordTest(
         "RewriteTrailersOnlyForGrpcWeb is no-op on non-gRPC-Web request",
         resp.IsTrailersOnly() == true && resp.GetTrailers().size() == 1 &&
@@ -468,7 +469,7 @@ inline void TestClassifyRequest_RejectsGrpcFooAsAuto() {
         " grpcfoo=" + std::to_string(!grpcfoo_rejected));
 }
 
-// ===== IMPORTANT B: empty service/method path segments =====
+// ===== Empty service/method path segments =====
 
 inline void TestClassifyRequest_EmptyServiceRejected() {
     // Path "//Method" has an empty service component. Must reject.
@@ -622,7 +623,7 @@ inline void TestMaybeClassifyGrpcWebOnH1_NonPostRejected() {
         "");
 }
 
-// ===== A3 — bridge class + trailer-frame encoding =====
+// ===== Bridge class — trailer-frame encoding =====
 
 inline void TestBuildTrailerFrame_SingleStatusByteExact() {
     // "grpc-status: 0" is 14 bytes (no trailing CRLF).
@@ -1823,6 +1824,10 @@ inline void TestRewriteTrailersOnlyForGrpcWeb_EmptyTrailers_SetsSnapshotUnknown(
     req.grpc_web_suffix_ = "";
     req.path = "/svc.Test/Method";
 
+    // Wire a snapshot so the UNKNOWN synthesis path writes to it.
+    auto snap = std::make_shared<OBSERVABILITY_NAMESPACE::ObservabilitySnapshot>();
+    req.obs_snapshot = snap;
+
     HttpResponse resp;
     resp.Status(HttpStatus::OK);
     resp.MarkTrailersOnly();
@@ -1836,12 +1841,16 @@ inline void TestRewriteTrailersOnlyForGrpcWeb_EmptyTrailers_SetsSnapshotUnknown(
     const std::string& body = resp.GetBody();
     bool has_status_in_body = body.size() > 5 &&
         body.substr(5).find("grpc-status: 2") != std::string::npos;
+    // Snapshot must record grpc_response_status_ = UNKNOWN (2).
+    bool snap_unknown =
+        snap->grpc_response_status_ == GRPC_NAMESPACE::GrpcStatus::UNKNOWN;
     TestFramework::RecordTest(
         "RewriteTrailersOnlyForGrpcWeb: empty trailer list synthesizes UNKNOWN "
         "and marks rewritten",
-        rewritten && has_status_in_body,
+        rewritten && has_status_in_body && snap_unknown,
         "rewritten=" + std::to_string(rewritten) +
-        " body.size=" + std::to_string(body.size()));
+        " body.size=" + std::to_string(body.size()) +
+        " snap_unknown=" + std::to_string(snap_unknown));
 }
 
 inline void RunAllTests() {

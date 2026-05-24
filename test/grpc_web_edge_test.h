@@ -294,7 +294,8 @@ inline void TestGWE9_InboundStreamAccumulatesBeforeDecode() {
     inner->Push("A");
     inner->CloseEmpty();
 
-    char buf[64] = {};
+    static constexpr size_t kReadChunkBytes = 64;
+    char buf[kReadChunkBytes] = {};
     size_t bytes_read = 0;
 
     // Read calls until EOS or ABORTED.

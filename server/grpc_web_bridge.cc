@@ -6,6 +6,7 @@
 #include "grpc/grpc_synthesis.h"
 #include "grpc/grpc_timeout.h"
 #include "http/http_status.h"
+#include "log/log_utils.h"
 #include "log/logger.h"
 #include "observability/observability_snapshot.h"
 
@@ -260,7 +261,7 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
 
     logging::Get()->debug(
         "gRPC-Web classifier (H1): admitted path={} text_mode={} suffix={}",
-        req.path, is_text, req.grpc_web_suffix_);
+        logging::SanitizePath(req.path), is_text, req.grpc_web_suffix_);
 }
 
 std::string ComputeClientFacingContentType(bool is_text,
@@ -475,7 +476,7 @@ void SetGrpcWebContentTypeHeader(HttpResponse& resp,
 // state to preserve — constructing a fresh instance is safe and avoids
 // the need to pass the per-request bridge through every emission site
 // (FinalizeIfSnapshot centralization, H2 direct-response, H1 async).
-void RewriteTrailersOnlyForGrpcWeb(HttpRequest& req, HttpResponse& resp) {
+void RewriteTrailersOnlyForGrpcWeb(const HttpRequest& req, HttpResponse& resp) {
     if (!req.is_grpc_web_) return;
     if (resp.IsGrpcWebRewritten()) return;  // defense-in-depth
     if (!resp.IsTrailersOnly()) return;     // primary idempotency gate

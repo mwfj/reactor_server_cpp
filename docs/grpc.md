@@ -201,7 +201,7 @@ Both the inbound SERVER span and per-attempt CLIENT span carry:
 
 ## gRPC-Web bridge
 
-Phase 3 ships a per-route gRPC-Web ↔ gRPC serialization shim. When `proxy.grpc_web.enabled = true`, the gateway admits requests with `content-type: application/grpc-web[-text]` (with optional `+suffix` such as `+proto` / `+json`) and translates the wire bytes into the canonical gRPC HTTP/2 framing before forwarding to the upstream. On the response side, the gateway re-encodes the response into the gRPC-Web wire shape — DATA frames carry the upstream body verbatim (binary mode) or per-flush base64 (text mode) and the canonical `grpc-status` / `grpc-message` trailers are appended to the body as an in-stream "trailer frame" (`0x80 + 4-byte BE length + ASCII lowercase header lines`).
+The gateway ships a per-route gRPC-Web ↔ gRPC serialization shim. When `proxy.grpc_web.enabled = true`, the gateway admits requests with `content-type: application/grpc-web[-text]` (with optional `+suffix` such as `+proto` / `+json`) and translates the wire bytes into the canonical gRPC HTTP/2 framing before forwarding to the upstream. On the response side, the gateway re-encodes the response into the gRPC-Web wire shape — DATA frames carry the upstream body verbatim (binary mode) or per-flush base64 (text mode) and the canonical `grpc-status` / `grpc-message` trailers are appended to the body as an in-stream "trailer frame" (`0x80 + 4-byte BE length + ASCII lowercase header lines`).
 
 ### Configuration
 
@@ -240,7 +240,7 @@ Restart-only — the flag is baked at route registration so the H1 + H2 classifi
 
 ### Observability
 
-The bridge is invisible to OpenTelemetry — `rpc.system.name = "grpc"` is correct regardless of wire serialization, and every Phase 1+2 attribute / metric (`rpc.method`, `rpc.response.status_code`, `rpc.grpc.status_code`, `rpc.server.call.duration`, `rpc.client.call.duration`) emits unchanged. The on-wire encoding is a transport concern; the underlying RPC system is gRPC. Dashboards do not need to distinguish bridge traffic from native gRPC.
+The bridge is invisible to OpenTelemetry — `rpc.system.name = "grpc"` is correct regardless of wire serialization, and every OpenTelemetry RPC attribute / metric (`rpc.method`, `rpc.response.status_code`, `rpc.grpc.status_code`, `rpc.server.call.duration`, `rpc.client.call.duration`) emits unchanged. The on-wire encoding is a transport concern; the underlying RPC system is gRPC. Dashboards do not need to distinguish bridge traffic from native gRPC.
 
 Malformed inbound (e.g. invalid base64 in text mode) maps to `RESULT_PARSE_ERROR` → `INTERNAL` on the wire, with the breaker admission released as NEUTRAL — the failure is client-traffic-shape, not upstream health.
 

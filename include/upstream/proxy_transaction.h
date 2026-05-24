@@ -245,23 +245,23 @@ public:
     // <reason>) without needing a live ProxyTransaction.
     static HttpResponse MakeErrorResponse(int result_code);
 
-    // gRPC variant — Trailers-Only response for the given RESULT_* code.
-    // Pure static factory like MakeErrorResponse. Callers gate on
-    // `is_grpc_ && !response_committed_` and use MakeErrorResponse
-    // otherwise:
-    //   resp = (is_grpc_ && !response_committed_)
-    //          ? MakeGrpcErrorResponse(result_code)
-    //          : MakeErrorResponse(result_code);
+    // gRPC Trailers-Only response for the given RESULT_* code. Static factory
+    // — does NOT check is_grpc_web_. Callers that need gRPC-Web shaping
+    // (HTTP 200 + in-body trailer frame) should use MakeGrpcTerminalResponse.
     //
-    // CALLER OBLIGATION: the static factory cannot reach the per-request
-    // ObservabilitySnapshot. Every caller MUST write the mapped grpc-status
-    // to `obs_snapshot_->set_grpc_response_status(...)` BEFORE invoking
-    // this function (the observability finalize site reads that field at
-    // emit time, and a missed write surfaces as `__missing__` in
-    // `rpc.response.status_code`). The instance method DeliverTerminalError
-    // is the canonical wrapper that handles the snapshot write — prefer
-    // it over hand-calling this factory.
+    // CALLER OBLIGATION: every caller MUST write the mapped grpc-status to
+    // `obs_snapshot_->set_grpc_response_status(...)` BEFORE invoking this
+    // function (the observability finalize site reads that field at emit
+    // time; a missed write surfaces as `__missing__` in
+    // `rpc.response.status_code`). DeliverTerminalError is the canonical
+    // wrapper that handles the snapshot write — prefer it.
     static HttpResponse MakeGrpcErrorResponse(int result_code);
+
+    // gRPC or gRPC-Web error response for pre-commit terminal paths.
+    // Routes to MakeGrpcWebErrorResponse (HTTP 200 + 0x80 trailer frame)
+    // when is_grpc_web_=true, else to MakeGrpcErrorResponse (Trailers-Only).
+    // Callers gate on `is_grpc_ && !response_committed_`.
+    HttpResponse MakeGrpcTerminalResponse(int result_code);
 
 private:
     // Synthetic result-code sentinel routed through `ReportBreakerOutcome`

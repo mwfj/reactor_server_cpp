@@ -82,6 +82,7 @@ int MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind kind) noexcept {
         case MiddlewareRejectKind::ServiceUnavailable: return GrpcStatus::UNAVAILABLE;
         case MiddlewareRejectKind::GatewayTimeout:     return GrpcStatus::UNAVAILABLE;
         case MiddlewareRejectKind::DeadlineExceeded:   return GrpcStatus::DEADLINE_EXCEEDED;
+        case MiddlewareRejectKind::ExpectationFailed:  return GrpcStatus::FAILED_PRECONDITION;
     }
     return GrpcStatus::UNKNOWN;
 }
@@ -119,6 +120,7 @@ bool MaybeSynthesizeGrpcRejectFromHttpStatus(const HttpRequest& req,
         case HttpStatus::METHOD_NOT_ALLOWED:    kind = MiddlewareRejectKind::MethodNotAllowed;   break;
         case HttpStatus::PAYLOAD_TOO_LARGE:     kind = MiddlewareRejectKind::PayloadTooLarge;    break;
         case HttpStatus::TOO_MANY_REQUESTS:     kind = MiddlewareRejectKind::RateLimit;          break;
+        case HttpStatus::EXPECTATION_FAILED:    kind = MiddlewareRejectKind::ExpectationFailed;  break;
         case HttpStatus::INTERNAL_SERVER_ERROR: kind = MiddlewareRejectKind::InternalError;      break;
         case HttpStatus::BAD_GATEWAY:           kind = MiddlewareRejectKind::BadGateway;         break;
         case HttpStatus::SERVICE_UNAVAILABLE:   kind = MiddlewareRejectKind::ServiceUnavailable; break;

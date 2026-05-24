@@ -66,7 +66,7 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
 //   - the response is marked via MarkGrpcWebRewritten() for the
 //     defense-in-depth idempotency gate,
 //   - Content-Length is recomputed by the codec from the new body size.
-void RewriteTrailersOnlyForGrpcWeb(HttpRequest& req, HttpResponse& resp);
+void RewriteTrailersOnlyForGrpcWeb(const HttpRequest& req, HttpResponse& resp);
 
 // Inline predicate over the bridge-decoder-emitted abort reasons. The
 // streaming consumer ABORTED sites use this to switch the upstream
