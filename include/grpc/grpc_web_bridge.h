@@ -27,6 +27,15 @@ bool IsGrpcWebMediaType(const std::string& content_type,
                         bool* out_is_text,
                         std::string* out_suffix) noexcept;
 
+// Strict media-type parser for native gRPC. Admits only:
+//   application/grpc            → bare native gRPC
+//   application/grpc+<token>    → structured-suffix variant (proto, json, …)
+// Rejects spelling-adjacent neighbours (application/grpc-websocket,
+// application/grpc-web, application/grpc2, application/grpcfoo). Used by
+// ClassifyRequest to replace the loose StartsWithCi check that was admitting
+// invalid media types as native gRPC under protocol=auto.
+bool IsNativeGrpcMediaType(const std::string& content_type) noexcept;
+
 // H1-side gRPC-Web classifier. Fires from HttpConnectionHandler's
 // SetHeadersCompleteCallback AFTER route options are resolved. When the
 // route admits gRPC-Web (route_opts.grpc_web_enabled && protocol !=

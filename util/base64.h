@@ -28,4 +28,24 @@ inline bool DecodeStandard(const std::string& in, std::string* out) {
     return DecodeStandard(in.data(), in.size(), out);
 }
 
+// Multi-segment base64 decode for gRPC-Web text-mode streaming bodies.
+// PROTOCOL-WEB.md permits a text-mode body to contain multiple
+// concatenated padded base64 segments (e.g. "AAAA" || "AAAA==" — each
+// segment is independently padded). DecodeStandard rejects mid-stream
+// padding because ValidateStandardBase64Strict treats the entire input
+// as a single segment. This function splits at segment boundaries
+// (aligned 4-byte groups where a group contains '=') and decodes each
+// independently, appending results to out.
+//
+// Returns false on malformed input (invalid character, length not a
+// multiple of 4, or BIO decode failure on any segment). On failure,
+// out is left in a partial-filled state — callers MUST NOT consume it.
+bool DecodeStandardMultiSegment(const void* data, size_t size,
+                                std::string* out);
+
+inline bool DecodeStandardMultiSegment(const std::string& in,
+                                        std::string* out) {
+    return DecodeStandardMultiSegment(in.data(), in.size(), out);
+}
+
 }  // namespace UTIL_NAMESPACE

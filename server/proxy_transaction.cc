@@ -4348,22 +4348,72 @@ void ProxyTransaction::BeginRetryAttemptFromHeld5xx() {
 }
 
 void ProxyTransaction::EnsureGrpcResponseTrailers() {
-    // No-op on non-gRPC-Web routes or when response_trailers_ was already
-    // populated by OnHeaders (Trailers-Only copy) or OnTrailers.
-    if (!is_grpc_web_ || !grpc_web_bridge_ || !response_trailers_.empty()) return;
+    // No-op on non-gRPC-Web routes.
+    if (!is_grpc_web_ || !grpc_web_bridge_) return;
 
-    // Upstream omitted trailers (non-gRPC upstream, misbehaving gRPC
-    // upstream). Synthesise from the HTTP status so the bridge's
-    // FlushAndBuildTrailerFrame emits a trailer-frame with a valid
-    // grpc-status rather than an empty payload that clients treat as a
-    // missing-status error.
+    // Check whether response_trailers_ already carries a valid grpc-status in
+    // the range [0, 16]. If so, trust it and return early. If the upstream
+    // sent grpc-status with an invalid or out-of-range value, replace it. If
+    // response_trailers_ is empty (upstream omitted trailers entirely), fall
+    // through to synthesis.
+    bool has_valid_grpc_status = false;
+    int existing_status = -1;
+    bool found_grpc_status = false;
+    for (const auto& [k, v] : response_trailers_) {
+        std::string lk = LowerCopy(k);
+        if (lk != "grpc-status") continue;
+        found_grpc_status = true;
+        int parsed = -1;
+        const char* first = v.data();
+        const char* last  = v.data() + v.size();
+        if (first != last) {
+            auto fc = std::from_chars(first, last, parsed);
+            if (fc.ec == std::errc{} && fc.ptr == last &&
+                parsed >= 0 && parsed <= 16) {
+                has_valid_grpc_status = true;
+                existing_status = parsed;
+            }
+        }
+        break;
+    }
+
+    if (has_valid_grpc_status) {
+        // Valid grpc-status present — no synthesis needed.
+        return;
+    }
+
+    // grpc-status absent or malformed: synthesise from the HTTP status.
     const int synthesized_status =
         GRPC_NAMESPACE::MapHttpToGrpcStatus(response_head_.status_code);
-    response_trailers_ = {
-        {"grpc-status", std::to_string(synthesized_status)},
-        {"grpc-message",
-         std::string(GRPC_NAMESPACE::GrpcStatusName(synthesized_status))},
-    };
+
+    if (found_grpc_status) {
+        // Upstream sent grpc-status but with an invalid/out-of-range value.
+        // Replace the malformed entry and remove any stale grpc-message.
+        logging::Get()->warn(
+            "gRPC-Web bridge: upstream grpc-status '{}' is invalid "
+            "(expected 0–16) — synthesizing from HTTP status {}",
+            existing_status, response_head_.status_code);
+        // Remove stale grpc-status and grpc-message entries.
+        response_trailers_.erase(
+            std::remove_if(response_trailers_.begin(), response_trailers_.end(),
+                [](const std::pair<std::string, std::string>& kv) {
+                    const std::string lk = LowerCopy(kv.first);
+                    return lk == "grpc-status" || lk == "grpc-message";
+                }),
+            response_trailers_.end());
+    }
+
+    // Pre-encode grpc-message: SerializeTrailerPayload no longer re-encodes,
+    // so all synthesis sites must percent-encode before passing to the trailer
+    // vector. GrpcStatusName returns ASCII-only canonical names so the encoded
+    // form is identical today, but the invariant is explicit.
+    response_trailers_.emplace_back(
+        "grpc-status", std::to_string(synthesized_status));
+    response_trailers_.emplace_back(
+        "grpc-message",
+        GRPC_NAMESPACE::PercentEncodeGrpcMessage(
+            GRPC_NAMESPACE::GrpcStatusName(synthesized_status)));
+
     // Publish to per-attempt local (CLIENT span) and request-scoped snapshot
     // (SERVER span). Must run BEFORE FinalizeAttemptSpan so the CLIENT span
     // observes the synthesised value; mirrors CaptureGrpcStatusFromKv.
@@ -4373,7 +4423,7 @@ void ProxyTransaction::EnsureGrpcResponseTrailers() {
     }
     logging::Get()->debug(
         "gRPC-Web bridge synthesized missing grpc-status: {} "
-        "from HTTP status: {} (upstream omitted trailers)",
+        "from HTTP status: {} (upstream omitted or sent invalid trailers)",
         synthesized_status, response_head_.status_code);
 }
 

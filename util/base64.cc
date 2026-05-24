@@ -85,6 +85,64 @@ bool DecodeStandard(const void* data, size_t size, std::string* out) {
     return true;
 }
 
+bool DecodeStandardMultiSegment(const void* data, size_t size,
+                                std::string* out) {
+    if (out == nullptr) return false;
+    out->clear();
+    if (size == 0) return true;
+    if (data == nullptr) return false;
+    if (size > static_cast<size_t>(INT_MAX)) {
+        logging::Get()->warn(
+            "base64::DecodeStandardMultiSegment rejecting input size={} "
+            "exceeds INT_MAX", size);
+        return false;
+    }
+    if ((size % 4) != 0) return false;
+
+    const char* p = static_cast<const char*>(data);
+    size_t seg_start = 0;
+    while (seg_start < size) {
+        // Walk forward to find the end of the current segment: a 4-byte
+        // group that contains at least one '=' is the final group of that
+        // segment. Advance by one group at a time.
+        size_t seg_end = seg_start;
+        bool found_end = false;
+        while (seg_end < size) {
+            // Validate this 4-byte group.
+            for (size_t k = 0; k < 4; ++k) {
+                if (!IsValidStandardBase64Char(
+                        static_cast<unsigned char>(p[seg_end + k]))) {
+                    return false;
+                }
+            }
+            seg_end += 4;
+            // If this group contains '=' it is the last group of this segment.
+            if (p[seg_end - 1] == '=' || p[seg_end - 2] == '=') {
+                found_end = true;
+                break;
+            }
+        }
+        if (!found_end) {
+            // Reached end of input without finding padding — the last segment
+            // ends here without padding (valid: no trailing bytes to round out).
+            // It was already consumed in the while loop above; nothing left.
+        }
+        const size_t seg_len = seg_end - seg_start;
+        if (seg_len == 0) break;
+
+        // Validate padding placement within this segment (reuse strict rules).
+        if (!ValidateStandardBase64Strict(p + seg_start, seg_len)) {
+            return false;
+        }
+
+        std::string seg_out;
+        if (!DecodeStandard(p + seg_start, seg_len, &seg_out)) return false;
+        out->append(seg_out);
+        seg_start = seg_end;
+    }
+    return true;
+}
+
 std::string EncodeNoNewline(const void* data, size_t size) {
     if (size == 0 || data == nullptr) return std::string();
     // BIO_write takes an int length; casting a size_t > INT_MAX produces a

@@ -43,13 +43,14 @@ bool StartsWithCi(std::string_view s, std::string_view prefix) noexcept {
     return EqIgnoreCase(s.substr(0, prefix.size()), prefix);
 }
 
-// Validate a gRPC-Web subtype suffix (the part after the '+', NOT including
-// the '+' itself). Per RFC 6838 §4.2:
+// Validate a gRPC subtype suffix (the part after the '+', NOT including
+// the '+' itself). Shared by IsGrpcWebMediaType and IsNativeGrpcMediaType.
+// Per RFC 6838 §4.2:
 //   restricted-name-first = ALPHA / DIGIT  (must start with alnum)
 //   restricted-name-chars = ALPHA / DIGIT / ! # $ & - ^ _ + .
 // Rejects empty (bare '+'), non-alnum first char, whitespace, '/', '@', ';',
 // and other chars that could bypass the media-type parser.
-bool IsValidGrpcWebSuffix(std::string_view suffix_body) noexcept {
+bool IsValidGrpcSubtypeSuffix(std::string_view suffix_body) noexcept {
     if (suffix_body.empty()) return false;
     // RFC 6838 §4.2: first char must be ALPHA or DIGIT.
     const unsigned char first = static_cast<unsigned char>(suffix_body.front());
@@ -109,7 +110,7 @@ bool IsGrpcWebMediaType(const std::string& content_type,
             // Bare '+' with no suffix body is rejected. Every byte after
             // '+' must be an RFC 6838 restricted-name-char.
             std::string_view suffix_body = tail.substr(1);
-            if (!IsValidGrpcWebSuffix(suffix_body)) return false;
+            if (!IsValidGrpcSubtypeSuffix(suffix_body)) return false;
             if (out_is_text) *out_is_text = true;
             if (out_suffix) out_suffix->assign(tail.data(), tail.size());
             return true;
@@ -127,7 +128,7 @@ bool IsGrpcWebMediaType(const std::string& content_type,
             // Bare '+' with no suffix body is rejected. Every byte after
             // '+' must be an RFC 6838 restricted-name-char.
             std::string_view suffix_body = tail.substr(1);
-            if (!IsValidGrpcWebSuffix(suffix_body)) return false;
+            if (!IsValidGrpcSubtypeSuffix(suffix_body)) return false;
             if (out_is_text) *out_is_text = false;
             if (out_suffix) out_suffix->assign(tail.data(), tail.size());
             return true;
@@ -135,6 +136,36 @@ bool IsGrpcWebMediaType(const std::string& content_type,
         return false;  // application/grpc-web<anything-not-+>
     }
     return false;
+}
+
+// Strict media-type parser for native gRPC (application/grpc[+suffix]).
+// Admits exactly two shapes (case-insensitive):
+//   application/grpc            → bare native gRPC
+//   application/grpc+<token>    → structured-suffix variant (proto, json, …)
+//
+// Critically rejects anything where the characters immediately following
+// "application/grpc" are not '+', ';', or ASCII whitespace. This prevents
+// spelling-adjacent neighbours like application/grpc-websocket,
+// application/grpc-web, application/grpc2, application/grpcfoo from being
+// silently admitted as native gRPC under protocol=auto.
+bool IsNativeGrpcMediaType(const std::string& content_type) noexcept {
+    if (content_type.empty()) return false;
+    std::string_view view{content_type};
+    const auto semi = view.find(';');
+    if (semi != std::string_view::npos) view = view.substr(0, semi);
+    view = StripAsciiWs(view);
+    if (view.empty()) return false;
+
+    static constexpr std::string_view kPrefix = "application/grpc";
+    if (!StartsWithCi(view, kPrefix)) return false;
+    std::string_view tail = view.substr(kPrefix.size());
+
+    if (tail.empty()) return true;  // bare "application/grpc"
+    // Only '+' is a valid continuation — anything else (including '-') rejects.
+    if (tail.front() != '+') return false;
+    // Bare '+' with no suffix body is rejected.
+    const std::string_view suffix_body = tail.substr(1);
+    return IsValidGrpcSubtypeSuffix(suffix_body);
 }
 
 // H1 gRPC-Web classifier. Gated strictly to gRPC-Web — H1 carriers of
@@ -176,6 +207,11 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
         if (slash2 != std::string::npos) {
             req.grpc_service_ = req.path.substr(1, slash2 - 1);
             req.grpc_method_ = req.path.substr(slash2 + 1);
+            // Both parts must be non-empty: "/Svc/" or "//Method" are invalid.
+            if (req.grpc_service_.empty() || req.grpc_method_.empty()) {
+                req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+                return;
+            }
         } else {
             req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
             return;
@@ -258,9 +294,15 @@ std::string StripControlChars(const std::string& s) {
 //
 // Header names ending in "-bin" carry arbitrary binary and MUST be
 // base64-encoded (no padding) per gRPC Custom-Metadata rule §2.2 /
-// PROTOCOL-WEB §1. The `grpc-message` field MUST be percent-encoded
-// per PROTOCOL-HTTP2.md. All other non-bin values have CR/LF/NUL
-// stripped to prevent trailer-frame grammar injection.
+// PROTOCOL-WEB §1. The `grpc-message` field carries a value that MUST
+// already be percent-encoded by all callers before reaching this function
+// (see PercentEncodeGrpcMessage). This function does NOT re-encode it —
+// doing so would produce double-encoding (%XX → %25XX). All callers are
+// required to pre-encode: MakeGrpcWebErrorResponse, MakeTrailersOnlyResponse
+// (via its grpc-message header), and every proxy path that builds trailers.
+// Only a defensive StripControlChars is applied here to prevent CR/LF
+// injection without altering the percent-encoded form. All other non-bin
+// values have CR/LF/NUL stripped to prevent trailer-frame grammar injection.
 std::string SerializeTrailerPayload(
     const std::vector<std::pair<std::string, std::string>>& trailers) {
     std::string payload;
@@ -282,12 +324,10 @@ std::string SerializeTrailerPayload(
                 encoded.pop_back();
             }
             payload += encoded;
-        } else if (lower_name == "grpc-message") {
-            // grpc-message MUST be percent-encoded per PROTOCOL-HTTP2.md.
-            payload += PercentEncodeGrpcMessage(v);
         } else {
-            // All other non-bin values: strip CR/LF/NUL to prevent frame
-            // grammar injection.
+            // grpc-message and all other non-bin values: strip CR/LF/NUL
+            // to prevent frame grammar injection. grpc-message values MUST
+            // be pre-encoded by callers; no re-encoding here.
             payload += StripControlChars(v);
         }
     }
@@ -327,7 +367,12 @@ bool GrpcWebBridge::DecodeBufferedTextBody(std::string& body,
                                             std::string* err_out) {
     if (body.empty()) return true;
     std::string decoded;
-    if (!UTIL_NAMESPACE::DecodeStandard(body, &decoded)) {
+    // Use multi-segment decoder: PROTOCOL-WEB.md permits a buffered text-mode
+    // body to contain multiple independently-padded base64 segments
+    // (e.g. a flush of "AAAA" followed by a final segment "BBBB==").
+    // DecodeStandard would reject mid-stream '=' padding; multi-segment
+    // decodes each segment independently and concatenates the outputs.
+    if (!UTIL_NAMESPACE::DecodeStandardMultiSegment(body, &decoded)) {
         if (err_out) *err_out = "grpc_web_base64_decode_failed";
         return false;
     }
@@ -421,12 +466,7 @@ void RewriteTrailersOnlyForGrpcWeb(HttpRequest& req, HttpResponse& resp) {
         // grpc-status in the header map instead of the trailer vector.
         // Case-insensitive: copy values verbatim; missing → defaults.
         for (const auto& [k, v] : resp.GetHeaders()) {
-            std::string lo;
-            lo.reserve(k.size());
-            for (char c : k) {
-                lo += static_cast<char>(
-                    std::tolower(static_cast<unsigned char>(c)));
-            }
+            const std::string lo = AsciiToLower(k);
             if (lo == "grpc-status" || lo == "grpc-message" ||
                 lo == "grpc-status-details-bin") {
                 trailers.emplace_back(lo, v);
@@ -463,9 +503,12 @@ HttpResponse MakeGrpcWebErrorResponse(const HttpRequest& req,
     GrpcWebBridge bridge(req.is_grpc_web_text_ ? GrpcWebBridge::Mode::Text
                                                 : GrpcWebBridge::Mode::Binary,
                          req.grpc_web_suffix_);
+    // Pre-encode grpc-message: SerializeTrailerPayload no longer re-encodes,
+    // so all callers that synthesize raw text must percent-encode before
+    // passing to the trailers vector.
     std::vector<std::pair<std::string, std::string>> trailers = {
         {"grpc-status", std::to_string(grpc_status)},
-        {"grpc-message", grpc_message},
+        {"grpc-message", PercentEncodeGrpcMessage(grpc_message)},
     };
     resp.Body(bridge.FlushAndBuildTrailerFrame(trailers));
     resp.MarkGrpcWebRewritten();

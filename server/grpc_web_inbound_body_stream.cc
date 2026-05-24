@@ -77,8 +77,12 @@ bool GrpcWebInboundBodyStream::DecodeAlignedFromRawBuffer() {
     }
     if (aligned_len == 0) return true;
     std::string decoded;
-    if (!UTIL_NAMESPACE::DecodeStandard(raw_buffer_.data(), aligned_len,
-                                         &decoded)) {
+    // Use multi-segment decoder so that independently-padded base64 segments
+    // that arrived concatenated (e.g. "AAAA" || "AAAA==") are each decoded
+    // correctly. DecodeStandard would reject mid-stream '=' padding which is
+    // valid per PROTOCOL-WEB.md for streaming text-mode bodies.
+    if (!UTIL_NAMESPACE::DecodeStandardMultiSegment(raw_buffer_.data(),
+                                                     aligned_len, &decoded)) {
         aborted_decode_ = true;
         decode_abort_reason_ = kReasonBadDecode;
         return false;

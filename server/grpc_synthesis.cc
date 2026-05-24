@@ -18,18 +18,6 @@ bool IsAsciiPrintableExceptPercent(unsigned char b) noexcept {
     return b >= 0x20 && b <= 0x7E && b != 0x25;
 }
 
-bool StartsWithCi(std::string_view s, std::string_view prefix) noexcept {
-    if (s.size() < prefix.size()) return false;
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        const unsigned char a = static_cast<unsigned char>(s[i]);
-        const unsigned char b = static_cast<unsigned char>(prefix[i]);
-        const unsigned char la = (a >= 'A' && a <= 'Z') ? a + 32 : a;
-        const unsigned char lb = (b >= 'A' && b <= 'Z') ? b + 32 : b;
-        if (la != lb) return false;
-    }
-    return true;
-}
-
 }  // namespace
 
 std::string PercentEncodeGrpcMessage(std::string_view message) {
@@ -180,10 +168,11 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
         route_opts.protocol != http::RouteProtocol::Rest;
     const bool admit_grpc_web = ct_is_grpc_web && grpc_web_route_allows;
 
-    // Pure-gRPC detection — application/grpc[+suffix] excluding the
-    // gRPC-Web prefixes. Matches the canonical gRPC classifier behaviour.
-    const bool is_grpc_by_ct = StartsWithCi(ct, "application/grpc") &&
-                                !ct_is_grpc_web;
+    // Pure-gRPC detection — application/grpc[+suffix] strictly. Uses the
+    // strict IsNativeGrpcMediaType parser instead of the loose StartsWithCi
+    // check that was admitting spelling-adjacent media types (e.g.
+    // application/grpc-websocket, application/grpcfoo) as native gRPC.
+    const bool is_grpc_by_ct = IsNativeGrpcMediaType(ct);
 
     bool grpc_by_route = (route_opts.protocol == http::RouteProtocol::Grpc);
     bool grpc_by_ct_auto =
@@ -207,6 +196,11 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
             if (slash2 != std::string::npos) {
                 req.grpc_service_ = p.substr(1, slash2 - 1);
                 req.grpc_method_ = p.substr(slash2 + 1);
+                // Both parts must be non-empty: "/Svc/" or "//Method" are invalid.
+                if (req.grpc_service_.empty() || req.grpc_method_.empty()) {
+                    req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+                    return;
+                }
             } else {
                 req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
                 return;

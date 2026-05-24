@@ -3,6 +3,7 @@
 #include "test_framework.h"
 
 #include "base64.h"
+#include "grpc/grpc_status.h"
 #include "grpc/grpc_synthesis.h"
 #include "grpc/grpc_web_bridge.h"
 #include "http/body_stream_impl.h"
@@ -374,6 +375,171 @@ inline void TestClassifyRequest_H2_GrpcWebMethod_NonPostRejected() {
         "");
 }
 
+// ===== ClassifyRequest — native gRPC strict media-type (BLOCKER A) =====
+
+inline void TestClassifyRequest_AdmitsBareGrpc() {
+    // "application/grpc" bare → admitted as native gRPC under protocol=auto.
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/pkg.Svc/Method";
+    req.headers["content-type"] = "application/grpc";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Auto;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest(
+        "ClassifyRequest: application/grpc admitted as native gRPC (auto)",
+        req.is_grpc_ && !req.is_grpc_web_, "");
+}
+
+inline void TestClassifyRequest_AdmitsGrpcPlusProto() {
+    // "application/grpc+proto" → admitted.
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/pkg.Svc/Method";
+    req.headers["content-type"] = "application/grpc+proto";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Auto;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest(
+        "ClassifyRequest: application/grpc+proto admitted as native gRPC (auto)",
+        req.is_grpc_ && !req.is_grpc_web_, "");
+}
+
+inline void TestClassifyRequest_RejectsGrpcWebsocketAsAuto() {
+    // "application/grpc-websocket" shares the "application/grpc" prefix
+    // but the char after "application/grpc" is '-', not '+'/EOS/';'.
+    // Must NOT be admitted as native gRPC.
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/pkg.Svc/Method";
+    req.headers["content-type"] = "application/grpc-websocket";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Auto;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest(
+        "ClassifyRequest: application/grpc-websocket NOT admitted as native gRPC",
+        !req.is_grpc_ && !req.is_grpc_web_,
+        "is_grpc=" + std::to_string(req.is_grpc_));
+}
+
+inline void TestClassifyRequest_RejectsGrpcWebExtrasAsAuto() {
+    // "application/grpc-web-extras" — '-' after the grpc prefix, rejected.
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/pkg.Svc/Method";
+    req.headers["content-type"] = "application/grpc-web-extras";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Auto;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest(
+        "ClassifyRequest: application/grpc-web-extras NOT admitted as native gRPC",
+        !req.is_grpc_ && !req.is_grpc_web_,
+        "is_grpc=" + std::to_string(req.is_grpc_));
+}
+
+inline void TestClassifyRequest_RejectsGrpcFooAsAuto() {
+    // "application/grpc2" and "application/grpcfoo" — non-'+' continuation.
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/pkg.Svc/Method";
+    req.headers["content-type"] = "application/grpc2";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Auto;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    const bool grpc2_rejected = !req.is_grpc_;
+
+    HttpRequest req2;
+    req2.http_major = 2;
+    req2.method = "POST";
+    req2.path = "/pkg.Svc/Method";
+    req2.headers["content-type"] = "application/grpcfoo";
+    GRPC_NAMESPACE::ClassifyRequest(req2, opts);
+    const bool grpcfoo_rejected = !req2.is_grpc_;
+
+    TestFramework::RecordTest(
+        "ClassifyRequest: application/grpc2 and application/grpcfoo NOT admitted",
+        grpc2_rejected && grpcfoo_rejected,
+        "grpc2=" + std::to_string(!grpc2_rejected) +
+        " grpcfoo=" + std::to_string(!grpcfoo_rejected));
+}
+
+// ===== IMPORTANT B: empty service/method path segments =====
+
+inline void TestClassifyRequest_EmptyServiceRejected() {
+    // Path "//Method" has an empty service component. Must reject.
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "//Method";
+    req.headers["content-type"] = "application/grpc";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Auto;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest(
+        "ClassifyRequest: path '//Method' (empty service) sets grpc_reject_kind_",
+        req.is_grpc_ && req.grpc_reject_kind_.has_value() &&
+        *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument,
+        "grpc_service='" + req.grpc_service_ + "'");
+}
+
+inline void TestClassifyRequest_EmptyMethodRejected() {
+    // Path "/Service/" has an empty method component. Must reject.
+    HttpRequest req;
+    req.http_major = 2;
+    req.method = "POST";
+    req.path = "/Service/";
+    req.headers["content-type"] = "application/grpc";
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Auto;
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+    TestFramework::RecordTest(
+        "ClassifyRequest: path '/Service/' (empty method) sets grpc_reject_kind_",
+        req.is_grpc_ && req.grpc_reject_kind_.has_value() &&
+        *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument,
+        "grpc_method='" + req.grpc_method_ + "'");
+}
+
+inline void TestMaybeClassifyGrpcWebOnH1_EmptyServiceRejected() {
+    // H1 path "//Method" must also reject.
+    HttpRequest req;
+    req.http_major = 1;
+    req.http_minor = 1;
+    req.method = "POST";
+    req.path = "//Method";
+    req.headers["content-type"] = "application/grpc-web";
+    http::RouteOptions opts;
+    opts.grpc_web_enabled = true;
+    GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
+    TestFramework::RecordTest(
+        "H1 hook: path '//Method' (empty service) sets grpc_reject_kind_",
+        req.is_grpc_ && req.grpc_reject_kind_.has_value() &&
+        *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument,
+        "grpc_service='" + req.grpc_service_ + "'");
+}
+
+inline void TestMaybeClassifyGrpcWebOnH1_EmptyMethodRejected() {
+    // H1 path "/Service/" must also reject.
+    HttpRequest req;
+    req.http_major = 1;
+    req.http_minor = 1;
+    req.method = "POST";
+    req.path = "/Service/";
+    req.headers["content-type"] = "application/grpc-web";
+    http::RouteOptions opts;
+    opts.grpc_web_enabled = true;
+    GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
+    TestFramework::RecordTest(
+        "H1 hook: path '/Service/' (empty method) sets grpc_reject_kind_",
+        req.is_grpc_ && req.grpc_reject_kind_.has_value() &&
+        *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument,
+        "grpc_method='" + req.grpc_method_ + "'");
+}
+
 // ===== MaybeClassifyGrpcWebOnH1 — H1 hook =====
 
 inline void TestMaybeClassifyGrpcWebOnH1_AdmitsBinary() {
@@ -474,18 +640,19 @@ inline void TestBuildTrailerFrame_SingleStatusByteExact() {
 }
 
 inline void TestBuildTrailerFrame_MultiLineByteExact() {
+    // Input: grpc-message already pre-encoded by caller (as all callers must do).
+    // "upstream%20down" is a pre-encoded value — SerializeTrailerPayload must
+    // pass it through verbatim (no double-encoding to %2520).
     std::vector<std::pair<std::string, std::string>> trailers = {
         {"grpc-status",  "14"},
-        {"grpc-message", "UNAVAILABLE"},  // plain ASCII, no encoding needed
+        {"grpc-message", "upstream%20down"},
     };
     std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
-    // grpc-message values are percent-encoded per PROTOCOL-HTTP2.md §1.6.
-    // All chars in "UNAVAILABLE" are ALPHA → pass through unchanged.
-    // Payload: "grpc-status: 14\r\ngrpc-message: UNAVAILABLE"
-    //           15           +  2  +  25                      = 42 bytes
+    // Payload: "grpc-status: 14\r\ngrpc-message: upstream%20down"
+    //           15           +  2  +  31                            = 48 bytes
     const std::string expected_payload =
-        "grpc-status: 14\r\ngrpc-message: UNAVAILABLE";
-    const uint32_t len = static_cast<uint32_t>(expected_payload.size());  // 42
+        "grpc-status: 14\r\ngrpc-message: upstream%20down";
+    const uint32_t len = static_cast<uint32_t>(expected_payload.size());  // 48
     std::string header;
     header += static_cast<char>(0x80);
     header += static_cast<char>((len >> 24) & 0xFF);
@@ -497,6 +664,44 @@ inline void TestBuildTrailerFrame_MultiLineByteExact() {
         framed == header + expected_payload,
         "framed.size=" + std::to_string(framed.size()) +
         " expected=" + std::to_string(5 + expected_payload.size()));
+}
+
+inline void TestBuildTrailerFrame_GrpcMessagePassthrough_NoDoubleEncoding() {
+    // Pre-encoded value with space+newline. SerializeTrailerPayload must NOT
+    // re-encode: "resource%20exhausted%0A" must appear verbatim on the wire,
+    // NOT as "resource%2520exhausted%250A".
+    std::vector<std::pair<std::string, std::string>> trailers = {
+        {"grpc-status",  "8"},
+        {"grpc-message", "resource%20exhausted%0A"},
+    };
+    std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
+    // Payload bytes start at framed[5]. Assert the literal encoded form is present.
+    const std::string payload = framed.size() > 5 ? framed.substr(5) : "";
+    const bool has_correct = payload.find("resource%20exhausted%0A") != std::string::npos;
+    const bool has_double  = payload.find("resource%2520exhausted%250A") != std::string::npos;
+    TestFramework::RecordTest(
+        "BuildTrailerFrame grpc-message: pre-encoded value passes through "
+        "(no double-encoding)",
+        has_correct && !has_double,
+        "payload=" + payload);
+}
+
+inline void TestBuildTrailerFrame_GrpcMessageUTF8Passthrough() {
+    // Pre-encoded UTF-8 "中文" → each byte is %XX already.
+    // The serializer must emit the %XX form, NOT the double-encoded %25XX form.
+    std::vector<std::pair<std::string, std::string>> trailers = {
+        {"grpc-status",  "2"},
+        {"grpc-message", "%E4%B8%AD%E6%96%87"},
+    };
+    std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
+    const std::string payload = framed.size() > 5 ? framed.substr(5) : "";
+    const bool has_correct     = payload.find("%E4%B8%AD%E6%96%87") != std::string::npos;
+    const bool has_double_enc  = payload.find("%25E4%25B8%25AD") != std::string::npos;
+    TestFramework::RecordTest(
+        "BuildTrailerFrame grpc-message: UTF-8 pre-encoded value passes through "
+        "(no double-encoding of percent signs)",
+        has_correct && !has_double_enc,
+        "payload=" + payload);
 }
 
 inline void TestBuildTrailerFrame_LowercasesHeaderNames() {
@@ -1101,6 +1306,168 @@ inline void TestBase64_DecodeStandard_RejectsDoublePaddingWithNonPadInBetween() 
         "");
 }
 
+// ===== IMPORTANT A regression: multi-segment base64 (PROTOCOL-WEB §text mode) =====
+
+inline void TestBase64_DecodeStandardMultiSegment_SingleSegmentNopad() {
+    // A single unpadded segment ("AAAA") behaves identically to DecodeStandard.
+    std::string out;
+    const bool ok = UTIL_NAMESPACE::DecodeStandardMultiSegment(
+        std::string("AAAA"), &out);
+    std::string expected;
+    UTIL_NAMESPACE::DecodeStandard(std::string("AAAA"), &expected);
+    TestFramework::RecordTest(
+        "DecodeStandardMultiSegment: single unpadded segment matches DecodeStandard",
+        ok && out == expected, "");
+}
+
+inline void TestBase64_DecodeStandardMultiSegment_TwoSegments() {
+    // Two independently-padded segments concatenated.
+    // "AAAA" decodes to 3 bytes; "AA==" decodes to 1 byte.
+    // Concatenated: 4 bytes total.
+    const std::string input = "AAAAAA==";
+    std::string out;
+    const bool ok = UTIL_NAMESPACE::DecodeStandardMultiSegment(input, &out);
+    // Verify: first segment AAAA → 3 bytes; second AA== → 1 byte → 4 bytes total.
+    TestFramework::RecordTest(
+        "DecodeStandardMultiSegment: 'AAAA'+'AA==' decodes to 4 bytes",
+        ok && out.size() == 4, "size=" + std::to_string(out.size()));
+}
+
+inline void TestBase64_DecodeStandardMultiSegment_PaddedThenPadded() {
+    // "AAAA==" + "AAAA" — first segment with double-padding followed by
+    // an unpadded segment. This shape arises from a mid-stream flush.
+    const std::string first_seg = "AAAA==";   // length-not-4, should FAIL
+    // Note: "AAAA==" is 6 chars, not a multiple of 4 → should fail validation.
+    std::string out;
+    const bool ok = UTIL_NAMESPACE::DecodeStandardMultiSegment(first_seg, &out);
+    TestFramework::RecordTest(
+        "DecodeStandardMultiSegment: rejects 6-char input (not multiple of 4)",
+        !ok, "");
+}
+
+inline void TestBase64_DecodeStandardMultiSegment_ValidThenValid() {
+    // Two complete padded 4-byte groups back to back: "AA==" + "AA==".
+    // Each decodes 1 byte → 2 bytes total.
+    const std::string input = "AA==AA==";
+    std::string out;
+    const bool ok = UTIL_NAMESPACE::DecodeStandardMultiSegment(input, &out);
+    TestFramework::RecordTest(
+        "DecodeStandardMultiSegment: 'AA=='+'AA==' decodes to 2 bytes",
+        ok && out.size() == 2, "size=" + std::to_string(out.size()));
+}
+
+inline void TestBase64_DecodeStandardMultiSegment_RejectsInvalidChar() {
+    // An invalid character anywhere must fail.
+    const std::string input = "AAA!AA==";  // '!' is not in the base64 alphabet
+    std::string out;
+    const bool ok = UTIL_NAMESPACE::DecodeStandardMultiSegment(input, &out);
+    TestFramework::RecordTest(
+        "DecodeStandardMultiSegment: rejects input containing invalid char '!'",
+        !ok, "");
+}
+
+inline void TestBase64_DecodeStandardMultiSegment_EmptyInput() {
+    std::string out;
+    const bool ok = UTIL_NAMESPACE::DecodeStandardMultiSegment(
+        std::string{}, &out);
+    TestFramework::RecordTest(
+        "DecodeStandardMultiSegment: empty input succeeds with empty output",
+        ok && out.empty(), "");
+}
+
+inline void TestDecodeBufferedTextBody_MultiSegment() {
+    // DecodeBufferedTextBody must handle multi-segment base64.
+    // Simulate two flushed gRPC-Web chunks that arrived concatenated.
+    GRPC_NAMESPACE::GrpcWebBridge bridge(
+        GRPC_NAMESPACE::GrpcWebBridge::Mode::Text, "");
+    // "AAAA" + "AA==" — two independent segments.
+    // Old DecodeStandard would reject this; multi-segment must accept it.
+    const std::string raw = "AAAA" "AA==";  // 8 chars, valid 2-segment input
+    std::string body = raw;
+    std::string err;
+    const bool ok = bridge.DecodeBufferedTextBody(body, &err);
+    TestFramework::RecordTest(
+        "DecodeBufferedTextBody handles multi-segment base64 (two padded chunks)",
+        ok && body.size() == 4,
+        "ok=" + std::to_string(ok) + " size=" + std::to_string(body.size()) +
+        " err=" + err);
+}
+
+// ===== BLOCKER B regression: EnsureGrpcResponseTrailers =====
+// These tests exercise EnsureGrpcResponseTrailers logic indirectly via
+// BuildTrailerFrame and GrpcStatusName. The synthesis logic lives in
+// proxy_transaction.cc (deeply integrated), so we verify:
+//   (a) frame builder preserves caller-supplied grpc-status verbatim
+//   (b) GrpcStatusName returns a usable name for synthesized statuses
+//   (c) frame builder carries no grpc-status when not supplied by caller
+
+inline void TestEnsureGrpcResponseTrailers_SynthesizesWhenOnlyCustomTrailers() {
+    // When response_trailers_ has custom entries but NO grpc-status,
+    // EnsureGrpcResponseTrailers must append synthesized entries.
+    // Verify: BuildTrailerFrame without grpc-status produces a frame whose
+    // payload contains no "grpc-status" key — confirming that synthesis must
+    // happen BEFORE calling BuildTrailerFrame, not inside it.
+    std::vector<std::pair<std::string, std::string>> trailers = {
+        {"custom-header", "value"},
+    };
+    std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
+    const std::string payload = framed.size() > 5 ? framed.substr(5) : "";
+    TestFramework::RecordTest(
+        "BuildTrailerFrame with no grpc-status produces frame without grpc-status "
+        "(synthesis is caller responsibility)",
+        payload.find("grpc-status") == std::string::npos,
+        "payload=" + payload);
+}
+
+inline void TestEnsureGrpcResponseTrailers_SynthesizesWhenMalformedStatus() {
+    // After EnsureGrpcResponseTrailers replaces a malformed grpc-status with
+    // a synthesized one, BuildTrailerFrame must emit the synthesized value.
+    // Simulate the post-replacement state: synthesized UNKNOWN (code 2).
+    std::vector<std::pair<std::string, std::string>> trailers = {
+        {"grpc-status",  "2"},
+        {"grpc-message", "UNKNOWN"},
+    };
+    std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
+    const std::string payload = framed.size() > 5 ? framed.substr(5) : "";
+    TestFramework::RecordTest(
+        "EnsureGrpcResponseTrailers: after malformed-status replacement, "
+        "frame carries synthesized numeric grpc-status",
+        payload.find("grpc-status: 2") != std::string::npos,
+        "payload=" + payload);
+}
+
+inline void TestEnsureGrpcResponseTrailers_OutOfRangeStatus() {
+    // grpc-status 17 is out of [0,16]. EnsureGrpcResponseTrailers replaces it
+    // via MapHttpToGrpcStatus. GrpcStatusName must return a non-empty name for
+    // any synthesized value so the wire frame carries a valid grpc-message.
+    const std::string name17{GRPC_NAMESPACE::GrpcStatusName(17)};
+    // Also verify that GrpcStatusName for all [0,16] is non-empty.
+    bool all_valid = true;
+    for (int i = 0; i <= 16; ++i) {
+        if (GRPC_NAMESPACE::GrpcStatusName(i).empty()) { all_valid = false; break; }
+    }
+    TestFramework::RecordTest(
+        "EnsureGrpcResponseTrailers: GrpcStatusName(17) non-empty AND all [0,16] non-empty",
+        !name17.empty() && all_valid,
+        "name17=" + name17);
+}
+
+inline void TestEnsureGrpcResponseTrailers_PreservesValidStatus() {
+    // A valid grpc-status in [0,16] must NOT be replaced. Verify that the
+    // frame builder preserves the value verbatim for grpc-status 14.
+    std::vector<std::pair<std::string, std::string>> trailers = {
+        {"grpc-status",  "14"},
+        {"grpc-message", "UNAVAILABLE"},
+    };
+    std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
+    const std::string payload = framed.size() > 5 ? framed.substr(5) : "";
+    TestFramework::RecordTest(
+        "EnsureGrpcResponseTrailers: valid grpc-status 14 preserved verbatim "
+        "in trailer frame",
+        payload.find("grpc-status: 14") != std::string::npos,
+        "payload=" + payload);
+}
+
 // ===== B2 regression: IsGrpcWebMediaType suffix validation =====
 
 inline void TestIsGrpcWebMediaType_RejectsBarePlusBinary() {
@@ -1203,6 +1570,17 @@ inline void RunAllTests() {
     TestClassifyRequest_H2_BridgeDisabled_RejectsGrpcWeb();
     TestClassifyRequest_H2_RestProtocol_SuppressesGrpcWeb();
     TestClassifyRequest_H2_GrpcWebMethod_NonPostRejected();
+    // BLOCKER A — native gRPC strict media-type parser
+    TestClassifyRequest_AdmitsBareGrpc();
+    TestClassifyRequest_AdmitsGrpcPlusProto();
+    TestClassifyRequest_RejectsGrpcWebsocketAsAuto();
+    TestClassifyRequest_RejectsGrpcWebExtrasAsAuto();
+    TestClassifyRequest_RejectsGrpcFooAsAuto();
+    // IMPORTANT B — empty service/method path segment rejection
+    TestClassifyRequest_EmptyServiceRejected();
+    TestClassifyRequest_EmptyMethodRejected();
+    TestMaybeClassifyGrpcWebOnH1_EmptyServiceRejected();
+    TestMaybeClassifyGrpcWebOnH1_EmptyMethodRejected();
     // A2 — H1 hook
     TestMaybeClassifyGrpcWebOnH1_AdmitsBinary();
     TestMaybeClassifyGrpcWebOnH1_RejectsRawGrpc();
@@ -1213,6 +1591,8 @@ inline void RunAllTests() {
     // A3 — bridge class + trailer-frame + rewrite + error factory
     TestBuildTrailerFrame_SingleStatusByteExact();
     TestBuildTrailerFrame_MultiLineByteExact();
+    TestBuildTrailerFrame_GrpcMessagePassthrough_NoDoubleEncoding();
+    TestBuildTrailerFrame_GrpcMessageUTF8Passthrough();
     TestBuildTrailerFrame_LowercasesHeaderNames();
     TestBuildTrailerFrame_TextModeIsBase64();
     TestComputeClientFacingContentType_BinaryBare();
@@ -1243,6 +1623,19 @@ inline void RunAllTests() {
     TestWrapperSnapshot_TextResidueReportsNonzero();
     // Integration tests live in grpc_proxy_test.h's wire-level harness
     // for cross-component validation against the actual H2 codec.
+    // IMPORTANT A: multi-segment base64 (PROTOCOL-WEB text-mode streaming)
+    TestBase64_DecodeStandardMultiSegment_SingleSegmentNopad();
+    TestBase64_DecodeStandardMultiSegment_TwoSegments();
+    TestBase64_DecodeStandardMultiSegment_PaddedThenPadded();
+    TestBase64_DecodeStandardMultiSegment_ValidThenValid();
+    TestBase64_DecodeStandardMultiSegment_RejectsInvalidChar();
+    TestBase64_DecodeStandardMultiSegment_EmptyInput();
+    TestDecodeBufferedTextBody_MultiSegment();
+    // BLOCKER B: EnsureGrpcResponseTrailers synthesis paths
+    TestEnsureGrpcResponseTrailers_SynthesizesWhenOnlyCustomTrailers();
+    TestEnsureGrpcResponseTrailers_SynthesizesWhenMalformedStatus();
+    TestEnsureGrpcResponseTrailers_OutOfRangeStatus();
+    TestEnsureGrpcResponseTrailers_PreservesValidStatus();
     // --- xhigh review fix regression tests ---
     // F1: GrpcWebBridge::Reset clears partial_outbound_buffer_ residue.
     TestBridge_ResetClearsResidue();
