@@ -2,6 +2,7 @@
 
 #include "base64.h"
 #include "grpc/grpc_reject_kind.h"
+#include "grpc/grpc_synthesis.h"
 #include "grpc/grpc_timeout.h"
 #include "http/http_status.h"
 #include "log/logger.h"
@@ -43,12 +44,19 @@ bool StartsWithCi(std::string_view s, std::string_view prefix) noexcept {
 }
 
 // Validate a gRPC-Web subtype suffix (the part after the '+', NOT including
-// the '+' itself). Accepts RFC 6838 restricted-name-chars:
-//   A-Z a-z 0-9 ! # $ & - ^ _ + .
-// Rejects empty (bare '+'), whitespace, '/', '@', ';', and other chars that
-// could bypass the media-type parser.
+// the '+' itself). Per RFC 6838 §4.2:
+//   restricted-name-first = ALPHA / DIGIT  (must start with alnum)
+//   restricted-name-chars = ALPHA / DIGIT / ! # $ & - ^ _ + .
+// Rejects empty (bare '+'), non-alnum first char, whitespace, '/', '@', ';',
+// and other chars that could bypass the media-type parser.
 bool IsValidGrpcWebSuffix(std::string_view suffix_body) noexcept {
     if (suffix_body.empty()) return false;
+    // RFC 6838 §4.2: first char must be ALPHA or DIGIT.
+    const unsigned char first = static_cast<unsigned char>(suffix_body.front());
+    if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') ||
+          (first >= '0' && first <= '9'))) {
+        return false;
+    }
     for (unsigned char c : suffix_body) {
         const bool ok =
             (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -161,12 +169,20 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
 
     // Parse `:path` into service / method. Format mirrors PROTOCOL-WEB
     // (which inherits from PROTOCOL-HTTP2): /Service/Method.
+    // A path that lacks a second slash (e.g. "/" or "/Service") is malformed
+    // per the gRPC-Web spec — reject with INVALID_ARGUMENT immediately.
     if (!req.path.empty() && req.path[0] == '/') {
         const size_t slash2 = req.path.find('/', 1);
         if (slash2 != std::string::npos) {
             req.grpc_service_ = req.path.substr(1, slash2 - 1);
             req.grpc_method_ = req.path.substr(slash2 + 1);
+        } else {
+            req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+            return;
         }
+    } else {
+        req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+        return;
     }
 
     if (req.method != "POST") {
@@ -221,9 +237,30 @@ std::string AsciiToLower(const std::string& s) {
     return out;
 }
 
+// Sanitise a non-bin trailer value for ASCII serialization.
+// Strips CR, LF, and NUL bytes to prevent trailer-frame grammar corruption
+// (a rogue \r\n in grpc-message would inject a fake trailer-frame line).
+// Non-bin, non-grpc-message values go through this path.
+std::string StripControlChars(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c != '\r' && c != '\n' && c != '\0') {
+            out += static_cast<char>(c);
+        }
+    }
+    return out;
+}
+
 // Serialise trailers into the gRPC-Web ASCII payload:
 //   "name1: value1\r\nname2: value2"   (NO trailing CRLF)
 // Lowercases names per PROTOCOL-WEB §2 / HTTP/2 HPACK convention.
+//
+// Header names ending in "-bin" carry arbitrary binary and MUST be
+// base64-encoded (no padding) per gRPC Custom-Metadata rule §2.2 /
+// PROTOCOL-WEB §1. The `grpc-message` field MUST be percent-encoded
+// per PROTOCOL-HTTP2.md. All other non-bin values have CR/LF/NUL
+// stripped to prevent trailer-frame grammar injection.
 std::string SerializeTrailerPayload(
     const std::vector<std::pair<std::string, std::string>>& trailers) {
     std::string payload;
@@ -231,9 +268,28 @@ std::string SerializeTrailerPayload(
     for (const auto& [k, v] : trailers) {
         if (!first) payload += "\r\n";
         first = false;
-        payload += AsciiToLower(k);
+        const std::string lower_name = AsciiToLower(k);
+        payload += lower_name;
         payload += ": ";
-        payload += v;
+
+        // -bin suffix: base64-encode with no padding (gRPC §2.2).
+        const bool is_bin = lower_name.size() >= 4 &&
+            lower_name.compare(lower_name.size() - 4, 4, "-bin") == 0;
+        if (is_bin) {
+            std::string encoded = UTIL_NAMESPACE::EncodeNoNewline(v.data(), v.size());
+            // Strip trailing '=' padding — gRPC convention is no-padding.
+            while (!encoded.empty() && encoded.back() == '=') {
+                encoded.pop_back();
+            }
+            payload += encoded;
+        } else if (lower_name == "grpc-message") {
+            // grpc-message MUST be percent-encoded per PROTOCOL-HTTP2.md.
+            payload += PercentEncodeGrpcMessage(v);
+        } else {
+            // All other non-bin values: strip CR/LF/NUL to prevent frame
+            // grammar injection.
+            payload += StripControlChars(v);
+        }
     }
     return payload;
 }

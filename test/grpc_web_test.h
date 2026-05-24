@@ -475,15 +475,17 @@ inline void TestBuildTrailerFrame_SingleStatusByteExact() {
 
 inline void TestBuildTrailerFrame_MultiLineByteExact() {
     std::vector<std::pair<std::string, std::string>> trailers = {
-        {"grpc-status", "14"},
-        {"grpc-message", "upstream%20down"},
+        {"grpc-status",  "14"},
+        {"grpc-message", "UNAVAILABLE"},  // plain ASCII, no encoding needed
     };
     std::string framed = GRPC_NAMESPACE::BuildTrailerFrame(trailers, false);
-    // Payload: "grpc-status: 14\r\ngrpc-message: upstream%20down"
-    //          15           +  2  +  29                        = 46 bytes
+    // grpc-message values are percent-encoded per PROTOCOL-HTTP2.md §1.6.
+    // All chars in "UNAVAILABLE" are ALPHA → pass through unchanged.
+    // Payload: "grpc-status: 14\r\ngrpc-message: UNAVAILABLE"
+    //           15           +  2  +  25                      = 42 bytes
     const std::string expected_payload =
-        "grpc-status: 14\r\ngrpc-message: upstream%20down";
-    const uint32_t len = static_cast<uint32_t>(expected_payload.size());  // 46
+        "grpc-status: 14\r\ngrpc-message: UNAVAILABLE";
+    const uint32_t len = static_cast<uint32_t>(expected_payload.size());  // 42
     std::string header;
     header += static_cast<char>(0x80);
     header += static_cast<char>((len >> 24) & 0xFF);
@@ -492,8 +494,9 @@ inline void TestBuildTrailerFrame_MultiLineByteExact() {
     header += static_cast<char>(len & 0xFF);
     TestFramework::RecordTest(
         "BuildTrailerFrame multi-line uses single CRLF separator (no trailing)",
-        framed == header + expected_payload && expected_payload.size() == 46,
-        "payload.size=" + std::to_string(expected_payload.size()));
+        framed == header + expected_payload,
+        "framed.size=" + std::to_string(framed.size()) +
+        " expected=" + std::to_string(5 + expected_payload.size()));
 }
 
 inline void TestBuildTrailerFrame_LowercasesHeaderNames() {

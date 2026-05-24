@@ -1336,6 +1336,110 @@ void TestG10_MiddlewareDenyObservabilityRecordsSynthesizedStatus() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// GW3: Upstream returns grpc-status as a response header (Trailers-Only
+//      shape from a gRPC backend over H1). The gRPC-Web client must NOT
+//      see grpc-status / grpc-message as HTTP response headers — those
+//      fields travel in the in-body trailer frame only.
+//
+//      Regression guard for Fix #1b: before the strip, BuildClientResponse
+//      (buffered) and BuildStreamingHeadersResponse (streaming) would echo
+//      the upstream's header-borne grpc-status directly to the H2 client
+//      as a regular response header alongside the in-body trailer frame,
+//      producing a duplicate / contradictory wire representation.
+// ---------------------------------------------------------------------------
+void TestGW3_GrpcWebResponseHeadersDoNotLeakGrpcStatus() {
+    std::cout << "\n[TEST] GW3: gRPC-Web response — grpc-status not leaked as HTTP response header..."
+              << std::endl;
+    try {
+        // ---- Backend: H1 server, Trailers-Only response via response headers ----
+        ServerConfig backend_cfg = MakeGrpcProxyTestConfig();
+        backend_cfg.http2.enabled = false;
+        HttpServer backend(backend_cfg);
+
+        backend.PostAsync(
+            "/svc.Web/Unary",
+            [](const HttpRequest&,
+               HttpRouter::InterimResponseSender,
+               HttpRouter::ResourcePusher,
+               HttpRouter::StreamingResponseSender stream_sender,
+               HttpRouter::AsyncCompletionCallback) {
+                // Emit grpc-status in the HEADERS frame (Trailers-Only
+                // pattern from a real gRPC backend). The upstream codec's
+                // OnHeaders path captures these into response_trailers_
+                // so the bridge can encode them as an in-body trailer frame.
+                HttpResponse head;
+                head.Status(200)
+                    .Header("content-type", "application/grpc")
+                    .Header("grpc-status",  "0")
+                    .Header("grpc-message", "OK");
+                (void)stream_sender.SendHeaders(head);
+                (void)stream_sender.End({});
+            });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        // ---- Gateway: grpc_web.enabled=true, protocol="grpc" ----
+        ServerConfig gw_cfg = MakeGrpcProxyTestConfig();
+        UpstreamConfig uc = MakeGrpcProxyUpstreamConfig(
+            "127.0.0.1", backend_runner.GetPort(), "/svc.Web/Unary");
+        uc.proxy.grpc_web.enabled = true;
+        gw_cfg.upstreams.push_back(uc);
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+
+        TrailerAwareHttp2Client client;
+        bool pass = true;
+        std::string err;
+
+        if (!client.Connect("127.0.0.1", gw_runner.GetPort())) {
+            pass = false;
+            err = "connect failed";
+        } else {
+            auto resp = client.SendRequest(
+                "POST", "/svc.Web/Unary", "",
+                {{"content-type", "application/grpc-web"}});
+            if (resp.error) { pass = false; err += "client error; "; }
+            if (resp.status != 200) {
+                pass = false;
+                err += "status=" + std::to_string(resp.status) + "; ";
+            }
+            // grpc-status must NOT appear as an HTTP response header.
+            auto* leaked_gs = FindTrailer(resp.headers, "grpc-status");
+            if (leaked_gs != nullptr) {
+                pass = false;
+                err += "grpc-status leaked into HTTP response headers (value='" +
+                       *leaked_gs + "'); ";
+            }
+            auto* leaked_gm = FindTrailer(resp.headers, "grpc-message");
+            if (leaked_gm != nullptr) {
+                pass = false;
+                err += "grpc-message leaked into HTTP response headers; ";
+            }
+            // grpc-status must be present inside the in-body trailer frame.
+            const std::string expected_frame =
+                GRPC_NAMESPACE::BuildTrailerFrame(
+                    {{"grpc-status", "0"}, {"grpc-message", "OK"}},
+                    /*text_mode=*/false);
+            if (resp.body != expected_frame) {
+                pass = false;
+                err += "in-body trailer frame mismatch: body.size=" +
+                       std::to_string(resp.body.size()) +
+                       " expected.size=" +
+                       std::to_string(expected_frame.size()) + "; ";
+            }
+        }
+        client.Disconnect();
+
+        TestFramework::RecordTest(
+            "GW3: gRPC-Web response headers do not leak grpc-status",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW3: gRPC-Web response headers do not leak grpc-status",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
@@ -1344,6 +1448,7 @@ inline void RunAllTests() {
     TestG4_GrpcWebNotClassifiedAsGrpc();
     TestGW1_TrailersOnlyRewriteOnGrpcWebRoute();
     TestGW2_BufferedTextDecodesInboundBody();
+    TestGW3_GrpcWebResponseHeadersDoNotLeakGrpcStatus();
     TestG5_ProxyForwardsUpstreamGrpcTrailers();
     TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded();
     TestG7_CircuitOpenIsTrailersOnlyUnavailable();

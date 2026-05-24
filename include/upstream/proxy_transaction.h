@@ -848,6 +848,13 @@ private:
     bool DeliverPendingRetryable5xxResponse(const char* reject_source);
     bool ResumeHeldRetryable5xxResponse(const char* reject_source);
 
+    // Ensure response_trailers_ is non-empty for gRPC-Web buffered responses
+    // whose upstream omitted trailers. When response_trailers_ is already
+    // populated (Trailers-Only copy from OnHeaders, or OnTrailers fill) this
+    // is a no-op. Must be called BEFORE FinalizeAttemptSpan so the per-attempt
+    // CLIENT span observes the synthesised grpc-status.
+    void EnsureGrpcResponseTrailers();
+
     // Build the final client-facing HttpResponse from the parsed upstream response
     HttpResponse BuildClientResponse();
     HttpResponse BuildResponseFromHead(

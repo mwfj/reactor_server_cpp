@@ -198,10 +198,8 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
     if (!req.is_grpc_) return;
 
     // Parse `:path` into service / method. Format is "/Service/Method"
-    // (per PROTOCOL-HTTP2.md). The path is set by the HTTP/2 parser
-    // verbatim; we extract the first two '/'-separated segments. A
-    // malformed path leaves the fields empty — the upstream surfaces the
-    // protocol error if it reaches dispatch.
+    // (per PROTOCOL-HTTP2.md). A path that lacks a second slash (e.g. "/"
+    // or "/Service") is malformed — reject immediately with INVALID_ARGUMENT.
     {
         const std::string& p = req.path;
         if (!p.empty() && p[0] == '/') {
@@ -209,7 +207,13 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
             if (slash2 != std::string::npos) {
                 req.grpc_service_ = p.substr(1, slash2 - 1);
                 req.grpc_method_ = p.substr(slash2 + 1);
+            } else {
+                req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+                return;
             }
+        } else {
+            req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+            return;
         }
     }
 

@@ -1172,6 +1172,149 @@ inline void TestGWE24_TranslateOutboundData1MB() {
 }
 
 // ---------------------------------------------------------------------------
+// GWE25: IsGrpcWebMediaType rejects a suffix that starts with '-' (not alnum).
+//        RFC 6838 §4.2 requires the first character of the restricted-name-first
+//        (type/subtype suffix body) to be ALPHA or DIGIT.
+//        Before Fix #4, "application/grpc-web+-proto" would be admitted because
+//        the loop checked every char for the allowed set but never checked that
+//        the first char is ALPHA/DIGIT — a leading '-' is in the allowed set but
+//        violates the first-char rule.
+// ---------------------------------------------------------------------------
+inline void TestGWE25_SuffixRejectsLeadingHyphen() {
+    bool is_text = false;
+    std::string suffix;
+    // "+-proto" — suffix body starts with '-' (invalid under RFC 6838 §4.2).
+    bool ok = GRPC_NAMESPACE::IsGrpcWebMediaType(
+        "application/grpc-web+-proto", &is_text, &suffix);
+    TestFramework::RecordTest(
+        "GWE25: IsGrpcWebMediaType rejects suffix starting with '-' (RFC 6838 §4.2)",
+        !ok,
+        "ok=" + std::to_string(ok) + " suffix='" + suffix + "'");
+}
+
+// ---------------------------------------------------------------------------
+// GWE26: MaybeClassifyGrpcWebOnH1 rejects path "/" — no second slash, so
+//        Service and Method cannot be extracted. Must set grpc_reject_kind_
+//        = InvalidArgument and return without marking the request admitted.
+// ---------------------------------------------------------------------------
+inline void TestGWE26_MaybeClassifyGrpcWebOnH1_RejectsRootPath() {
+    HttpRequest req;
+    req.http_major       = 1;
+    req.method           = "POST";
+    req.path             = "/";
+    req.headers["content-type"] = "application/grpc-web";
+
+    http::RouteOptions opts;
+    opts.grpc_web_enabled = true;
+    opts.protocol         = http::RouteProtocol::Auto;
+
+    GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
+
+    const bool rejected = req.grpc_reject_kind_.has_value() &&
+        *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument;
+
+    TestFramework::RecordTest(
+        "GWE26: MaybeClassifyGrpcWebOnH1 rejects root path '/'",
+        rejected,
+        "grpc_reject_kind_set=" + std::to_string(req.grpc_reject_kind_.has_value()));
+}
+
+// ---------------------------------------------------------------------------
+// GWE27: MaybeClassifyGrpcWebOnH1 rejects path "/Service" (no second slash,
+//        method segment absent). Same fix — must set InvalidArgument.
+// ---------------------------------------------------------------------------
+inline void TestGWE27_MaybeClassifyGrpcWebOnH1_RejectsSinglePartPath() {
+    HttpRequest req;
+    req.http_major       = 1;
+    req.method           = "POST";
+    req.path             = "/SomeService";
+    req.headers["content-type"] = "application/grpc-web";
+
+    http::RouteOptions opts;
+    opts.grpc_web_enabled = true;
+    opts.protocol         = http::RouteProtocol::Auto;
+
+    GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
+
+    const bool rejected = req.grpc_reject_kind_.has_value() &&
+        *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument;
+
+    TestFramework::RecordTest(
+        "GWE27: MaybeClassifyGrpcWebOnH1 rejects '/Service' (no method segment)",
+        rejected,
+        "grpc_reject_kind_set=" + std::to_string(req.grpc_reject_kind_.has_value()));
+}
+
+// ---------------------------------------------------------------------------
+// GWE28: ClassifyRequest (H2) rejects path "/" — same invariant as GWE26/27
+//        but exercised through the H2 classifier in grpc_synthesis.cc.
+// ---------------------------------------------------------------------------
+inline void TestGWE28_ClassifyRequestH2_RejectsRootPath() {
+    HttpRequest req;
+    req.http_major       = 2;
+    req.method           = "POST";
+    req.path             = "/";
+    req.headers["content-type"] = "application/grpc";
+
+    http::RouteOptions opts;
+    opts.protocol = http::RouteProtocol::Grpc;
+
+    GRPC_NAMESPACE::ClassifyRequest(req, opts);
+
+    const bool classified_grpc = req.is_grpc_;
+    const bool rejected = req.grpc_reject_kind_.has_value() &&
+        *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument;
+
+    TestFramework::RecordTest(
+        "GWE28: ClassifyRequest (H2) rejects root path '/' with InvalidArgument",
+        classified_grpc && rejected,
+        "is_grpc_=" + std::to_string(classified_grpc) +
+        " grpc_reject_kind_set=" + std::to_string(req.grpc_reject_kind_.has_value()));
+}
+
+// ---------------------------------------------------------------------------
+// GWE29: BuildTrailerFrame strips CR/LF from grpc-message values.
+//        Before Fix #2, a grpc-message containing "\r\n" would land verbatim
+//        in the ASCII-encoded trailer-frame payload, breaking the wire format
+//        by creating spurious field separators inside a value.
+//        The test verifies that the VALUE portion (after "grpc-message: ")
+//        contains neither CR nor LF, while field-separator "\r\n" between
+//        entries is expected and not counted as injection.
+// ---------------------------------------------------------------------------
+inline void TestGWE29_TrailerFrameStripsControlCharsFromGrpcMessage() {
+    const std::string evil_msg = "bad\r\nnewline\ninjected";
+    // Only grpc-message — no field separator "\r\n" between entries.
+    const auto frame = GRPC_NAMESPACE::BuildTrailerFrame(
+        {{"grpc-message", evil_msg}},
+        /*text_mode=*/false);
+
+    const bool has_flag = !frame.empty() &&
+                          static_cast<uint8_t>(frame[0]) == 0x80u;
+    // Payload is everything after the 5-byte frame header.
+    const std::string payload(frame.begin() + 5, frame.end());
+    // The entire payload is "grpc-message: <value>"; locate the value.
+    static const std::string kPrefix = "grpc-message: ";
+    const size_t val_start = payload.find(kPrefix);
+    bool no_cr_in_value  = true;
+    bool no_lf_in_value  = true;
+    if (val_start != std::string::npos) {
+        const std::string value = payload.substr(val_start + kPrefix.size());
+        no_cr_in_value = value.find('\r') == std::string::npos;
+        no_lf_in_value = value.find('\n') == std::string::npos;
+    } else {
+        no_cr_in_value = false;  // prefix not found → test failure
+        no_lf_in_value = false;
+    }
+
+    TestFramework::RecordTest(
+        "GWE29: BuildTrailerFrame strips CR/LF from grpc-message value",
+        has_flag && no_cr_in_value && no_lf_in_value,
+        "frame.size=" + std::to_string(frame.size()) +
+        " no_cr_in_value=" + std::to_string(no_cr_in_value) +
+        " no_lf_in_value=" + std::to_string(no_lf_in_value));
+}
+
+// ---------------------------------------------------------------------------
 // RunAllTests — entry point called from run_test.cc
 // ---------------------------------------------------------------------------
 
@@ -1191,6 +1334,12 @@ inline void RunAllTests() {
     TestGWE8_FlushIncludesResidueAndTrailer();
     TestGWE9_InboundStreamAccumulatesBeforeDecode();
     TestGWE10_InboundStreamAbortedAfterPush();
+    // Regression guards for PR#39 review fixes
+    TestGWE25_SuffixRejectsLeadingHyphen();
+    TestGWE26_MaybeClassifyGrpcWebOnH1_RejectsRootPath();
+    TestGWE27_MaybeClassifyGrpcWebOnH1_RejectsSinglePartPath();
+    TestGWE28_ClassifyRequestH2_RejectsRootPath();
+    TestGWE29_TrailerFrameStripsControlCharsFromGrpcMessage();
 
     // Integration edge cases (live server)
     TestGWE11_BinaryTrailersOnlyRewriteLiveServer();

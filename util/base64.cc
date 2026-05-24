@@ -87,21 +87,38 @@ bool DecodeStandard(const void* data, size_t size, std::string* out) {
 
 std::string EncodeNoNewline(const void* data, size_t size) {
     if (size == 0 || data == nullptr) return std::string();
+    // BIO_write takes an int length; casting a size_t > INT_MAX produces a
+    // negative value that BIO interprets as "use strlen" — heap-buffer-overflow
+    // on binary data or silent short encode. Reject early, matching the
+    // symmetric guard in DecodeStandard.
+    if (size > static_cast<size_t>(INT_MAX)) {
+        logging::Get()->warn(
+            "base64::EncodeNoNewline rejecting input size={} exceeds INT_MAX "
+            "(OpenSSL BIO API uses int)", size);
+        return std::string();
+    }
     BIO* b64 = BIO_new(BIO_f_base64());
-    if (!b64) return std::string();
+    if (!b64) {
+        logging::Get()->warn("base64::EncodeNoNewline BIO_new(BIO_f_base64) failed");
+        return std::string();
+    }
     BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
     BIO* mem = BIO_new(BIO_s_mem());
     if (!mem) {
+        logging::Get()->warn("base64::EncodeNoNewline BIO_new(BIO_s_mem) failed");
         BIO_free(b64);
         return std::string();
     }
     BIO* chain = BIO_push(b64, mem);
     int wrote = BIO_write(chain, data, static_cast<int>(size));
     if (wrote < 0 || static_cast<size_t>(wrote) != size) {
+        logging::Get()->warn("base64::EncodeNoNewline BIO_write failed: "
+                             "wrote={} expected={}", wrote, size);
         BIO_free_all(chain);
         return std::string();
     }
     if (BIO_flush(chain) <= 0) {
+        logging::Get()->warn("base64::EncodeNoNewline BIO_flush failed");
         BIO_free_all(chain);
         return std::string();
     }

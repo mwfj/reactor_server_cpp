@@ -2455,27 +2455,6 @@ bool ProxyTransaction::OnHeaders(
     // local AND the request-scoped snapshot.
     if (is_grpc_) {
         CaptureGrpcStatusFromKv(head.headers);
-        // gRPC-Web Trailers-Only: when grpc-status arrives in the HEADERS
-        // frame (END_STREAM on HEADERS, no OnTrailers call), copy the
-        // trailer-class fields into response_trailers_ so the bridge's
-        // terminal serialization sees them. Without this, response_trailers_
-        // stays empty and the bridge synthesizes from HTTP status → wrong
-        // status on error responses. Only gRPC-Web needs this; native H2
-        // gRPC clients read the response HEADERS frame directly.
-        if (is_grpc_web_) {
-            static constexpr std::string_view kGrpcTrailerKeys[] = {
-                "grpc-status", "grpc-message", "grpc-status-details-bin",
-            };
-            for (const auto& [k, v] : head.headers) {
-                std::string lk = LowerCopy(k);
-                for (const auto& trailer_key : kGrpcTrailerKeys) {
-                    if (lk == trailer_key) {
-                        response_trailers_.emplace_back(k, v);
-                        break;
-                    }
-                }
-            }
-        }
     }
 
     // Trailer-status retry hook on the actual Trailers-Only dispatch
@@ -2500,7 +2479,7 @@ bool ProxyTransaction::OnHeaders(
     // streams.
     if (h2_path_ && is_grpc_ &&
         head.framing == UPSTREAM_CALLBACKS_NAMESPACE::UpstreamResponseHead::Framing::NO_BODY) {
-            
+
         if (MaybeTriggerGrpcTrailerStatusRetry(head.headers)) {
             return false;
         }
@@ -2512,6 +2491,28 @@ bool ProxyTransaction::OnHeaders(
     response_trailers_.clear();
     relay_mode_ = DecideRelayMode(head);
     sse_stream_ = IsSseStream(head);
+
+    // gRPC-Web Trailers-Only: when grpc-status arrives in the HEADERS frame
+    // (END_STREAM on HEADERS, no OnTrailers call), copy the trailer-class
+    // fields into response_trailers_ so the bridge's terminal serialization
+    // sees them. This block MUST run AFTER response_trailers_.clear() above —
+    // placing it before the clear would make the copy dead code (wiped
+    // immediately on the next line). Only gRPC-Web needs this; native H2 gRPC
+    // clients read the response HEADERS frame directly.
+    if (is_grpc_ && is_grpc_web_) {
+        static constexpr std::string_view kGrpcTrailerKeys[] = {
+            "grpc-status", "grpc-message", "grpc-status-details-bin",
+        };
+        for (const auto& [k, v] : head.headers) {
+            std::string lk = LowerCopy(k);
+            for (const auto& trailer_key : kGrpcTrailerKeys) {
+                if (lk == trailer_key) {
+                    response_trailers_.emplace_back(k, v);
+                    break;
+                }
+            }
+        }
+    }
 
     if (!head.keep_alive) {
         poison_connection_ = true;
@@ -2881,6 +2882,11 @@ void ProxyTransaction::OnResponseComplete() {
                          client_fd_, service_name_, upstream_fd,
                          response_head_.status_code, attempt_, duration.count());
 
+    // Ensure response_trailers_ is populated for gRPC-Web before ending the
+    // CLIENT span. Must run BEFORE FinalizeAttemptSpan so attempt_grpc_status_
+    // carries the synthesised value when the upstream omitted trailers.
+    EnsureGrpcResponseTrailers();
+
     // End the per-attempt CLIENT span. FinalizeAttemptSpan marks
     // status >= 400 as Error and DropWithoutEnd if shutdown won the
     // kill race.
@@ -2894,31 +2900,15 @@ void ProxyTransaction::OnResponseComplete() {
             // chunked terminator clean and prevents an H2 trailer
             // HEADERS frame — the trailers travel as body bytes.
             //
-            // Synthesize a grpc-status when the upstream omitted trailers
-            // entirely (non-gRPC upstream, misbehaving gRPC upstream).
-            // Without this, FlushAndBuildTrailerFrame emits a syntactically
-            // valid 5-byte header with an empty payload (no grpc-status),
-            // which gRPC-Web clients treat as a missing-status error.
+            // EnsureGrpcResponseTrailers() above already populated
+            // response_trailers_ and published attempt_grpc_status_ for
+            // the CLIENT span. The empty-check below is a defense-in-depth
+            // guard that should never fire in normal flow.
             if (response_trailers_.empty()) {
-                const int synthesized_status =
-                    GRPC_NAMESPACE::MapHttpToGrpcStatus(
-                        response_head_.status_code);
-                response_trailers_ = {
-                    {"grpc-status", std::to_string(synthesized_status)},
-                    {"grpc-message",
-                     std::string(GRPC_NAMESPACE::GrpcStatusName(
-                         synthesized_status))},
-                };
-                // Publish to both the per-attempt local (CLIENT span) and the
-                // request-scoped snapshot (SERVER span). Mirrors CaptureGrpcStatusFromKv.
-                attempt_grpc_status_ = synthesized_status;
-                if (obs_snapshot_) {
-                    obs_snapshot_->set_grpc_response_status(synthesized_status);
-                }
-                logging::Get()->debug(
-                    "gRPC-Web bridge synthesized missing grpc-status: {} "
-                    "from HTTP status: {} (upstream omitted trailers)",
-                    synthesized_status, response_head_.status_code);
+                logging::Get()->error(
+                    "BUG: response_trailers_ empty in streaming terminal after "
+                    "EnsureGrpcResponseTrailers — calling again as fallback");
+                EnsureGrpcResponseTrailers();
             }
             std::string trailer_bytes =
                 grpc_web_bridge_->FlushAndBuildTrailerFrame(response_trailers_);
@@ -3664,6 +3654,10 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
                                      response_head_.status_code,
                                      attempt_, duration.count());
                 state_ = State::COMPLETE;
+                // Ensure response_trailers_ is populated for gRPC-Web BEFORE
+                // FinalizeAttemptSpan so attempt_grpc_status_ carries the
+                // synthesised value when the upstream omitted trailers.
+                EnsureGrpcResponseTrailers();
                 // Finalize the CLIENT span with the real upstream status
                 // BEFORE Cleanup's backstop. Without this the dtor backstop
                 // labels the span error.type="abandoned", masking the actual
@@ -4353,6 +4347,36 @@ void ProxyTransaction::BeginRetryAttemptFromHeld5xx() {
     StartCheckoutAsync();
 }
 
+void ProxyTransaction::EnsureGrpcResponseTrailers() {
+    // No-op on non-gRPC-Web routes or when response_trailers_ was already
+    // populated by OnHeaders (Trailers-Only copy) or OnTrailers.
+    if (!is_grpc_web_ || !grpc_web_bridge_ || !response_trailers_.empty()) return;
+
+    // Upstream omitted trailers (non-gRPC upstream, misbehaving gRPC
+    // upstream). Synthesise from the HTTP status so the bridge's
+    // FlushAndBuildTrailerFrame emits a trailer-frame with a valid
+    // grpc-status rather than an empty payload that clients treat as a
+    // missing-status error.
+    const int synthesized_status =
+        GRPC_NAMESPACE::MapHttpToGrpcStatus(response_head_.status_code);
+    response_trailers_ = {
+        {"grpc-status", std::to_string(synthesized_status)},
+        {"grpc-message",
+         std::string(GRPC_NAMESPACE::GrpcStatusName(synthesized_status))},
+    };
+    // Publish to per-attempt local (CLIENT span) and request-scoped snapshot
+    // (SERVER span). Must run BEFORE FinalizeAttemptSpan so the CLIENT span
+    // observes the synthesised value; mirrors CaptureGrpcStatusFromKv.
+    attempt_grpc_status_ = synthesized_status;
+    if (obs_snapshot_) {
+        obs_snapshot_->set_grpc_response_status(synthesized_status);
+    }
+    logging::Get()->debug(
+        "gRPC-Web bridge synthesized missing grpc-status: {} "
+        "from HTTP status: {} (upstream omitted trailers)",
+        synthesized_status, response_head_.status_code);
+}
+
 HttpResponse ProxyTransaction::BuildClientResponse() {
     // gRPC-Web buffered terminal: encode the trailer-frame (text-mode
     // flushes outbound base64 residue first), then append to
@@ -4364,30 +4388,17 @@ HttpResponse ProxyTransaction::BuildClientResponse() {
     // MakeGrpcWebErrorResponse — the canonical wrapper
     // (DeliverTerminalError) is not in this path.
     if (is_grpc_web_ && grpc_web_bridge_) {
-        // Synthesize a grpc-status when the upstream omitted trailers
-        // entirely (non-gRPC upstream, misbehaving gRPC upstream).
-        // Without this, FlushAndBuildTrailerFrame emits a syntactically
-        // valid 5-byte header with an empty payload (no grpc-status),
-        // which gRPC-Web clients treat as a missing-status error.
+        // EnsureGrpcResponseTrailers() ran before FinalizeAttemptSpan and
+        // populated response_trailers_ when the upstream omitted them. If
+        // somehow still empty here (shouldn't happen in normal flow), log a
+        // bug signal — the CLIENT span already finalized with __missing__
+        // grpc-status, but the wire frame must still carry SOMETHING.
         if (response_trailers_.empty()) {
-            const int synthesized_status =
-                GRPC_NAMESPACE::MapHttpToGrpcStatus(response_head_.status_code);
-            response_trailers_ = {
-                {"grpc-status", std::to_string(synthesized_status)},
-                {"grpc-message",
-                 std::string(GRPC_NAMESPACE::GrpcStatusName(
-                     synthesized_status))},
-            };
-            // Publish to both the per-attempt local (CLIENT span) and the
-            // request-scoped snapshot (SERVER span). Mirrors CaptureGrpcStatusFromKv.
-            attempt_grpc_status_ = synthesized_status;
-            if (obs_snapshot_) {
-                obs_snapshot_->set_grpc_response_status(synthesized_status);
-            }
-            logging::Get()->debug(
-                "gRPC-Web bridge synthesized missing grpc-status: {} "
-                "from HTTP status: {} (upstream omitted trailers)",
-                synthesized_status, response_head_.status_code);
+            logging::Get()->error(
+                "BUG: response_trailers_ empty in BuildClientResponse after "
+                "EnsureGrpcResponseTrailers — synthesising fallback for wire "
+                "correctness (CLIENT span grpc-status may be __missing__)");
+            EnsureGrpcResponseTrailers();
         }
         std::string trailer_bytes =
             grpc_web_bridge_->FlushAndBuildTrailerFrame(response_trailers_);
@@ -4431,6 +4442,14 @@ HttpResponse ProxyTransaction::BuildClientResponse() {
                 is_grpc_web_text_, grpc_web_suffix_));
         response.ClearPreservedContentLength();
         response.MarkGrpcWebRewritten();
+        // Strip gRPC trailer-class fields from the HTTP response headers.
+        // For gRPC-Web, these travel as bytes inside the in-body trailer
+        // frame, not as HTTP headers. Leaving them in the HTTP headers
+        // contradicts the in-body trailer-frame status and leaks upstream
+        // trailer values to the client as HTTP response headers.
+        response.RemoveHeader("grpc-status");
+        response.RemoveHeader("grpc-message");
+        response.RemoveHeader("grpc-status-details-bin");
     }
     // Attach upstream trailers to the buffered response. The H2 wire
     // emitter (Http2Session::SubmitResponse) consumes GetTrailers() and
@@ -4508,6 +4527,16 @@ HttpResponse ProxyTransaction::BuildStreamingHeadersResponse() const {
             GRPC_NAMESPACE::ComputeClientFacingContentType(
                 is_grpc_web_text_, grpc_web_suffix_));
         response.ClearPreservedContentLength();
+        // Strip gRPC trailer-class fields from the HTTP response headers.
+        // For gRPC-Web, these travel as bytes inside the in-body trailer
+        // frame, not as HTTP headers. Leaving them in the HTTP headers
+        // produces a contradictory wire output (HTTP header carries the real
+        // upstream status; in-body trailer-frame carries the synthesised
+        // UNKNOWN) and leaks upstream trailer values to the client as HTTP
+        // response headers.
+        response.RemoveHeader("grpc-status");
+        response.RemoveHeader("grpc-message");
+        response.RemoveHeader("grpc-status-details-bin");
     }
     return response;
 }
