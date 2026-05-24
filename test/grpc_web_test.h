@@ -1122,6 +1122,108 @@ inline void TestWrapperSnapshot_TextResidueReportsNonzero() {
         "bytes_queued=" + std::to_string(snap.bytes_queued));
 }
 
+// ===== Finding #1: DecodeAlignedFromRawBuffer padded-group fix =====
+// These tests exercise the streaming text-mode decoder's handling of padded
+// groups that arrive BEFORE EOS — previously they fell through to WOULD_BLOCK
+// because the aligned decoder stopped before the padded group instead of
+// including it.
+
+inline void TestWrapperRead_TextMode_PaddedShortSegment_BeforeEos() {
+    // "YQ==" encodes the single byte 'a'. Push it without EOS. The aligned
+    // decoder must include the full padded 4-byte group and return OK+1,
+    // not WOULD_BLOCK waiting for a non-padded continuation.
+    auto inner = detail::MakeInnerStream();
+    auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
+        inner, GrpcWebInboundBodyStream::Mode::Text);
+    inner->Push("YQ==");
+    // No EOS yet — producer is still open.
+    char buf[16] = {};
+    size_t got = 0;
+    auto rc = wrapper->Read(buf, sizeof(buf), &got);
+    bool first_ok = rc == http::BodyStreamResult::OK && got == 1 &&
+                    buf[0] == 'a';
+    // Now close and read again — should hit END_OF_STREAM with no residue.
+    inner->CloseEmpty();
+    size_t got2 = 0;
+    auto rc2 = wrapper->Read(buf, sizeof(buf), &got2);
+    TestFramework::RecordTest(
+        "Wrapper text mode: 'YQ==' before EOS → OK+1 ('a'), then END_OF_STREAM",
+        first_ok && rc2 == http::BodyStreamResult::END_OF_STREAM && got2 == 0,
+        "first_rc=" + std::to_string(static_cast<int>(rc)) +
+        " got=" + std::to_string(got) +
+        " second_rc=" + std::to_string(static_cast<int>(rc2)));
+}
+
+inline void TestWrapperRead_TextMode_MultiPaddedSegments_AtEos() {
+    // "AA==AA==" — two independently-padded 4-byte segments concatenated.
+    // Each decodes to 1 byte → 2 bytes total. The aligned decoder processes
+    // one padded group per Read (stops at the end of the first padded group
+    // so it can detect truncation on the second group before committing to
+    // decode). Two consecutive Reads each return OK+1, then END_OF_STREAM.
+    auto inner = detail::MakeInnerStream();
+    auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
+        inner, GrpcWebInboundBodyStream::Mode::Text);
+    inner->Push("AA==AA==");
+    inner->CloseEmpty();
+
+    char buf[16] = {};
+    // First Read: decodes first padded group "AA==" → 1 byte.
+    size_t got = 0;
+    auto rc = wrapper->Read(buf, sizeof(buf), &got);
+    bool first_ok = rc == http::BodyStreamResult::OK && got == 1;
+
+    // Second Read: decodes second padded group "AA==" → 1 byte.
+    size_t got2 = 0;
+    auto rc2 = wrapper->Read(buf, sizeof(buf), &got2);
+    bool second_ok = rc2 == http::BodyStreamResult::OK && got2 == 1;
+
+    // Third Read: no more data → END_OF_STREAM.
+    size_t got3 = 0;
+    auto rc3 = wrapper->Read(buf, sizeof(buf), &got3);
+    TestFramework::RecordTest(
+        "Wrapper text mode: 'AA==AA==' at EOS → OK+1 twice, then END_OF_STREAM",
+        first_ok && second_ok && rc3 == http::BodyStreamResult::END_OF_STREAM,
+        "rc=" + std::to_string(static_cast<int>(rc)) +
+        " got=" + std::to_string(got) +
+        " rc2=" + std::to_string(static_cast<int>(rc2)) +
+        " got2=" + std::to_string(got2) +
+        " rc3=" + std::to_string(static_cast<int>(rc3)));
+}
+
+inline void TestWrapperRead_TextMode_PaddedSegmentSplit_Across_Reads() {
+    // Push first padded segment "AA==" then read (should decode 1 byte).
+    // Then push second padded segment "AA==" + EOS and read (should decode
+    // 1 more byte, then END_OF_STREAM).
+    auto inner = detail::MakeInnerStream();
+    auto wrapper = std::make_shared<GrpcWebInboundBodyStream>(
+        inner, GrpcWebInboundBodyStream::Mode::Text);
+
+    // First segment only — no EOS.
+    inner->Push("AA==");
+    char buf[16] = {};
+    size_t got = 0;
+    auto rc = wrapper->Read(buf, sizeof(buf), &got);
+    bool first_ok = rc == http::BodyStreamResult::OK && got == 1;
+
+    // Second segment + EOS.
+    inner->Push("AA==");
+    inner->CloseEmpty();
+    size_t got2 = 0;
+    auto rc2 = wrapper->Read(buf, sizeof(buf), &got2);
+    bool second_ok = rc2 == http::BodyStreamResult::OK && got2 == 1;
+
+    size_t got3 = 0;
+    auto rc3 = wrapper->Read(buf, sizeof(buf), &got3);
+    TestFramework::RecordTest(
+        "Wrapper text mode: padded segment split across two reads decodes correctly",
+        first_ok && second_ok && rc3 == http::BodyStreamResult::END_OF_STREAM,
+        "rc=" + std::to_string(static_cast<int>(rc)) +
+        " got=" + std::to_string(got) +
+        " rc2=" + std::to_string(static_cast<int>(rc2)) +
+        " got2=" + std::to_string(got2) +
+        " rc3=" + std::to_string(static_cast<int>(rc3)));
+}
+
 inline void TestMakeGrpcWebErrorResponse_BodyIsTrailerFrame() {
     HttpRequest req;
     req.is_grpc_web_ = true;
@@ -1320,16 +1422,16 @@ inline void TestBase64_DecodeStandardMultiSegment_SingleSegmentNopad() {
         ok && out == expected, "");
 }
 
-inline void TestBase64_DecodeStandardMultiSegment_TwoSegments() {
-    // Two independently-padded segments concatenated.
-    // "AAAA" decodes to 3 bytes; "AA==" decodes to 1 byte.
-    // Concatenated: 4 bytes total.
+inline void TestBase64_DecodeStandardMultiSegment_SingleSegmentWithPad() {
+    // One 8-byte base64 stream with a padded final group: "AAAA" (3 decoded
+    // bytes, unpadded) followed by "AA==" (1 decoded byte, padded). The two
+    // 4-byte groups form a single contiguous segment — not two independent
+    // segments. Total decoded output: 4 bytes.
     const std::string input = "AAAAAA==";
     std::string out;
     const bool ok = UTIL_NAMESPACE::DecodeStandardMultiSegment(input, &out);
-    // Verify: first segment AAAA → 3 bytes; second AA== → 1 byte → 4 bytes total.
     TestFramework::RecordTest(
-        "DecodeStandardMultiSegment: 'AAAA'+'AA==' decodes to 4 bytes",
+        "DecodeStandardMultiSegment: single 8-char padded segment decodes to 4 bytes",
         ok && out.size() == 4, "size=" + std::to_string(out.size()));
 }
 
@@ -1621,11 +1723,15 @@ inline void RunAllTests() {
     TestWrapperRead_TextEosWithFinalPadGroup();
     TestWrapperRead_TextDecodeFailureAborts();
     TestWrapperSnapshot_TextResidueReportsNonzero();
+    // Finding #1: padded-group decode before EOS
+    TestWrapperRead_TextMode_PaddedShortSegment_BeforeEos();
+    TestWrapperRead_TextMode_MultiPaddedSegments_AtEos();
+    TestWrapperRead_TextMode_PaddedSegmentSplit_Across_Reads();
     // Integration tests live in grpc_proxy_test.h's wire-level harness
     // for cross-component validation against the actual H2 codec.
     // IMPORTANT A: multi-segment base64 (PROTOCOL-WEB text-mode streaming)
     TestBase64_DecodeStandardMultiSegment_SingleSegmentNopad();
-    TestBase64_DecodeStandardMultiSegment_TwoSegments();
+    TestBase64_DecodeStandardMultiSegment_SingleSegmentWithPad();
     TestBase64_DecodeStandardMultiSegment_PaddedThenPadded();
     TestBase64_DecodeStandardMultiSegment_ValidThenValid();
     TestBase64_DecodeStandardMultiSegment_RejectsInvalidChar();

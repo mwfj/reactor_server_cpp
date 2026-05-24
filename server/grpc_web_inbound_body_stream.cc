@@ -55,23 +55,33 @@ http::BodyStreamResult GrpcWebInboundBodyStream::FillRawBuffer(size_t want) {
 
 bool GrpcWebInboundBodyStream::DecodeAlignedFromRawBuffer() {
     if (mode_ != Mode::Text || raw_buffer_.empty()) return true;
-    // Standard base64 grammar requires multiple-of-4 input length. We
-    // decode the largest aligned prefix that doesn't include `=`
-    // padding — because once padding shows up, the next group is the
-    // FINAL group, which we don't want to flush until EOS so we can
-    // surface truncation explicitly.
+    // Standard base64 grammar requires multiple-of-4 aligned groups. Walk
+    // raw_buffer_ to find what can be decoded now vs kept as residue for the
+    // EOS path. Two cases based on whether padding is present:
     //
-    // Strategy: find the first `=` in raw_buffer_. If present at
-    // position p, decode the aligned prefix that ends BEFORE p
-    // (rounded down to multiple of 4); the remaining tail stays in
-    // raw_buffer_ for the EOS/Read drain to handle.
-    size_t aligned_len = raw_buffer_.size();
+    // No padding present: consume as many complete 4-byte groups as are
+    // available.
+    //
+    // Padding present at position p: the 4-byte group that CONTAINS position p
+    // (at index floor(p/4)*4) is a complete padded group if all 4 bytes are
+    // already in raw_buffer_. When complete, include it in aligned_len so it
+    // decodes immediately without waiting for EOS. When the padded group is
+    // incomplete (we have the padding char but not all 4 chars yet), keep only
+    // the complete unpadded groups before it and leave the partial padded group
+    // as residue.
+    size_t aligned_len;
     const size_t first_pad = raw_buffer_.find('=');
     if (first_pad != std::string::npos) {
-        // Final group starts at floor(first_pad / 4) * 4. Decode
-        // everything strictly before that group; keep the rest as
-        // residue for the final-read path.
-        aligned_len = (first_pad / 4) * 4;
+        const size_t padded_group_end = (first_pad / 4) * 4 + 4;
+        if (padded_group_end <= raw_buffer_.size()) {
+            // The full 4-byte group containing the padding is available —
+            // include it so it decodes now (no need to wait for EOS).
+            aligned_len = padded_group_end;
+        } else {
+            // Padded group incomplete: decode complete unpadded groups
+            // before it and keep the partial group as residue.
+            aligned_len = (first_pad / 4) * 4;
+        }
     } else {
         aligned_len = (raw_buffer_.size() / 4) * 4;
     }
@@ -140,9 +150,12 @@ http::BodyStreamResult GrpcWebInboundBodyStream::Read(char* buf,
                     decode_abort_reason_ = kReasonTruncated;
                     return http::BodyStreamResult::ABORTED;
                 }
-                // The final group is exactly 4 chars (padding-bearing).
+                // Remaining residue is one or more complete 4-byte groups that
+                // arrived at EOS. Use the multi-segment decoder so that
+                // independently-padded segments (e.g. "AA==BB==") decode
+                // correctly — DecodeStandard rejects mid-stream '=' padding.
                 std::string final_decoded;
-                if (!UTIL_NAMESPACE::DecodeStandard(
+                if (!UTIL_NAMESPACE::DecodeStandardMultiSegment(
                         raw_buffer_.data(), raw_buffer_.size(), &final_decoded)) {
                     aborted_decode_ = true;
                     decode_abort_reason_ = kReasonBadDecode;

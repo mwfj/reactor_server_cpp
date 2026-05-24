@@ -4382,17 +4382,24 @@ void ProxyTransaction::EnsureGrpcResponseTrailers() {
         return;
     }
 
-    // grpc-status absent or malformed: synthesise from the HTTP status.
-    const int synthesized_status =
-        GRPC_NAMESPACE::MapHttpToGrpcStatus(response_head_.status_code);
-
+    // Determine the synthesized grpc-status. When the upstream sent a
+    // grpc-status that was present but malformed (non-integer or outside [0,16]),
+    // we cannot trust the upstream's intent, so we use UNKNOWN rather than
+    // mapping through the HTTP status. A malformed grpc-status on an HTTP 200
+    // response would otherwise silently resolve to UNKNOWN via the default branch
+    // of MapHttpToGrpcStatus, but on HTTP 500 it would give INTERNAL — the
+    // distinction between "upstream signaled an error we can't interpret" and
+    // "upstream returned HTTP 5xx without grpc-status" matters to clients.
+    // When grpc-status was absent entirely, map from HTTP status as before.
+    int synthesized_status;
     if (found_grpc_status) {
         // Upstream sent grpc-status but with an invalid/out-of-range value.
         // Replace the malformed entry and remove any stale grpc-message.
+        synthesized_status = GRPC_NAMESPACE::GrpcStatus::UNKNOWN;
         logging::Get()->warn(
             "gRPC-Web bridge: upstream grpc-status '{}' is invalid "
-            "(expected 0–16) — synthesizing from HTTP status {}",
-            existing_status, response_head_.status_code);
+            "(expected 0–16) — synthesizing UNKNOWN",
+            existing_status);
         // Remove stale grpc-status and grpc-message entries.
         response_trailers_.erase(
             std::remove_if(response_trailers_.begin(), response_trailers_.end(),
@@ -4401,6 +4408,11 @@ void ProxyTransaction::EnsureGrpcResponseTrailers() {
                     return lk == "grpc-status" || lk == "grpc-message";
                 }),
             response_trailers_.end());
+    } else {
+        // grpc-status absent: synthesize from HTTP status per the canonical
+        // HTTP→gRPC mapping table.
+        synthesized_status =
+            GRPC_NAMESPACE::MapHttpToGrpcStatus(response_head_.status_code);
     }
 
     // Pre-encode grpc-message: SerializeTrailerPayload no longer re-encodes,

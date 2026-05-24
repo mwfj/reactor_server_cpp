@@ -104,9 +104,10 @@ bool DecodeStandardMultiSegment(const void* data, size_t size,
     while (seg_start < size) {
         // Walk forward to find the end of the current segment: a 4-byte
         // group that contains at least one '=' is the final group of that
-        // segment. Advance by one group at a time.
+        // segment. Advance by one group at a time. When no '=' is found,
+        // the loop exits with seg_end == size (the whole remaining input
+        // is one unpadded segment) — seg_len = seg_end - seg_start covers it.
         size_t seg_end = seg_start;
-        bool found_end = false;
         while (seg_end < size) {
             // Validate this 4-byte group.
             for (size_t k = 0; k < 4; ++k) {
@@ -118,14 +119,8 @@ bool DecodeStandardMultiSegment(const void* data, size_t size,
             seg_end += 4;
             // If this group contains '=' it is the last group of this segment.
             if (p[seg_end - 1] == '=' || p[seg_end - 2] == '=') {
-                found_end = true;
                 break;
             }
-        }
-        if (!found_end) {
-            // Reached end of input without finding padding — the last segment
-            // ends here without padding (valid: no trailing bytes to round out).
-            // It was already consumed in the while loop above; nothing left.
         }
         const size_t seg_len = seg_end - seg_start;
         if (seg_len == 0) break;
