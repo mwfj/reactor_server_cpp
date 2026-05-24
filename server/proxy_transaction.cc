@@ -4357,12 +4357,13 @@ void ProxyTransaction::EnsureGrpcResponseTrailers() {
     // response_trailers_ is empty (upstream omitted trailers entirely), fall
     // through to synthesis.
     bool has_valid_grpc_status = false;
-    int existing_status = -1;
+    std::string existing_status_raw;  // original string for diagnostic logging
     bool found_grpc_status = false;
     for (const auto& [k, v] : response_trailers_) {
         std::string lk = LowerCopy(k);
         if (lk != "grpc-status") continue;
         found_grpc_status = true;
+        existing_status_raw = v;  // capture before parsing
         int parsed = -1;
         const char* first = v.data();
         const char* last  = v.data() + v.size();
@@ -4371,7 +4372,6 @@ void ProxyTransaction::EnsureGrpcResponseTrailers() {
             if (fc.ec == std::errc{} && fc.ptr == last &&
                 parsed >= 0 && parsed <= 16) {
                 has_valid_grpc_status = true;
-                existing_status = parsed;
             }
         }
         break;
@@ -4398,8 +4398,8 @@ void ProxyTransaction::EnsureGrpcResponseTrailers() {
         synthesized_status = GRPC_NAMESPACE::GrpcStatus::UNKNOWN;
         logging::Get()->warn(
             "gRPC-Web bridge: upstream grpc-status '{}' is invalid "
-            "(expected 0–16) — synthesizing UNKNOWN",
-            existing_status);
+            "(expected 0-16) — synthesizing UNKNOWN",
+            existing_status_raw);
         // Remove stale grpc-status and grpc-message entries.
         response_trailers_.erase(
             std::remove_if(response_trailers_.begin(), response_trailers_.end(),

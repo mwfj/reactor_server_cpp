@@ -5,7 +5,8 @@
 #include "http/trailer_policy.h"
 #include "http/streaming_response_sender_utils.h"
 #include "http/body_stream_impl.h"
-#include "grpc/grpc_web_bridge.h"  // GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1
+#include "grpc/grpc_synthesis.h"    // GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus
+#include "grpc/grpc_web_bridge.h"  // GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1, RewriteTrailersOnlyForGrpcWeb
 #include "log/logger.h"
 #include "log/log_utils.h"
 #include "observability/observability_manager.h"  // ->FinalizeFromSnapshot mgr-method calls
@@ -1023,11 +1024,17 @@ void HttpConnectionHandler::BeginAsyncResponse(const HttpRequest& req) {
     deferred_response_committed_ = false;
     deferred_was_head_ = (req.method == "HEAD");
     deferred_keep_alive_ = req.keep_alive;
-    // Capture obs_snapshot before the parser request slot gets Reset()
-    // so the cap-fire safety-cap path can finalize against the
-    // ORIGINAL deferred request, not whatever (empty) request slot
-    // the parser owns by the time the deadline callback runs.
-    deferred_obs_snapshot_ = req.obs_snapshot;
+    // Capture obs_snapshot and gRPC flags before the parser request slot
+    // gets Reset() so the cap-fire safety-cap path can finalize against
+    // the ORIGINAL deferred request, not whatever (empty) request slot the
+    // parser owns by the time the deadline callback runs. The gRPC flags
+    // are needed by the cap-fire path to apply MaybeSynthesizeGrpcRejectFromHttpStatus
+    // + RewriteTrailersOnlyForGrpcWeb on the 504 timeout response for H1 gRPC-Web.
+    deferred_obs_snapshot_       = req.obs_snapshot;
+    deferred_is_grpc_            = req.is_grpc_;
+    deferred_is_grpc_web_        = req.is_grpc_web_;
+    deferred_is_grpc_web_text_   = req.is_grpc_web_text_;
+    deferred_grpc_web_suffix_    = req.grpc_web_suffix_;
     // Reset so interim responses can be emitted before the final response
     // on this new async cycle. Without this, back-to-back requests on a
     // keep-alive connection would inherit the previous request's
@@ -1050,6 +1057,10 @@ void HttpConnectionHandler::CancelAsyncResponse() {
     deferred_pending_buf_.clear();
     deferred_start_ = std::chrono::steady_clock::time_point{};
     deferred_obs_snapshot_.reset();
+    deferred_is_grpc_          = false;
+    deferred_is_grpc_web_      = false;
+    deferred_is_grpc_web_text_ = false;
+    deferred_grpc_web_suffix_.clear();
     // Release the abort hook's captured shared_ptrs so the request's
     // atomic flags and active_counter handle can be freed. The throw
     // path that calls CancelAsyncResponse already has its own
@@ -1163,6 +1174,10 @@ void HttpConnectionHandler::CompleteAsyncResponseBeforeReplay(
     deferred_keep_alive_ = true;
     deferred_start_ = std::chrono::steady_clock::time_point{};
     deferred_obs_snapshot_.reset();
+    deferred_is_grpc_          = false;
+    deferred_is_grpc_web_      = false;
+    deferred_is_grpc_web_text_ = false;
+    deferred_grpc_web_suffix_.clear();
     // Release the abort hook's captures — by the time CompleteAsyncResponse
     // runs on the normal path, the complete closure already owns the
     // bookkeeping and the safety cap no longer needs to fire.
@@ -2276,6 +2291,23 @@ void HttpConnectionHandler::ArmAsyncDeferredDeadline(int heartbeat_sec,
                     cap_sec, self->conn_ ? self->conn_->fd() : -1);
                 HttpResponse timeout_resp = HttpResponse::GatewayTimeout();
                 timeout_resp.Header("Connection", "close");
+                // Apply gRPC / gRPC-Web wraps using the classifier flags
+                // captured at BeginAsyncResponse time so an H1 gRPC-Web
+                // client receives a properly framed Trailers-Only
+                // DEADLINE_EXCEEDED trailer-frame instead of a raw 504.
+                // Wraps are idempotent — no-ops on non-gRPC-Web requests.
+                {
+                    HttpRequest synthetic_req;
+                    synthetic_req.is_grpc_          = self->deferred_is_grpc_;
+                    synthetic_req.is_grpc_web_      = self->deferred_is_grpc_web_;
+                    synthetic_req.is_grpc_web_text_ = self->deferred_is_grpc_web_text_;
+                    synthetic_req.grpc_web_suffix_  = self->deferred_grpc_web_suffix_;
+                    synthetic_req.obs_snapshot      = self->deferred_obs_snapshot_;
+                    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                        synthetic_req, timeout_resp);
+                    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
+                        synthetic_req, timeout_resp);
+                }
                 // Pre-finalize against the snapshot captured at
                 // BeginAsyncResponse time. The parser slot may have been
                 // Reset() between dispatch and now; the abort hook's later

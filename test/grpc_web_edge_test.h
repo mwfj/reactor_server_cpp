@@ -67,7 +67,6 @@
 #include "http/http_server.h"
 #include "http/http_request.h"
 #include "http/http_response.h"
-#include "http/http_status.h"
 #include "http/http_callbacks.h"
 #include "http/route_options.h"
 #include "http/body_stream_impl.h"
@@ -355,7 +354,7 @@ inline void TestGWE10_InboundStreamAbortedAfterPush() {
 // GWE11: Binary gRPC-Web Trailers-Only rewrite via live H2 server.
 // Body must start with 0x80 and equal BuildTrailerFrame binary output.
 // No grpc-status must appear in H2 trailer HEADERS.
-void TestGWE11_BinaryTrailersOnlyRewriteLiveServer() {
+inline void TestGWE11_BinaryTrailersOnlyRewriteLiveServer() {
     std::cout << "\n[TEST] GWE11: live H2 binary gRPC-Web Trailers-Only rewrite..." << std::endl;
     try {
         HttpServer server(MakeGwEdgeTestConfig());
@@ -437,7 +436,7 @@ void TestGWE11_BinaryTrailersOnlyRewriteLiveServer() {
 // parser has already pushed body bytes, causing DecodeBufferedTextBody to
 // miss them on the buffered text path. If B1 is real, this test will fail
 // because the decoded body will not match expected_binary.
-void TestGWE12_TextModeTrailersOnlyRewriteLiveServer() {
+inline void TestGWE12_TextModeTrailersOnlyRewriteLiveServer() {
     std::cout << "\n[TEST] GWE12: live H2 text-mode gRPC-Web Trailers-Only (B1 probe)..."
               << std::endl;
     try {
@@ -523,7 +522,7 @@ void TestGWE12_TextModeTrailersOnlyRewriteLiveServer() {
 
 // GWE13: +proto suffix on request content-type propagates to the response
 // content-type header.
-void TestGWE13_SuffixPropagatesInResponseContentType() {
+inline void TestGWE13_SuffixPropagatesInResponseContentType() {
     std::cout << "\n[TEST] GWE13: +proto suffix propagates to response content-type..."
               << std::endl;
     try {
@@ -584,7 +583,7 @@ void TestGWE13_SuffixPropagatesInResponseContentType() {
 // GWE14: 64 KB binary body on a gRPC-Web route passes through intact.
 // Binary mode does not encode/decode data frames — verifies the pass-through
 // contract for non-Trailers-Only responses.
-void TestGWE14_LargeBodyBinaryPassThrough() {
+inline void TestGWE14_LargeBodyBinaryPassThrough() {
     std::cout << "\n[TEST] GWE14: 64 KB binary gRPC-Web body passes through unchanged..."
               << std::endl;
     try {
@@ -657,7 +656,7 @@ void TestGWE14_LargeBodyBinaryPassThrough() {
 
 // GWE15: 4 threads × 10 requests, each on a separate H2 connection,
 // all sending binary gRPC-Web Trailers-Only requests concurrently.
-void TestGWE15_ConcurrentBinaryRequestsNoCorruption() {
+inline void TestGWE15_ConcurrentBinaryRequestsNoCorruption() {
     std::cout << "\n[TEST] GWE15: Concurrent binary gRPC-Web requests (4×10)..."
               << std::endl;
     try {
@@ -732,7 +731,7 @@ void TestGWE15_ConcurrentBinaryRequestsNoCorruption() {
 
 // GWE16: Server stops while a gRPC-Web handler is in flight.
 // Verifies clean teardown — no hang, no crash, no sanitizer report.
-void TestGWE16_ServerStopWithInFlightRequest() {
+inline void TestGWE16_ServerStopWithInFlightRequest() {
     std::cout << "\n[TEST] GWE16: Server stop with in-flight gRPC-Web request..."
               << std::endl;
     try {
@@ -800,7 +799,7 @@ void TestGWE16_ServerStopWithInFlightRequest() {
 
 // GWE17: 4 threads × 8 requests, text-mode gRPC-Web on separate H2
 // connections.  Each body must decode to the same binary trailer frame.
-void TestGWE17_ConcurrentTextModeRequests() {
+inline void TestGWE17_ConcurrentTextModeRequests() {
     std::cout << "\n[TEST] GWE17: Concurrent text-mode gRPC-Web requests (4×8)..."
               << std::endl;
     try {
@@ -881,7 +880,7 @@ void TestGWE17_ConcurrentTextModeRequests() {
 // GWE18: 20 rapid sequential binary gRPC-Web requests on one H2 connection.
 // Each response body must equal the canonical BuildTrailerFrame output —
 // verifying no cross-request residue bleed.
-void TestGWE18_SequentialNoResidueBleed() {
+inline void TestGWE18_SequentialNoResidueBleed() {
     std::cout << "\n[TEST] GWE18: Sequential binary gRPC-Web (20 reqs): no residue bleed..."
               << std::endl;
     try {
@@ -1315,6 +1314,49 @@ inline void TestGWE29_TrailerFrameStripsControlCharsFromGrpcMessage() {
 }
 
 // ---------------------------------------------------------------------------
+// GWE30: RewriteTrailersOnlyForGrpcWeb with an empty trailer list synthesizes
+//        UNKNOWN(2). This is the unit-level guard for the I1 fix: without the
+//        fix a Trailers-Only response with no trailers would produce a 5-byte
+//        empty frame (0x80 + 4 zero bytes) that carries no grpc-status, leaving
+//        gRPC clients unable to decode the response status.
+// ---------------------------------------------------------------------------
+inline void TestGWE30_RewriteEmptyTrailersSynthesizesUnknown() {
+    // Build a Trailers-Only response whose trailer list is deliberately empty.
+    HttpResponse resp;
+    resp.Status(200);
+    resp.MarkTrailersOnly();
+    // No Trailer() calls — empty list.
+
+    HttpRequest req;
+    req.is_grpc_web_      = true;
+    req.is_grpc_web_text_ = false;
+    req.grpc_web_suffix_  = "";
+
+    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, resp);
+
+    const std::string& body = resp.GetBody();
+    bool pass = true;
+    std::string err;
+
+    // Must have the 0x80 trailer-frame flag byte.
+    if (body.empty() || static_cast<unsigned char>(body[0]) != 0x80) {
+        pass = false;
+        err += "body[0] != 0x80 (no trailer frame emitted); "
+               "body.size=" + std::to_string(body.size()) + "; ";
+    }
+    // Must contain grpc-status: 2 (UNKNOWN).
+    if (body.find("grpc-status: 2") == std::string::npos &&
+        body.find("grpc-status:2") == std::string::npos) {
+        pass = false;
+        err += "grpc-status:2 (UNKNOWN) not found in synthesized trailer frame; ";
+    }
+
+    TestFramework::RecordTest(
+        "GWE30: RewriteTrailersOnlyForGrpcWeb empty trailers synthesizes UNKNOWN(2)",
+        pass, err);
+}
+
+// ---------------------------------------------------------------------------
 // RunAllTests — entry point called from run_test.cc
 // ---------------------------------------------------------------------------
 
@@ -1340,6 +1382,7 @@ inline void RunAllTests() {
     TestGWE27_MaybeClassifyGrpcWebOnH1_RejectsSinglePartPath();
     TestGWE28_ClassifyRequestH2_RejectsRootPath();
     TestGWE29_TrailerFrameStripsControlCharsFromGrpcMessage();
+    TestGWE30_RewriteEmptyTrailersSynthesizesUnknown();
 
     // Integration edge cases (live server)
     TestGWE11_BinaryTrailersOnlyRewriteLiveServer();

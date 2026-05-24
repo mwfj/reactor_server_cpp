@@ -412,6 +412,16 @@ private:
     // other deferred fields.
     std::shared_ptr<OBSERVABILITY_NAMESPACE::ObservabilitySnapshot>
         deferred_obs_snapshot_;
+    // gRPC-Web classifier flags captured at BeginAsyncResponse time so the
+    // async safety-cap fire path can build a synthetic request and drive
+    // MaybeSynthesizeGrpcRejectFromHttpStatus + RewriteTrailersOnlyForGrpcWeb
+    // on the 504 timeout response. Without these, an H1 gRPC-Web client
+    // waiting for a handler that never completes would receive a raw HTTP 504
+    // instead of a properly framed Trailers-Only DEADLINE_EXCEEDED trailer frame.
+    bool        deferred_is_grpc_            = false;
+    bool        deferred_is_grpc_web_        = false;
+    bool        deferred_is_grpc_web_text_   = false;
+    std::string deferred_grpc_web_suffix_;
     // Mirror of req.method == "HEAD" for the deferred snapshot's
     // wire-body-size accounting in the cap-fire path. Already
     // captured as deferred_was_head_ above; the cap-fire path passes

@@ -473,6 +473,17 @@ void RewriteTrailersOnlyForGrpcWeb(HttpRequest& req, HttpResponse& resp) {
             }
         }
     }
+    // Both lookup paths produced empty trailers — synthesize UNKNOWN so the
+    // client receives a valid grpc-status rather than a 5-byte empty frame
+    // (0x80 00 00 00 00) that conveys no outcome. Mirrors the UNKNOWN default
+    // in ProxyTransaction::EnsureGrpcResponseTrailers for the same scenario.
+    if (trailers.empty()) {
+        logging::Get()->error(
+            "gRPC-Web rewrite: Trailers-Only response carries no grpc-status — "
+            "synthesizing UNKNOWN for wire framing");
+        trailers.emplace_back("grpc-status", "2");
+        trailers.emplace_back("grpc-message", "UNKNOWN");
+    }
     GrpcWebBridge bridge(text_mode ? GrpcWebBridge::Mode::Text
                                    : GrpcWebBridge::Mode::Binary,
                          req.grpc_web_suffix_);

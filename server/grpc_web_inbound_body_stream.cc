@@ -55,20 +55,10 @@ http::BodyStreamResult GrpcWebInboundBodyStream::FillRawBuffer(size_t want) {
 
 bool GrpcWebInboundBodyStream::DecodeAlignedFromRawBuffer() {
     if (mode_ != Mode::Text || raw_buffer_.empty()) return true;
-    // Standard base64 grammar requires multiple-of-4 aligned groups. Walk
-    // raw_buffer_ to find what can be decoded now vs kept as residue for the
-    // EOS path. Two cases based on whether padding is present:
-    //
-    // No padding present: consume as many complete 4-byte groups as are
-    // available.
-    //
-    // Padding present at position p: the 4-byte group that CONTAINS position p
-    // (at index floor(p/4)*4) is a complete padded group if all 4 bytes are
-    // already in raw_buffer_. When complete, include it in aligned_len so it
-    // decodes immediately without waiting for EOS. When the padded group is
-    // incomplete (we have the padding char but not all 4 chars yet), keep only
-    // the complete unpadded groups before it and leave the partial padded group
-    // as residue.
+    // Decode as many complete 4-byte base64 groups as are available.
+    // When padding is present at position p, include the group containing p
+    // if all 4 bytes are in raw_buffer_; otherwise keep the partial group as
+    // residue until EOS flushes it.
     size_t aligned_len;
     const size_t first_pad = raw_buffer_.find('=');
     if (first_pad != std::string::npos) {

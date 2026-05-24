@@ -230,6 +230,7 @@ Restart-only — the flag is baked at route registration so the H1 + H2 classifi
 
 ### Compatibility limitations
 
+- **Path must be `/Service/Method` (two segments).** Both the H2 classifier (`ClassifyRequest`) and the H1 hook (`MaybeClassifyGrpcWebOnH1`) require the request path to contain at least two non-empty slash-separated segments. Paths like `/` or `/ServiceOnly` produce a Trailers-Only `INVALID_ARGUMENT` response without forwarding — the path is used to derive `rpc.method` and must be well-formed.
 - **Symmetric request/response mode only.** The bridge derives the response wire encoding (binary vs text) from the REQUEST `content-type`. The HTTP `Accept` header is parsed for log/observability but does NOT influence the response wire mode. A client sending `content-type: application/grpc-web` + `Accept: application/grpc-web-text` will receive a BINARY response. Clients that require text-mode responses must send a text-mode request.
 - **No CORS.** Browser clients require an external CORS middleware. Without one, preflight OPTIONS requests fail and traffic blocks. Run a CORS reverse-proxy (Envoy, NGINX, dedicated middleware) in front of the gateway. The bridge will not synthesize CORS responses or intercept OPTIONS requests.
 - **No per-message compression transform.** `grpc-encoding` and `grpc-accept-encoding` headers pass through verbatim. The bridge is a wire-format shim, not a message decompressor — if the client sends `grpc-encoding: gzip` the upstream must support that algorithm.

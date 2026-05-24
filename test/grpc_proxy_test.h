@@ -47,6 +47,7 @@
 #include "h2_trailer_test.h"  // reuse TrailerAwareHttp2Client + FindTrailer
 #include "grpc/grpc_web_bridge.h"  // BuildTrailerFrame for GW1 expected-bytes
 #include "base64.h"                 // UTIL_NAMESPACE::EncodeNoNewline for GW2
+#include "http_test_client.h"       // SendHttpRequest, HasStatus, ExtractBody
 
 #include <chrono>
 #include <iostream>
@@ -1731,6 +1732,363 @@ inline void TestGW7_NoTrailersOnHttp200SynthesizesUnknown() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// GW8: H1 gRPC-Web async handler returns Trailers-Only response.
+//      The B1 fix wires MaybeSynthesizeGrpcRejectFromHttpStatus +
+//      RewriteTrailersOnlyForGrpcWeb into the H1 async completion lambda.
+//      This test exercises that path over a raw HTTP/1.1 socket so the
+//      wire bytes can be inspected directly — TrailerAwareHttp2Client cannot
+//      reach H1 paths, and existing tests that use it missed this regression.
+// ---------------------------------------------------------------------------
+inline void TestGW8_H1AsyncHandlerTrailersOnlyRewrite() {
+    std::cout << "\n[TEST] GW8: H1 async gRPC-Web handler returns Trailers-Only — "
+                 "body contains trailer frame..."
+              << std::endl;
+    try {
+        // HTTP/2 disabled so every connection is H1. grpc_web_enabled so
+        // MaybeClassifyGrpcWebOnH1 runs and sets is_grpc_web_=true.
+        ServerConfig cfg;
+        cfg.bind_host      = "127.0.0.1";
+        cfg.bind_port      = 0;
+        cfg.worker_threads = 2;
+        cfg.http2.enabled  = false;
+        HttpServer server(cfg);
+
+        http::RouteOptions opts;
+        opts.protocol         = http::RouteProtocol::Grpc;
+        opts.grpc_web_enabled = true;
+        server.RouteAsync(
+            "POST", "/svc.H1/Unary",
+            [](const HttpRequest&,
+               HttpRouter::InterimResponseSender,
+               HttpRouter::ResourcePusher,
+               HttpRouter::StreamingResponseSender,
+               HttpRouter::AsyncCompletionCallback complete) {
+                complete(GRPC_NAMESPACE::MakeTrailersOnlyResponse(
+                    GRPC_NAMESPACE::GrpcStatus::OK, "h1-ok"));
+            },
+            opts);
+
+        TestServerRunner<HttpServer> runner(server);
+        const int port = runner.GetPort();
+
+        const std::string request =
+            "POST /svc.H1/Unary HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/grpc-web\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+
+        const std::string raw = TestHttpClient::SendHttpRequest(port, request, 5000);
+        bool pass = true;
+        std::string err;
+
+        if (!TestHttpClient::HasStatus(raw, 200)) {
+            pass = false;
+            auto lf = raw.find('\n');
+            err += "status-line='" +
+                   (lf == std::string::npos ? raw : raw.substr(0, lf)) + "'; ";
+        }
+        const std::string body = TestHttpClient::ExtractBody(raw);
+        const std::string expected = GRPC_NAMESPACE::BuildTrailerFrame(
+            {{"grpc-status",  "0"},
+             {"grpc-message", "h1-ok"}},
+            /*text_mode=*/false);
+        if (body != expected) {
+            pass = false;
+            err += "body.size=" + std::to_string(body.size()) +
+                   " expected.size=" + std::to_string(expected.size()) + "; ";
+            // Flag byte diagnostic.
+            if (!body.empty()) {
+                err += "body[0]=0x" +
+                       [](unsigned char c) {
+                           const char* hex = "0123456789abcdef";
+                           return std::string{hex[c >> 4], hex[c & 0xf]};
+                       }(static_cast<unsigned char>(body[0])) + "; ";
+            }
+        }
+
+        TestFramework::RecordTest(
+            "GW8: H1 async gRPC-Web Trailers-Only rewrites to in-stream trailer frame",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW8: H1 async gRPC-Web Trailers-Only rewrites to in-stream trailer frame",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GW9: H1 gRPC-Web async handler returns an HTTP error (InternalError).
+//      MaybeSynthesizeGrpcRejectFromHttpStatus must convert it to a
+//      Trailers-Only response, then RewriteTrailersOnlyForGrpcWeb emits
+//      the in-stream trailer frame. The body must contain grpc-status: 13
+//      (INTERNAL), not a raw HTTP 500.
+// ---------------------------------------------------------------------------
+inline void TestGW9_H1AsyncHandlerErrorSynthesizesInternal() {
+    std::cout << "\n[TEST] GW9: H1 async gRPC-Web handler returns 500 — "
+                 "synthesizes INTERNAL(13) trailer frame..."
+              << std::endl;
+    try {
+        ServerConfig cfg;
+        cfg.bind_host      = "127.0.0.1";
+        cfg.bind_port      = 0;
+        cfg.worker_threads = 2;
+        cfg.http2.enabled  = false;
+        HttpServer server(cfg);
+
+        http::RouteOptions opts;
+        opts.protocol         = http::RouteProtocol::Grpc;
+        opts.grpc_web_enabled = true;
+        server.RouteAsync(
+            "POST", "/svc.H1/Error",
+            [](const HttpRequest&,
+               HttpRouter::InterimResponseSender,
+               HttpRouter::ResourcePusher,
+               HttpRouter::StreamingResponseSender,
+               HttpRouter::AsyncCompletionCallback complete) {
+                complete(HttpResponse::InternalError());
+            },
+            opts);
+
+        TestServerRunner<HttpServer> runner(server);
+        const int port = runner.GetPort();
+
+        const std::string request =
+            "POST /svc.H1/Error HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/grpc-web\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+
+        const std::string raw = TestHttpClient::SendHttpRequest(port, request, 5000);
+        bool pass = true;
+        std::string err;
+
+        // Wire MUST be 200 (Trailers-Only), NOT 500.
+        if (!TestHttpClient::HasStatus(raw, 200)) {
+            pass = false;
+            auto lf = raw.find('\n');
+            err += "wire-status='" +
+                   (lf == std::string::npos ? raw : raw.substr(0, lf)) +
+                   "' (expected 200 Trailers-Only); ";
+        }
+        const std::string body = TestHttpClient::ExtractBody(raw);
+        // The trailer frame must carry grpc-status: 13 (INTERNAL).
+        const std::string expected = GRPC_NAMESPACE::BuildTrailerFrame(
+            {{"grpc-status",  std::to_string(GRPC_NAMESPACE::GrpcStatus::INTERNAL)},
+             {"grpc-message", "Internal Server Error"}},
+            /*text_mode=*/false);
+        if (body != expected) {
+            // Don't require exact grpc-message text, but do require the
+            // 0x80 trailer-flag byte and grpc-status: 13 in the frame.
+            if (body.empty() || static_cast<unsigned char>(body[0]) != 0x80) {
+                pass = false;
+                err += "body[0] != 0x80 (trailer frame flag missing); "
+                       "body.size=" + std::to_string(body.size()) + "; ";
+            } else if (body.find("grpc-status: 13") == std::string::npos &&
+                       body.find("grpc-status:13") == std::string::npos) {
+                pass = false;
+                err += "grpc-status:13 (INTERNAL) not found in trailer frame body; "
+                       "body.size=" + std::to_string(body.size()) + "; ";
+            }
+        }
+
+        TestFramework::RecordTest(
+            "GW9: H1 async gRPC-Web handler 500 synthesizes INTERNAL(13) trailer frame",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW9: H1 async gRPC-Web handler 500 synthesizes INTERNAL(13) trailer frame",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GW10: H1 gRPC-Web async safety-cap fires.
+//       The handler sets async_cap_sec_override=1 and never calls complete.
+//       After ~1s the safety-cap deadline fires; the B1-Part2 fix
+//       builds a synthetic request from the deferred_is_grpc_web_ fields
+//       and wraps the 504 GatewayTimeout into a Trailers-Only response
+//       before sending. HTTP 504 maps to UNAVAILABLE(14) per the canonical
+//       HTTP→gRPC status table (GatewayTimeout → UNAVAILABLE), so the
+//       trailer frame carries grpc-status: 14.
+// ---------------------------------------------------------------------------
+inline void TestGW10_H1AsyncSafetyCapEmitsDeadlineExceededTrailerFrame() {
+    std::cout << "\n[TEST] GW10: H1 async gRPC-Web safety-cap → "
+                 "UNAVAILABLE(14) trailer frame..."
+              << std::endl;
+    try {
+        ServerConfig cfg;
+        cfg.bind_host      = "127.0.0.1";
+        cfg.bind_port      = 0;
+        cfg.worker_threads = 2;
+        cfg.http2.enabled  = false;
+        HttpServer server(cfg);
+
+        http::RouteOptions opts;
+        opts.protocol         = http::RouteProtocol::Grpc;
+        opts.grpc_web_enabled = true;
+
+        // Handler sets a 1-second safety cap and then never calls complete.
+        // The cap-fire path must use the deferred gRPC-Web flags to emit a
+        // properly framed trailer instead of a raw HTTP 504.
+        server.RouteAsync(
+            "POST", "/svc.H1/Slow",
+            [](const HttpRequest& req,
+               HttpRouter::InterimResponseSender,
+               HttpRouter::ResourcePusher,
+               HttpRouter::StreamingResponseSender,
+               HttpRouter::AsyncCompletionCallback /*complete*/) {
+                req.async_cap_sec_override = 1;
+                // Intentionally do NOT call complete — cap fires.
+            },
+            opts);
+
+        TestServerRunner<HttpServer> runner(server);
+        const int port = runner.GetPort();
+
+        const std::string request =
+            "POST /svc.H1/Slow HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/grpc-web\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+
+        // Give the test enough time for the 1s cap + server dispatch.
+        const std::string raw = TestHttpClient::SendHttpRequest(port, request, 6000);
+        bool pass = true;
+        std::string err;
+
+        if (raw.empty()) {
+            pass = false;
+            err = "empty response (timeout or connect failure)";
+        } else {
+            // Wire MUST be 200 (Trailers-Only), NOT 504.
+            if (!TestHttpClient::HasStatus(raw, 200)) {
+                pass = false;
+                auto lf = raw.find('\n');
+                err += "wire-status='" +
+                       (lf == std::string::npos ? raw : raw.substr(0, lf)) +
+                       "' (expected 200 Trailers-Only); ";
+            }
+            const std::string body = TestHttpClient::ExtractBody(raw);
+            // The trailer frame must carry the 0x80 flag byte.
+            // HTTP 504 (GatewayTimeout) → UNAVAILABLE(14) per the canonical
+            // HTTP→gRPC status table (MaybeSynthesizeGrpcRejectFromHttpStatus:
+            // GATEWAY_TIMEOUT → GatewayTimeout → UNAVAILABLE).
+            if (body.empty() || static_cast<unsigned char>(body[0]) != 0x80) {
+                pass = false;
+                err += "body[0] != 0x80 (trailer frame flag missing); "
+                       "body.size=" + std::to_string(body.size()) + "; ";
+            } else {
+                const std::string want =
+                    std::to_string(GRPC_NAMESPACE::GrpcStatus::UNAVAILABLE);
+                if (body.find("grpc-status: " + want) == std::string::npos &&
+                    body.find("grpc-status:" + want) == std::string::npos) {
+                    pass = false;
+                    err += "grpc-status:" + want + " (UNAVAILABLE) not found in "
+                           "trailer frame; body.size=" +
+                           std::to_string(body.size()) + "; ";
+                }
+            }
+        }
+
+        TestFramework::RecordTest(
+            "GW10: H1 async gRPC-Web safety-cap fires → UNAVAILABLE(14) trailer frame",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW10: H1 async gRPC-Web safety-cap fires → UNAVAILABLE(14) trailer frame",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GW11: H1 text-mode gRPC-Web async handler returns Trailers-Only.
+//       Like GW8 but uses application/grpc-web-text; the response body
+//       must be a base64-encoded trailer frame (text mode).
+// ---------------------------------------------------------------------------
+inline void TestGW11_H1AsyncHandlerTrailersOnlyTextMode() {
+    std::cout << "\n[TEST] GW11: H1 async gRPC-Web-text handler returns Trailers-Only — "
+                 "body is base64-encoded trailer frame..."
+              << std::endl;
+    try {
+        ServerConfig cfg;
+        cfg.bind_host      = "127.0.0.1";
+        cfg.bind_port      = 0;
+        cfg.worker_threads = 2;
+        cfg.http2.enabled  = false;
+        HttpServer server(cfg);
+
+        http::RouteOptions opts;
+        opts.protocol         = http::RouteProtocol::Grpc;
+        opts.grpc_web_enabled = true;
+        server.RouteAsync(
+            "POST", "/svc.H1/UnaryText",
+            [](const HttpRequest&,
+               HttpRouter::InterimResponseSender,
+               HttpRouter::ResourcePusher,
+               HttpRouter::StreamingResponseSender,
+               HttpRouter::AsyncCompletionCallback complete) {
+                complete(GRPC_NAMESPACE::MakeTrailersOnlyResponse(
+                    GRPC_NAMESPACE::GrpcStatus::OK, "h1-text-ok"));
+            },
+            opts);
+
+        TestServerRunner<HttpServer> runner(server);
+        const int port = runner.GetPort();
+
+        const std::string request =
+            "POST /svc.H1/UnaryText HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/grpc-web-text\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+
+        const std::string raw = TestHttpClient::SendHttpRequest(port, request, 5000);
+        bool pass = true;
+        std::string err;
+
+        if (!TestHttpClient::HasStatus(raw, 200)) {
+            pass = false;
+            auto lf = raw.find('\n');
+            err += "status-line='" +
+                   (lf == std::string::npos ? raw : raw.substr(0, lf)) + "'; ";
+        }
+        const std::string body = TestHttpClient::ExtractBody(raw);
+        // Text-mode: body must be base64; decoding it should give the
+        // binary trailer frame with the 0x80 flag byte.
+        std::string decoded;
+        if (!UTIL_NAMESPACE::DecodeStandard(body, &decoded)) {
+            pass = false;
+            err += "body is not valid base64; body='" + body + "'; ";
+        } else {
+            const std::string expected_binary = GRPC_NAMESPACE::BuildTrailerFrame(
+                {{"grpc-status",  "0"},
+                 {"grpc-message", "h1-text-ok"}},
+                /*text_mode=*/false);
+            if (decoded != expected_binary) {
+                pass = false;
+                err += "base64-decoded body.size=" + std::to_string(decoded.size()) +
+                       " expected.size=" + std::to_string(expected_binary.size()) + "; ";
+            }
+        }
+
+        TestFramework::RecordTest(
+            "GW11: H1 async gRPC-Web-text Trailers-Only body is base64-encoded trailer frame",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW11: H1 async gRPC-Web-text Trailers-Only body is base64-encoded trailer frame",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
@@ -1744,6 +2102,10 @@ inline void RunAllTests() {
     TestGW5_OutOfRangeGrpcStatusSynthesizesUnknown();
     TestGW6_NoTrailersOnHttp500SynthesizesInternal();
     TestGW7_NoTrailersOnHttp200SynthesizesUnknown();
+    TestGW8_H1AsyncHandlerTrailersOnlyRewrite();
+    TestGW9_H1AsyncHandlerErrorSynthesizesInternal();
+    TestGW10_H1AsyncSafetyCapEmitsDeadlineExceededTrailerFrame();
+    TestGW11_H1AsyncHandlerTrailersOnlyTextMode();
     TestG5_ProxyForwardsUpstreamGrpcTrailers();
     TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded();
     TestG7_CircuitOpenIsTrailersOnlyUnavailable();
