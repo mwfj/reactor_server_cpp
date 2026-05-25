@@ -524,7 +524,11 @@ void ConnectionHandler::DoSend(const char *data, size_t size){
     output_bf_.AppendWithHead(data, size);
 
     if (output_bf_.Size() > 0) {
-        ssize_t written;
+        // Default 0 keeps the function fail-safe under the HANDSHAKE branch
+        // (`tls_state_ != HANDSHAKE` gate below) and silences GCC's
+        // -Wmaybe-uninitialized: the compiler can't prove the gate-vs-branch
+        // correlation across the if/else-if chain.
+        ssize_t written = 0;
         if (tls_state_ == TlsState::READY) {
             size_t try_len = output_bf_.Size();
             written = tls_->Write(output_bf_.Data(), try_len);

@@ -99,7 +99,10 @@ void Daemonizer::Daemonize() {
 void Daemonizer::NotifyReady() {
     if (g_ready_pipe[1] >= 0) {
         unsigned char status = 0;  // success
-        (void)write(g_ready_pipe[1], &status, 1);
+        // Best-effort: if the write fails the parent detects it via short
+        // read / EOF on the pipe — no recovery possible here.
+        ssize_t n = write(g_ready_pipe[1], &status, 1);
+        (void)n;
         close(g_ready_pipe[1]);
         g_ready_pipe[1] = -1;
     }
@@ -108,7 +111,8 @@ void Daemonizer::NotifyReady() {
 void Daemonizer::NotifyFailed() {
     if (g_ready_pipe[1] >= 0) {
         unsigned char status = 1;  // failure
-        (void)write(g_ready_pipe[1], &status, 1);
+        ssize_t n = write(g_ready_pipe[1], &status, 1);
+        (void)n;
         close(g_ready_pipe[1]);
         g_ready_pipe[1] = -1;
     }
