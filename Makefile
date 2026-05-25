@@ -50,7 +50,7 @@ SERVER_TARGET = server_runner
 REACTOR_SRCS = $(SERVER_DIR)/dispatcher.cc $(SERVER_DIR)/event_handler.cc $(SERVER_DIR)/epoll_handler.cc $(SERVER_DIR)/kqueue_handler.cc $(SERVER_DIR)/channel.cc
 
 # Network components
-NETWORK_SRCS = $(SERVER_DIR)/inet_addr.cc $(SERVER_DIR)/dns_resolver.cc $(SERVER_DIR)/socket_handler.cc $(SERVER_DIR)/acceptor.cc $(SERVER_DIR)/connection_handler.cc
+NETWORK_SRCS = $(SERVER_DIR)/inet_addr.cc $(SERVER_DIR)/net/dns_resolver.cc $(SERVER_DIR)/socket_handler.cc $(SERVER_DIR)/acceptor.cc $(SERVER_DIR)/connection_handler.cc
 
 # Server and buffer
 SERVER_SRCS = $(SERVER_DIR)/net_server.cc $(SERVER_DIR)/buffer.cc
@@ -59,66 +59,66 @@ SERVER_SRCS = $(SERVER_DIR)/net_server.cc $(SERVER_DIR)/buffer.cc
 THREAD_POOL_SRCS = $(THREAD_POOL_DIR)/src/threadpool.cc $(THREAD_POOL_DIR)/src/threadtask.cc
 
 # Foundation sources (logging, config)
-FOUNDATION_SRCS = $(SERVER_DIR)/logger.cc $(SERVER_DIR)/config_loader.cc
+FOUNDATION_SRCS = $(SERVER_DIR)/log/logger.cc $(SERVER_DIR)/config/config_loader.cc
 
 # HTTP layer sources
-HTTP_SRCS = $(SERVER_DIR)/http_response.cc $(SERVER_DIR)/http_parser.cc $(SERVER_DIR)/route_trie.cc $(SERVER_DIR)/http_router.cc $(SERVER_DIR)/http_connection_handler.cc $(SERVER_DIR)/http_server.cc $(SERVER_DIR)/body_stream.cc $(SERVER_DIR)/http2_trailer_sanitizer.cc
+HTTP_SRCS = $(SERVER_DIR)/http/http_response.cc $(SERVER_DIR)/http/http_parser.cc $(SERVER_DIR)/http/route_trie.cc $(SERVER_DIR)/http/http_router.cc $(SERVER_DIR)/http/http_connection_handler.cc $(SERVER_DIR)/http/http_server.cc $(SERVER_DIR)/http/body_stream.cc $(SERVER_DIR)/http/http2_trailer_sanitizer.cc
 
 # WebSocket layer sources
-WS_SRCS = $(SERVER_DIR)/websocket_frame.cc $(SERVER_DIR)/websocket_handshake.cc $(SERVER_DIR)/websocket_parser.cc $(SERVER_DIR)/websocket_connection.cc
+WS_SRCS = $(SERVER_DIR)/ws/websocket_frame.cc $(SERVER_DIR)/ws/websocket_handshake.cc $(SERVER_DIR)/ws/websocket_parser.cc $(SERVER_DIR)/ws/websocket_connection.cc
 
 # HTTP/2 layer sources
-HTTP2_SRCS = $(SERVER_DIR)/http2_session.cc $(SERVER_DIR)/http2_stream.cc $(SERVER_DIR)/http2_connection_handler.cc $(SERVER_DIR)/protocol_detector.cc
+HTTP2_SRCS = $(SERVER_DIR)/http2/http2_session.cc $(SERVER_DIR)/http2/http2_stream.cc $(SERVER_DIR)/http2/http2_connection_handler.cc $(SERVER_DIR)/http2/protocol_detector.cc
 
 # TLS layer sources
-TLS_SRCS = $(SERVER_DIR)/tls_context.cc $(SERVER_DIR)/tls_connection.cc $(SERVER_DIR)/tls_client_context.cc
+TLS_SRCS = $(SERVER_DIR)/tls/tls_context.cc $(SERVER_DIR)/tls/tls_connection.cc $(SERVER_DIR)/tls/tls_client_context.cc
 
 # Upstream connection pool sources
-UPSTREAM_SRCS = $(SERVER_DIR)/upstream_connection.cc $(SERVER_DIR)/pool_partition.cc $(SERVER_DIR)/upstream_host_pool.cc $(SERVER_DIR)/upstream_manager.cc $(SERVER_DIR)/header_rewriter.cc $(SERVER_DIR)/retry_policy.cc $(SERVER_DIR)/upstream_http_codec.cc $(SERVER_DIR)/upstream_h2_codec.cc $(SERVER_DIR)/upstream_h2_connection.cc $(SERVER_DIR)/h2_connection_table.cc $(SERVER_DIR)/http_request_serializer.cc $(SERVER_DIR)/proxy_transaction.cc $(SERVER_DIR)/proxy_handler.cc $(SERVER_DIR)/grpc_web_inbound_body_stream.cc
+UPSTREAM_SRCS = $(SERVER_DIR)/upstream/upstream_connection.cc $(SERVER_DIR)/upstream/pool_partition.cc $(SERVER_DIR)/upstream/upstream_host_pool.cc $(SERVER_DIR)/upstream/upstream_manager.cc $(SERVER_DIR)/upstream/header_rewriter.cc $(SERVER_DIR)/upstream/retry_policy.cc $(SERVER_DIR)/upstream/upstream_http_codec.cc $(SERVER_DIR)/upstream/upstream_h2_codec.cc $(SERVER_DIR)/upstream/upstream_h2_connection.cc $(SERVER_DIR)/upstream/h2_connection_table.cc $(SERVER_DIR)/upstream/http_request_serializer.cc $(SERVER_DIR)/upstream/proxy_transaction.cc $(SERVER_DIR)/upstream/proxy_handler.cc $(SERVER_DIR)/upstream/grpc_web_inbound_body_stream.cc
 
 # Rate limit layer sources
-RATE_LIMIT_SRCS = $(SERVER_DIR)/token_bucket.cc $(SERVER_DIR)/rate_limit_zone.cc $(SERVER_DIR)/rate_limiter.cc
+RATE_LIMIT_SRCS = $(SERVER_DIR)/rate_limit/token_bucket.cc $(SERVER_DIR)/rate_limit/rate_limit_zone.cc $(SERVER_DIR)/rate_limit/rate_limiter.cc
 
 # Circuit breaker layer sources
-CIRCUIT_BREAKER_SRCS = $(SERVER_DIR)/circuit_breaker_window.cc $(SERVER_DIR)/circuit_breaker_slice.cc $(SERVER_DIR)/retry_budget.cc $(SERVER_DIR)/circuit_breaker_host.cc $(SERVER_DIR)/circuit_breaker_manager.cc
+CIRCUIT_BREAKER_SRCS = $(SERVER_DIR)/circuit_breaker/circuit_breaker_window.cc $(SERVER_DIR)/circuit_breaker/circuit_breaker_slice.cc $(SERVER_DIR)/circuit_breaker/retry_budget.cc $(SERVER_DIR)/circuit_breaker/circuit_breaker_host.cc $(SERVER_DIR)/circuit_breaker/circuit_breaker_manager.cc
 
 # Auth layer sources (OAuth 2.0 token validation — Layer 7 middleware)
 # Note: JWT decode + signature verification is delegated to vendored jwt-cpp
 # (third_party/jwt-cpp/, header-only).
-AUTH_SRCS = $(SERVER_DIR)/token_hasher.cc $(SERVER_DIR)/auth_policy_matcher.cc $(SERVER_DIR)/auth_claims.cc \
-            $(SERVER_DIR)/jwks_cache.cc $(SERVER_DIR)/auth_upstream_http_client.cc $(SERVER_DIR)/issuer.cc \
-            $(SERVER_DIR)/jwks_fetcher.cc $(SERVER_DIR)/oidc_discovery.cc $(SERVER_DIR)/jwt_verifier.cc \
-            $(SERVER_DIR)/auth_error_responses.cc $(SERVER_DIR)/auth_manager.cc $(SERVER_DIR)/auth_middleware.cc \
-            $(SERVER_DIR)/auth_url_util.cc $(SERVER_DIR)/introspection_cache.cc \
-            $(SERVER_DIR)/introspection_client.cc
+AUTH_SRCS = $(SERVER_DIR)/auth/token_hasher.cc $(SERVER_DIR)/auth/auth_policy_matcher.cc $(SERVER_DIR)/auth/auth_claims.cc \
+            $(SERVER_DIR)/auth/jwks_cache.cc $(SERVER_DIR)/auth/auth_upstream_http_client.cc $(SERVER_DIR)/auth/issuer.cc \
+            $(SERVER_DIR)/auth/jwks_fetcher.cc $(SERVER_DIR)/auth/oidc_discovery.cc $(SERVER_DIR)/auth/jwt_verifier.cc \
+            $(SERVER_DIR)/auth/auth_error_responses.cc $(SERVER_DIR)/auth/auth_manager.cc $(SERVER_DIR)/auth/auth_middleware.cc \
+            $(SERVER_DIR)/auth/auth_url_util.cc $(SERVER_DIR)/auth/introspection_cache.cc \
+            $(SERVER_DIR)/auth/introspection_client.cc
 
 # Observability layer sources (OpenTelemetry — Layer 7 middleware)
 # Foundational value types only at this stage; Span / Tracer / Meter
 # / OtlpHttpExporter / PrometheusExporter / ObservabilityManager land
 # in subsequent slices.
-OBSERVABILITY_SRCS = $(SERVER_DIR)/trace_id.cc $(SERVER_DIR)/trace_state.cc \
-                     $(SERVER_DIR)/attr_value.cc $(SERVER_DIR)/sampler.cc \
-                     $(SERVER_DIR)/span.cc $(SERVER_DIR)/tracer.cc \
-                     $(SERVER_DIR)/tracer_provider.cc \
-                     $(SERVER_DIR)/metric_label_registry.cc \
-                     $(SERVER_DIR)/metric_writer_context.cc \
-                     $(SERVER_DIR)/counter.cc $(SERVER_DIR)/histogram.cc \
-                     $(SERVER_DIR)/meter.cc $(SERVER_DIR)/meter_provider.cc \
-                     $(SERVER_DIR)/metrics_catalog.cc \
-                     $(SERVER_DIR)/observability_manager.cc \
-                     $(SERVER_DIR)/observability_middleware.cc \
-                     $(SERVER_DIR)/propagator.cc \
-                     $(SERVER_DIR)/jaeger_propagator.cc \
-                     $(SERVER_DIR)/composite_propagator.cc \
-                     $(SERVER_DIR)/batch_span_processor.cc \
-                     $(SERVER_DIR)/periodic_metric_reader.cc \
-                     $(SERVER_DIR)/otlp_http_exporter.cc \
-                     $(SERVER_DIR)/otlp_transport.cc \
-                     $(SERVER_DIR)/prometheus_exporter.cc \
-                     $(SERVER_DIR)/metrics_handler.cc
+OBSERVABILITY_SRCS = $(SERVER_DIR)/observability/trace_id.cc $(SERVER_DIR)/observability/trace_state.cc \
+                     $(SERVER_DIR)/observability/attr_value.cc $(SERVER_DIR)/observability/sampler.cc \
+                     $(SERVER_DIR)/observability/span.cc $(SERVER_DIR)/observability/tracer.cc \
+                     $(SERVER_DIR)/observability/tracer_provider.cc \
+                     $(SERVER_DIR)/observability/metric_label_registry.cc \
+                     $(SERVER_DIR)/observability/metric_writer_context.cc \
+                     $(SERVER_DIR)/observability/counter.cc $(SERVER_DIR)/observability/histogram.cc \
+                     $(SERVER_DIR)/observability/meter.cc $(SERVER_DIR)/observability/meter_provider.cc \
+                     $(SERVER_DIR)/observability/metrics_catalog.cc \
+                     $(SERVER_DIR)/observability/observability_manager.cc \
+                     $(SERVER_DIR)/observability/observability_middleware.cc \
+                     $(SERVER_DIR)/observability/propagator.cc \
+                     $(SERVER_DIR)/observability/jaeger_propagator.cc \
+                     $(SERVER_DIR)/observability/composite_propagator.cc \
+                     $(SERVER_DIR)/observability/batch_span_processor.cc \
+                     $(SERVER_DIR)/observability/periodic_metric_reader.cc \
+                     $(SERVER_DIR)/observability/otlp_http_exporter.cc \
+                     $(SERVER_DIR)/observability/otlp_transport.cc \
+                     $(SERVER_DIR)/observability/prometheus_exporter.cc \
+                     $(SERVER_DIR)/observability/metrics_handler.cc
 
 # CLI layer sources
-CLI_SRCS = $(SERVER_DIR)/cli_parser.cc $(SERVER_DIR)/signal_handler.cc $(SERVER_DIR)/pid_file.cc $(SERVER_DIR)/daemonizer.cc
+CLI_SRCS = $(SERVER_DIR)/cli/cli_parser.cc $(SERVER_DIR)/cli/signal_handler.cc $(SERVER_DIR)/cli/pid_file.cc $(SERVER_DIR)/cli/daemonizer.cc
 
 # Application code (test entry point)
 APP_SRCS = $(TEST_DIR)/test_framework.cc $(TEST_DIR)/run_test.cc
@@ -131,10 +131,10 @@ UTIL_SRCS = $(UTIL_DIR)/timestamp.cc $(UTIL_DIR)/base64.cc
 
 # gRPC proxying helpers (Tier-2): status mapping, grpc-timeout parser/encoder,
 # Trailers-Only response synthesis.
-GRPC_SRCS = $(SERVER_DIR)/grpc_status.cc \
-            $(SERVER_DIR)/grpc_timeout.cc \
-            $(SERVER_DIR)/grpc_synthesis.cc \
-            $(SERVER_DIR)/grpc_web_bridge.cc
+GRPC_SRCS = $(SERVER_DIR)/grpc/grpc_status.cc \
+            $(SERVER_DIR)/grpc/grpc_timeout.cc \
+            $(SERVER_DIR)/grpc/grpc_synthesis.cc \
+            $(SERVER_DIR)/grpc/grpc_web_bridge.cc
 
 # llhttp C sources
 LLHTTP_SRC = $(THIRD_PARTY_DIR)/llhttp/llhttp.c $(THIRD_PARTY_DIR)/llhttp/api.c $(THIRD_PARTY_DIR)/llhttp/http.c
@@ -199,10 +199,12 @@ JWT_CPP_DIR = $(THIRD_PARTY_DIR)/jwt-cpp/include/jwt-cpp
 AUTH_HEADERS = $(LIB_DIR)/auth/auth_context.h $(LIB_DIR)/auth/auth_config.h $(LIB_DIR)/auth/token_hasher.h $(LIB_DIR)/auth/auth_policy_matcher.h $(LIB_DIR)/auth/auth_claims.h $(LIB_DIR)/auth/auth_result.h $(LIB_DIR)/auth/auth_url_util.h $(LIB_DIR)/auth/jwks_cache.h $(LIB_DIR)/auth/upstream_http_client.h $(LIB_DIR)/auth/issuer.h $(LIB_DIR)/auth/jwks_fetcher.h $(LIB_DIR)/auth/oidc_discovery.h $(LIB_DIR)/auth/jwt_verifier.h $(LIB_DIR)/auth/auth_error_responses.h $(LIB_DIR)/auth/auth_manager.h $(LIB_DIR)/auth/auth_middleware.h $(LIB_DIR)/auth/introspection_cache.h $(LIB_DIR)/auth/introspection_client.h $(JWT_CPP_DIR)/jwt.h $(JWT_CPP_DIR)/base.h $(JWT_CPP_DIR)/traits/nlohmann-json/defaults.h $(JWT_CPP_DIR)/traits/nlohmann-json/traits.h
 CLI_HEADERS = $(LIB_DIR)/cli/cli_parser.h $(LIB_DIR)/cli/signal_handler.h $(LIB_DIR)/cli/pid_file.h $(LIB_DIR)/cli/version.h $(LIB_DIR)/cli/daemonizer.h
 GRPC_HEADERS = $(LIB_DIR)/grpc/grpc_reject_kind.h $(LIB_DIR)/grpc/grpc_status.h $(LIB_DIR)/grpc/grpc_timeout.h $(LIB_DIR)/grpc/grpc_synthesis.h
-TEST_HEADERS = $(TEST_DIR)/test_framework.h $(TEST_DIR)/http_test_client.h $(TEST_DIR)/basic_test.h $(TEST_DIR)/stress_test.h $(TEST_DIR)/race_condition_test.h $(TEST_DIR)/timeout_test.h $(TEST_DIR)/config_test.h $(TEST_DIR)/http_test.h $(TEST_DIR)/websocket_test.h $(TEST_DIR)/tls_test.h $(TEST_DIR)/cli_test.h $(TEST_DIR)/http2_test.h $(TEST_DIR)/route_test.h $(TEST_DIR)/upstream_pool_test.h $(TEST_DIR)/proxy_test.h $(TEST_DIR)/rate_limit_test.h $(TEST_DIR)/kqueue_test.h $(TEST_DIR)/circuit_breaker_test.h $(TEST_DIR)/circuit_breaker_components_test.h $(TEST_DIR)/circuit_breaker_integration_test.h $(TEST_DIR)/circuit_breaker_retry_budget_test.h $(TEST_DIR)/circuit_breaker_wait_queue_drain_test.h $(TEST_DIR)/circuit_breaker_observability_test.h $(TEST_DIR)/circuit_breaker_reload_test.h $(TEST_DIR)/auth_foundation_test.h $(TEST_DIR)/jwt_verifier_test.h $(TEST_DIR)/jwks_cache_test.h $(TEST_DIR)/oidc_discovery_test.h $(TEST_DIR)/header_rewriter_auth_test.h $(TEST_DIR)/auth_manager_test.h $(TEST_DIR)/auth_integration_test.h $(TEST_DIR)/auth_failure_mode_test.h $(TEST_DIR)/auth_reload_test.h $(TEST_DIR)/auth_multi_issuer_test.h $(TEST_DIR)/auth_websocket_upgrade_test.h $(TEST_DIR)/auth_race_test.h $(TEST_DIR)/dns_resolver_test.h $(TEST_DIR)/dual_stack_test.h $(TEST_DIR)/router_async_middleware_test.h $(TEST_DIR)/introspection_cache_test.h $(TEST_DIR)/introspection_client_test.h $(TEST_DIR)/mock_introspection_server.h $(TEST_DIR)/auth_introspection_integration_test.h $(TEST_DIR)/auth_observability_test.h $(TEST_DIR)/h2_upstream_test.h $(TEST_DIR)/observability_test_helpers.h $(TEST_DIR)/observability_foundation_test.h $(TEST_DIR)/observability_tracer_test.h $(TEST_DIR)/observability_metrics_test.h $(TEST_DIR)/observability_manager_test.h $(TEST_DIR)/observability_propagator_test.h $(TEST_DIR)/observability_export_pipeline_test.h $(TEST_DIR)/observability_prometheus_test.h $(TEST_DIR)/observability_config_test.h $(TEST_DIR)/observability_shutdown_test.h $(TEST_DIR)/observability_link_kill_test.h $(TEST_DIR)/observability_issue_inject_test.h $(TEST_DIR)/observability_stress_test.h $(TEST_DIR)/observability_e2e_test.h $(TEST_DIR)/observability_self_handler_test.h $(TEST_DIR)/observability_proxy_client_test.h $(TEST_DIR)/observability_auth_trace_test.h $(TEST_DIR)/observability_catalog_test.h $(TEST_DIR)/observability_kill_marshal_test.h $(TEST_DIR)/observability_pool_gauges_test.h $(TEST_DIR)/observability_middleware_metrics_test.h $(TEST_DIR)/observability_self_metrics_test.h $(TEST_DIR)/observability_connection_metrics_test.h $(TEST_DIR)/observability_jaeger_propagator_test.h $(TEST_DIR)/observability_ws_messages_test.h $(TEST_DIR)/sharded_lru_cache_test.h \
-	$(TEST_DIR)/streaming_request_test.h $(TEST_DIR)/h2_trailer_test.h \
-	$(TEST_DIR)/grpc_test.h $(TEST_DIR)/grpc_proxy_test.h $(TEST_DIR)/grpc_obs_test.h \
-	$(TEST_DIR)/grpc_web_test.h $(TEST_DIR)/grpc_web_edge_test.h
+TEST_HEADERS = $(TEST_DIR)/test_framework.h $(TEST_DIR)/http_test_client.h $(TEST_DIR)/basic_test.h $(TEST_DIR)/stress_test.h $(TEST_DIR)/race_condition_test.h $(TEST_DIR)/http/timeout_test.h $(TEST_DIR)/config/config_test.h $(TEST_DIR)/http/http_test.h $(TEST_DIR)/ws/websocket_test.h $(TEST_DIR)/tls/tls_test.h $(TEST_DIR)/cli/cli_test.h $(TEST_DIR)/http2/http2_test.h $(TEST_DIR)/http/route_test.h $(TEST_DIR)/upstream/upstream_pool_test.h $(TEST_DIR)/upstream/proxy_test.h $(TEST_DIR)/rate_limit/rate_limit_test.h $(TEST_DIR)/kqueue_test.h $(TEST_DIR)/circuit_breaker/circuit_breaker_test.h $(TEST_DIR)/circuit_breaker/circuit_breaker_components_test.h $(TEST_DIR)/circuit_breaker/circuit_breaker_integration_test.h $(TEST_DIR)/circuit_breaker/circuit_breaker_retry_budget_test.h $(TEST_DIR)/circuit_breaker/circuit_breaker_wait_queue_drain_test.h $(TEST_DIR)/circuit_breaker/circuit_breaker_observability_test.h $(TEST_DIR)/circuit_breaker/circuit_breaker_reload_test.h $(TEST_DIR)/auth/auth_foundation_test.h $(TEST_DIR)/auth/jwt_verifier_test.h $(TEST_DIR)/auth/jwks_cache_test.h $(TEST_DIR)/auth/oidc_discovery_test.h $(TEST_DIR)/auth/header_rewriter_auth_test.h $(TEST_DIR)/auth/auth_manager_test.h $(TEST_DIR)/auth/auth_integration_test.h $(TEST_DIR)/auth/auth_failure_mode_test.h $(TEST_DIR)/auth/auth_reload_test.h $(TEST_DIR)/auth/auth_multi_issuer_test.h $(TEST_DIR)/auth/auth_websocket_upgrade_test.h $(TEST_DIR)/auth/auth_race_test.h $(TEST_DIR)/net/dns_resolver_test.h $(TEST_DIR)/net/dual_stack_test.h $(TEST_DIR)/http/router_async_middleware_test.h $(TEST_DIR)/auth/introspection_cache_test.h $(TEST_DIR)/auth/introspection_client_test.h $(TEST_DIR)/mock_introspection_server.h $(TEST_DIR)/auth/auth_introspection_integration_test.h $(TEST_DIR)/auth/auth_observability_test.h $(TEST_DIR)/upstream/h2_upstream_test.h $(TEST_DIR)/observability/observability_test_helpers.h $(TEST_DIR)/observability/observability_foundation_test.h $(TEST_DIR)/observability/observability_tracer_test.h $(TEST_DIR)/observability/observability_metrics_test.h $(TEST_DIR)/observability/observability_manager_test.h $(TEST_DIR)/observability/observability_propagator_test.h $(TEST_DIR)/observability/observability_export_pipeline_test.h $(TEST_DIR)/observability/observability_prometheus_test.h $(TEST_DIR)/observability/observability_config_test.h $(TEST_DIR)/observability/observability_shutdown_test.h $(TEST_DIR)/observability/observability_link_kill_test.h $(TEST_DIR)/observability/observability_issue_inject_test.h $(TEST_DIR)/observability/observability_stress_test.h $(TEST_DIR)/observability/observability_e2e_test.h $(TEST_DIR)/observability/observability_self_handler_test.h $(TEST_DIR)/observability/observability_proxy_client_test.h $(TEST_DIR)/observability/observability_auth_trace_test.h $(TEST_DIR)/observability/observability_catalog_test.h $(TEST_DIR)/observability/observability_kill_marshal_test.h $(TEST_DIR)/observability/observability_pool_gauges_test.h $(TEST_DIR)/observability/observability_middleware_metrics_test.h $(TEST_DIR)/observability/observability_self_metrics_test.h $(TEST_DIR)/observability/observability_connection_metrics_test.h $(TEST_DIR)/observability/observability_jaeger_propagator_test.h $(TEST_DIR)/observability/observability_ws_messages_test.h $(TEST_DIR)/sharded_lru_cache_test.h \
+	$(TEST_DIR)/http/streaming_request_test.h $(TEST_DIR)/http2/h2_trailer_test.h \
+	$(TEST_DIR)/grpc/grpc_test.h $(TEST_DIR)/grpc/grpc_proxy_test.h $(TEST_DIR)/grpc/grpc_obs_test.h \
+	$(TEST_DIR)/grpc/grpc_web_test.h $(TEST_DIR)/grpc/grpc_web_edge_test.h \
+	$(TEST_DIR)/http/http_internal_test.h $(TEST_DIR)/http2/http2_internal_test.h \
+	$(TEST_DIR)/upstream/proxy_transaction_internal_test.h
 
 # All headers combined
 HEADERS = $(CORE_HEADERS) $(CALLBACK_HEADERS) $(REACTOR_HEADERS) $(NETWORK_HEADERS) $(DNS_HEADERS) $(SERVER_HEADERS) $(THREAD_POOL_HEADERS) $(UTIL_HEADERS) $(FOUNDATION_HEADERS) $(HTTP_HEADERS) $(HTTP2_HEADERS) $(WS_HEADERS) $(TLS_HEADERS) $(UPSTREAM_HEADERS) $(RATE_LIMIT_HEADERS) $(CIRCUIT_BREAKER_HEADERS) $(AUTH_HEADERS) $(CLI_HEADERS) $(GRPC_HEADERS) $(OBSERVABILITY_HEADERS) $(TEST_HEADERS)

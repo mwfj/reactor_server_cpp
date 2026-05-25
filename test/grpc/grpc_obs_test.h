@@ -73,7 +73,7 @@
 #include "observability/sampler.h"
 #include "observability/trace_id.h"
 
-#include "h2_trailer_test.h"  // TrailerAwareHttp2Client + FindTrailer
+#include "http2/h2_trailer_test.h"  // TrailerAwareHttp2Client + FindTrailer
 
 #include <atomic>
 #include <chrono>

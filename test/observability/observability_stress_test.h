@@ -13,7 +13,7 @@
 #include "observability/observability_manager.h"
 #include "observability/observability_snapshot.h"
 #include "observability/resource.h"
-#include "observability_test_helpers.h"
+#include "observability/observability_test_helpers.h"
 
 #include <atomic>
 #include <chrono>

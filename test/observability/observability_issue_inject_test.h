@@ -14,7 +14,7 @@
 #include "observability/trace_id.h"
 #include "observability/tracer.h"
 #include "observability/tracer_provider.h"
-#include "observability_test_helpers.h"
+#include "observability/observability_test_helpers.h"
 
 #include <cstdint>
 #include <string>

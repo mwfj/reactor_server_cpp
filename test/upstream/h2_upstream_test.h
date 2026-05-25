@@ -5622,7 +5622,7 @@ void TestN9pH2ResponseTimeoutClosureHonorsShutdownKill() {
     // the lighter regression-prevention check.
     bool pass = false;
     try {
-        std::ifstream in("server/proxy_transaction.cc");
+        std::ifstream in("server/upstream/proxy_transaction.cc");
         std::string src((std::istreambuf_iterator<char>(in)),
                          std::istreambuf_iterator<char>());
         // Locate the H2 response-timeout closure (uniquely identified
