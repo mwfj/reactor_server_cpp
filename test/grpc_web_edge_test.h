@@ -838,7 +838,14 @@ inline void TestGWE16_ServerStopWithInFlightRequest() {
 
         // Unblock everything for clean join.
         allow_complete.store(true, std::memory_order_release);
-        stop_thread.join();
+        // If Stop() is genuinely hung (test infrastructure bug, not server
+        // bug), detach so the test runner itself doesn't hang. The poll above
+        // already asserts correctness via stop_returned_in_time.
+        if (stop_done.load(std::memory_order_acquire)) {
+            stop_thread.join();
+        } else {
+            stop_thread.detach();
+        }
         client_thread.join();
         {
             std::lock_guard<std::mutex> lck(bg_threads_mtx);
@@ -1456,6 +1463,63 @@ inline void TestGWE31_AssignTrailersOnlyInPlace_PreservesCallerStampedHeaders() 
 }
 
 // ---------------------------------------------------------------------------
+// GWE32: H1 classifier reject on a gRPC-Web request emits a gRPC-Web trailer
+//        frame (Finding #1 regression guard).
+//
+// Before Fix #1, flags were set AFTER validation so a rejected path left
+// is_grpc_web_=false. HandleClassifierReject keyed on is_grpc_web_ to decide
+// whether to emit a gRPC-Web trailer frame — without the flag the response
+// was a raw HTTP 400 that browser gRPC-Web clients cannot parse.
+// ---------------------------------------------------------------------------
+inline void TestGWE32_H1ClassifierRejectEmitsGrpcWebTrailerFrame() {
+    // Simulate an H1 gRPC-Web request with a malformed path (empty method).
+    HttpRequest req;
+    req.http_major = 1;
+    req.http_minor = 1;
+    req.method = "POST";
+    req.path = "/Service/";          // empty method segment — must reject
+    req.headers["content-type"] = "application/grpc-web";
+
+    http::RouteOptions opts;
+    opts.grpc_web_enabled = true;
+    opts.protocol = http::RouteProtocol::Grpc;
+
+    GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
+
+    // After Fix #1: flags are set BEFORE validation.
+    const bool flags_set = req.is_grpc_web_ && req.is_grpc_;
+    const bool rejected = req.grpc_reject_kind_.has_value() &&
+        *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument;
+
+    // Now produce the reject response (mirrors dispatch-lambda-top flow).
+    // Step 1: HandleClassifierReject stamps the Trailers-Only gRPC response.
+    // Step 2: RewriteTrailersOnlyForGrpcWeb converts it to the in-stream
+    //         trailer frame that gRPC-Web clients expect. Both steps run on
+    //         the H1 path before the response is written to the socket.
+    HttpResponse resp;
+    bool handled = GRPC_NAMESPACE::HandleClassifierReject(req, resp);
+    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, resp);
+    // After rewrite, IsTrailersOnly() is false and the body is the frame.
+    const std::string body = resp.GetBody();  // copy for stable reference
+    const bool has_flag_byte = !body.empty() &&
+        (static_cast<uint8_t>(body[0]) == 0x80u);
+    // The trailer frame payload must contain grpc-status.
+    const std::string payload = body.size() > 5 ? body.substr(5) : "";
+    const bool has_grpc_status = payload.find("grpc-status") != std::string::npos;
+
+    TestFramework::RecordTest(
+        "GWE32: H1 gRPC-Web reject emits trailer frame body (flags before validation)",
+        flags_set && rejected && handled && has_flag_byte && has_grpc_status,
+        "flags_set=" + std::to_string(flags_set) +
+        " rejected=" + std::to_string(rejected) +
+        " handled=" + std::to_string(handled) +
+        " flag_byte=" + std::to_string(has_flag_byte) +
+        " grpc_status_in_payload=" + std::to_string(has_grpc_status) +
+        " rewritten=" + std::to_string(resp.IsGrpcWebRewritten()) +
+        " body_sz=" + std::to_string(body.size()));
+}
+
+// ---------------------------------------------------------------------------
 // RunAllTests — entry point called from run_test.cc
 // ---------------------------------------------------------------------------
 
@@ -1484,6 +1548,8 @@ inline void RunAllTests() {
     TestGWE30_RewriteEmptyTrailersSynthesizesUnknown();
     // Round-7 review fix regression tests
     TestGWE31_AssignTrailersOnlyInPlace_PreservesCallerStampedHeaders();
+    // Finding #1 regression guard: H1 reject emits gRPC-Web trailer frame.
+    TestGWE32_H1ClassifierRejectEmitsGrpcWebTrailerFrame();
 
     // Integration edge cases (live server)
     TestGWE11_BinaryTrailersOnlyRewriteLiveServer();

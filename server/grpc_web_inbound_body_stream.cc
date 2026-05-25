@@ -108,6 +108,13 @@ http::BodyStreamResult GrpcWebInboundBodyStream::Read(char* buf,
     if (aborted_decode_) {
         return http::BodyStreamResult::ABORTED;
     }
+    // Producer-side abort (e.g. body-size-limit exceeded, parser abort):
+    // propagate immediately without draining decoded_buffer_. Without this
+    // gate, previously-decoded bytes would leak to the upstream after the
+    // producer signals abort — leaking data the gateway should not forward.
+    if (inner_ && inner_->Aborted()) {
+        return http::BodyStreamResult::ABORTED;
+    }
     // Per BodyStream contract: Read(buf, 0) MUST return WOULD_BLOCK, never
     // OK+0 (which would violate the "NEVER OK + bytes_read==0" invariant).
     // Text-mode with non-empty decoded_buffer_ and max_len==0 would

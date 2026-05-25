@@ -11,6 +11,7 @@
 #include "observability/observability_snapshot.h"
 
 #include <cctype>
+#include <charconv>
 // <cstdint> provided transitively via common.h
 
 namespace GRPC_NAMESPACE {
@@ -176,13 +177,13 @@ bool IsNativeGrpcMediaType(const std::string& content_type) noexcept {
 // PROTOCOL-HTTP2 §3.2). Only fires when (a) route.grpc_web_enabled, AND
 // (b) route.protocol != Rest, AND (c) content-type matches the strict
 // IsGrpcWebMediaType parser. On a match: sets is_grpc_web_ /
-// is_grpc_web_text_ / grpc_web_suffix_, ALSO sets is_grpc_=true so
-// every gRPC surface (Trailers-Only synthesis, deadline, retry,
-// OTel rpc.*) keys off the same flag unchanged, parses :path into
-// grpc_service_ / grpc_method_, checks POST + grpc-timeout grammar
-// (writing grpc_reject_kind_ on violations). The dispatch-lambda-top
-// HandleClassifierReject site consumes grpc_reject_kind_ before any
-// async-proxy / middleware branch runs.
+// is_grpc_web_text_ / grpc_web_suffix_, ALSO sets is_grpc_=true BEFORE
+// any path/method/timeout validation, so that reject paths emit proper
+// gRPC-Web trailer frames. Parses :path into grpc_service_ / grpc_method_,
+// checks POST + grpc-timeout grammar (writing grpc_reject_kind_ on
+// violations). Consumers MUST check grpc_reject_kind_ first.
+// The dispatch-lambda-top HandleClassifierReject site consumes
+// grpc_reject_kind_ before any async-proxy / middleware branch runs.
 void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
                               const http::RouteOptions& route_opts) {
     if (req.http_major != 1) return;
@@ -206,10 +207,18 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
     // extra headers into a forwarded H1 upstream request via grpc_service_ /
     // grpc_method_ fields used in log formatting or upstream header writes.
     //
-    // NOTE: is_grpc_web_ / is_grpc_ / grpc_web_suffix_ are set AFTER all
-    // validation passes (below) so that a rejected request leaves the flags
-    // in their zero-initialized state. Only grpc_reject_kind_ and
-    // grpc_service_ / grpc_method_ are written during validation.
+    // Stamp the classification flags BEFORE validation so that a rejected
+    // request still carries is_grpc_web_=true. HandleClassifierReject and
+    // RewriteTrailersOnlyForGrpcWeb both key on is_grpc_web_ to decide
+    // whether to emit a gRPC-Web trailer frame on reject — setting it only
+    // after validation passes causes rejected requests to leak raw HTTP
+    // responses to browser gRPC-Web clients that cannot parse them.
+    // Consumers MUST check grpc_reject_kind_ first before forwarding.
+    req.is_grpc_web_ = true;
+    req.is_grpc_web_text_ = is_text;
+    req.grpc_web_suffix_ = suffix;  // copy; suffix still consumed below
+    req.is_grpc_ = true;
+
     static const auto IsValidGrpcPathToken = [](const std::string& s) {
         for (unsigned char c : s) {
             if (c == '\r' || c == '\n' || c == '\0') return false;
@@ -258,13 +267,6 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
                 break;
         }
     }
-
-    // All validation passed: stamp the classification flags. Suffix is consumed
-    // here (it was captured from IsGrpcWebMediaType earlier).
-    req.is_grpc_web_ = true;
-    req.is_grpc_web_text_ = is_text;
-    req.grpc_web_suffix_ = std::move(suffix);
-    req.is_grpc_ = true;
 
     logging::Get()->debug(
         "gRPC-Web classifier (H1): admitted path={} text_mode={} suffix={}",
@@ -347,7 +349,9 @@ std::string SerializeTrailerPayload(
     for (const auto& [k, v] : trailers) {
         if (!first) payload += "\r\n";
         first = false;
-        const std::string lower_name = AsciiToLower(k);
+        // Strip control characters from names too: a misbehaving upstream with
+        // CR/LF in a trailer name could inject extra trailer lines.
+        const std::string lower_name = StripControlChars(AsciiToLower(k));
         payload += lower_name;
         payload += ": ";
         // Forward the value verbatim with CR/LF/NUL stripped to prevent
@@ -517,13 +521,28 @@ void RewriteTrailersOnlyForGrpcWeb(const HttpRequest& req, HttpResponse& resp) {
             std::to_string(GrpcStatus::UNKNOWN));
         trailers.emplace_back("grpc-message",
             PercentEncodeGrpcMessage(GrpcStatusName(GrpcStatus::UNKNOWN)));
-        // Publish UNKNOWN to the observability snapshot so the finalizer
-        // emits the correct rpc.response.status_code. The two trailer-vector
-        // lookup paths above (priority 1 + 2) both return non-empty when
-        // grpc-status is present — reaching here means no grpc-status was
-        // found, so the snapshot was never populated by the normal path.
         if (req.obs_snapshot) {
             req.obs_snapshot->set_grpc_response_status(GrpcStatus::UNKNOWN);
+        }
+    } else {
+        // Priority-1 or priority-2 path found trailers. Publish grpc-status to
+        // the observability snapshot so the SERVER span and metrics carry the
+        // correct rpc.response.status_code. Without this, direct-handler
+        // responses returning a successful Trailers-Only OK export __missing__.
+        for (const auto& [k, v] : trailers) {
+            const std::string lo = AsciiToLower(k);
+            if (lo == "grpc-status") {
+                int code = -1;
+                const char* first = v.data();
+                const char* last  = v.data() + v.size();
+                auto fc = std::from_chars(first, last, code);
+                if (fc.ec == std::errc{} && fc.ptr == last && code >= 0) {
+                    if (req.obs_snapshot) {
+                        req.obs_snapshot->set_grpc_response_status(code);
+                    }
+                }
+                break;
+            }
         }
     }
     GrpcWebBridge bridge(text_mode ? GrpcWebBridge::Mode::Text

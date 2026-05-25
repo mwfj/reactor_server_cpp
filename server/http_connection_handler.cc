@@ -1492,6 +1492,14 @@ void HttpConnectionHandler::HandleParseError() {
             break;
         default:
             err_resp = HttpResponse::BadRequest(parser_.GetError());
+            // gRPC-Web: body-phase parse errors after headers-complete (where
+            // the H1 classifier already ran) must become Trailers-Only frames,
+            // not raw HTTP 400. The BODY_TOO_LARGE branch above is the common
+            // case; this mirrors it for all other body-phase parse errors.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                parser_.GetRequest(), err_resp);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
+                parser_.GetRequest(), err_resp);
             break;
     }
     err_resp.Header("Connection", "close");
@@ -2616,6 +2624,11 @@ void HttpConnectionHandler::HandleIncompleteRequest() {
             count_request();
             HttpResponse ver_resp = HttpResponse::HttpVersionNotSupported();
             ver_resp.Header("Connection", "close");
+            // gRPC-Web: headers_complete means the H1 classifier already ran.
+            // Wrap to a Trailers-Only trailer frame so browser clients can parse
+            // the grpc-status instead of receiving a raw HTTP 505.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(partial, ver_resp);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(partial, ver_resp);
             SendResponse(ver_resp);
             CloseConnection();
             return;
@@ -2627,6 +2640,9 @@ void HttpConnectionHandler::HandleIncompleteRequest() {
             count_request();
             HttpResponse bad_req = HttpResponse::BadRequest("Missing Host header");
             bad_req.Header("Connection", "close");
+            // gRPC-Web: same rationale as the HTTP-version reject above.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(partial, bad_req);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(partial, bad_req);
             SendResponse(bad_req);
             CloseConnection();
             return;

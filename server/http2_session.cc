@@ -347,7 +347,14 @@ static int OnDataChunkRecvCallback(
     // response and prevents the client from receiving the body.
     if (stream->IsRejected() && stream->FinalResponseSubmitted()) {
         if (len > 0) {
-            nghttp2_session_consume_connection(session, static_cast<size_t>(len));
+            int rv = nghttp2_session_consume_connection(
+                session, static_cast<size_t>(len));
+            if (rv != 0) {
+                logging::Get()->warn(
+                    "nghttp2_session_consume_connection (post-final-submitted "
+                    "refund) failed stream={} bytes={} rv={} ({})",
+                    stream_id, len, rv, nghttp2_strerror(rv));
+            }
         }
         return 0;
     }

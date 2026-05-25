@@ -3003,7 +3003,24 @@ void ProxyTransaction::OnResponseComplete() {
             }
             std::string trailer_bytes =
                 grpc_web_bridge_->FlushAndBuildTrailerFrame(response_trailers_);
-            if (!trailer_bytes.empty()) {
+            if (trailer_bytes.empty()) {
+                // FlushAndBuildTrailerFrame returned empty despite non-empty
+                // trailers — indicates an OpenSSL BIO failure in base64 encoding.
+                // Abort rather than sending a clean End with no grpc-status
+                // (which would lie to the client and the breaker).
+                logging::Get()->error(
+                    "BUG: FlushAndBuildTrailerFrame returned empty for non-empty "
+                    "trailers fd={} service={} attempt={}",
+                    client_fd_, service_name_, attempt_);
+                report_streaming_breaker_and_span(/*client_disconnected=*/false);
+                using SR = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender;
+                stream_sender_.Abort(SR::AbortReason::UPSTREAM_ERROR);
+                complete_cb_invoked_.store(true, std::memory_order_release);
+                complete_cb_ = nullptr;
+                Cleanup();
+                return;
+            }
+            {
                 // If the client already disconnected, skip End and abort.
                 using SR = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender;
                 const auto send_rv = stream_sender_.SendData(
@@ -3050,6 +3067,28 @@ void ProxyTransaction::OnResponseComplete() {
         }
         std::string trailer_bytes =
             grpc_web_bridge_->FlushAndBuildTrailerFrame(response_trailers_);
+        if (trailer_bytes.empty()) {
+            // FlushAndBuildTrailerFrame returned empty despite non-empty
+            // trailers — indicates an OpenSSL BIO failure in base64 encoding.
+            // Treat as upstream error so the breaker records a failure rather
+            // than a silent success with no grpc-status on the wire.
+            logging::Get()->error(
+                "BUG: FlushAndBuildTrailerFrame returned empty for non-empty "
+                "trailers (buffered) fd={} service={} attempt={}",
+                client_fd_, service_name_, attempt_);
+            ReleaseBreakerAdmissionNeutral();
+            FinalizeAttemptSpan(response_head_.status_code,
+                                /*error_type=*/"grpc_web_trailer_encode_failure");
+            HttpRequest synthetic_req;
+            synthetic_req.is_grpc_web_ = true;
+            synthetic_req.is_grpc_web_text_ = is_grpc_web_text_;
+            synthetic_req.grpc_web_suffix_ = grpc_web_suffix_;
+            synthetic_req.is_grpc_ = true;
+            DeliverResponse(GRPC_NAMESPACE::MakeGrpcWebErrorResponse(
+                synthetic_req, GRPC_NAMESPACE::GrpcStatus::INTERNAL,
+                "gRPC-Web trailer encoding failed"));
+            return;
+        }
         if (trailer_bytes.size() > UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE ||
             response_body_.size() >
                 UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE - trailer_bytes.size()) {
@@ -4527,8 +4566,17 @@ void ProxyTransaction::EnsureGrpcResponseTrailers() {
         found_grpc_status = true;
         existing_status_raw = v;  // capture before parsing
         int parsed = -1;
-        const char* first = v.data();
-        const char* last  = v.data() + v.size();
+        // Trim leading/trailing OWS (SP, HTAB) before parsing. H1 upstreams
+        // may send "grpc-status: 0 \r\n" where llhttp's value span includes
+        // the trailing space. from_chars rejects trailing junk, so trimming
+        // prevents a valid status from being mis-classified as malformed.
+        std::string_view sv(v);
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
+            sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t'))
+            sv.remove_suffix(1);
+        const char* first = sv.data();
+        const char* last  = sv.data() + sv.size();
         if (first != last) {
             auto fc = std::from_chars(first, last, parsed);
             if (fc.ec == std::errc{} && fc.ptr == last &&
@@ -5786,14 +5834,23 @@ void ProxyTransaction::EmitGrpcTrailersOrAbort(int grpc_status,
         };
         std::string frame_bytes =
             grpc_web_bridge_->FlushAndBuildTrailerFrame(trailers);
-        if (!frame_bytes.empty()) {
-            // If the client already disconnected, skip End and abort.
-            const auto send_rv =
-                stream_sender_.SendData(frame_bytes.data(), frame_bytes.size());
-            if (send_rv == SendResult::CLOSED) {
-                stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);
-                return;
-            }
+        if (frame_bytes.empty()) {
+            // FlushAndBuildTrailerFrame returned empty — OpenSSL BIO failure in
+            // base64 encoding. Abort instead of sending clean End with no
+            // grpc-status, which would mislead the client and the breaker.
+            logging::Get()->error(
+                "BUG: FlushAndBuildTrailerFrame returned empty in "
+                "EmitGrpcTrailersOrAbort fd={} service={} attempt={}",
+                client_fd_, service_name_, attempt_);
+            stream_sender_.Abort(AbortReason::UPSTREAM_ERROR);
+            return;
+        }
+        // If the client already disconnected, skip End and abort.
+        const auto send_rv =
+            stream_sender_.SendData(frame_bytes.data(), frame_bytes.size());
+        if (send_rv == SendResult::CLOSED) {
+            stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);
+            return;
         }
         const auto rv = stream_sender_.End({});
         if (rv == SendResult::CLOSED) {
@@ -5897,6 +5954,15 @@ void ProxyTransaction::LocalAbortAndDeliver(int result_code,
         // Pre-commit — synthesize Trailers-Only and route through the
         // existing DeliverResponse path (which sets
         // complete_cb_invoked_, runs Cleanup, then fires complete_cb_).
+        // MakeTrailersOnlyResponse is used here (rather than
+        // MakeGrpcTerminalResponse) because LocalAbortAndDeliver carries a
+        // custom grpc_message (e.g. "deadline exceeded after 5000ms") that
+        // MakeGrpcTerminalResponse would discard in favour of the canonical
+        // status name.  DeliverResponse → FinalizeIfSnapshot wraps the
+        // response via MaybeSynthesizeGrpcRejectFromHttpStatus +
+        // RewriteTrailersOnlyForGrpcWeb, so gRPC-Web clients receive the
+        // correct in-body trailer frame despite MakeTrailersOnlyResponse
+        // producing a native-gRPC Trailers-Only shape here.
         HttpResponse resp = GRPC_NAMESPACE::MakeTrailersOnlyResponse(
             grpc_status, grpc_message);
         DeliverResponse(std::move(resp));
