@@ -1,81 +1,125 @@
+// Internal tests use `#define private public` to access private members of
+// production classes. They MUST be included before any other header pulls in
+// those production classes with default access (the production headers'
+// #pragma once guard would otherwise prevent a second include with the macro
+// in effect). Within this group, proxy_transaction_internal_test.h goes FIRST
+// because its `#define private public` block also covers ConnectionHandler /
+// SocketHandler / UpstreamConnection — superset of the other internal tests'
+// reach.
 #include "upstream/proxy_transaction_internal_test.h"
 #include "http/http_internal_test.h"
 #include "http2/http2_internal_test.h"
-#include "stress_test.h"
-#include "basic_test.h"
-#include "race_condition_test.h"
-#include "http/timeout_test.h"
-#include "config/config_test.h"
-#include "http/http_test.h"
-#include "ws/websocket_test.h"
-#include "tls/tls_test.h"
-#include "cli/cli_test.h"
-#include "http2/http2_test.h"
-#include "http/route_test.h"
-#include "kqueue_test.h"
-#include "upstream/upstream_pool_test.h"
-#include "upstream/proxy_test.h"
-#include "rate_limit/rate_limit_test.h"
-#include "circuit_breaker/circuit_breaker_test.h"
+#include "observability/observability_link_kill_test.h"
+
+// Test suite headers — grouped by feature subfolder (mirroring include/),
+// alphabetical within each group. Root-level cross-cutting tests + the shared
+// test_framework header follow at the end. Subfolder names are lowercase to
+// match include/'s convention; namespace identifiers (e.g. HTTP_NAMESPACE)
+// remain UPPER_SNAKE_CASE per CODE_CONVENTIONS.md but folder paths do not.
+
+// auth/
+#include "auth/auth_failure_mode_test.h"
+#include "auth/auth_foundation_test.h"
+#include "auth/auth_integration_test.h"
+#include "auth/auth_introspection_integration_test.h"
+#include "auth/auth_manager_test.h"
+#include "auth/auth_multi_issuer_test.h"
+#include "auth/auth_observability_test.h"
+#include "auth/auth_race_test.h"
+#include "auth/auth_reload_test.h"
+#include "auth/auth_websocket_upgrade_test.h"
+#include "auth/header_rewriter_auth_test.h"
+#include "auth/introspection_cache_test.h"
+#include "auth/introspection_client_test.h"
+#include "auth/jwks_cache_test.h"
+#include "auth/jwt_verifier_test.h"
+#include "auth/oidc_discovery_test.h"
+
+// circuit_breaker/
 #include "circuit_breaker/circuit_breaker_components_test.h"
 #include "circuit_breaker/circuit_breaker_integration_test.h"
-#include "circuit_breaker/circuit_breaker_retry_budget_test.h"
-#include "circuit_breaker/circuit_breaker_wait_queue_drain_test.h"
 #include "circuit_breaker/circuit_breaker_observability_test.h"
 #include "circuit_breaker/circuit_breaker_reload_test.h"
-#include "auth/auth_foundation_test.h"
-#include "auth/jwt_verifier_test.h"
-#include "auth/jwks_cache_test.h"
-#include "auth/oidc_discovery_test.h"
-#include "auth/header_rewriter_auth_test.h"
-#include "auth/auth_manager_test.h"
-#include "auth/auth_integration_test.h"
-#include "auth/auth_failure_mode_test.h"
-#include "auth/auth_reload_test.h"
-#include "auth/auth_multi_issuer_test.h"
-#include "auth/auth_websocket_upgrade_test.h"
-#include "auth/auth_race_test.h"
+#include "circuit_breaker/circuit_breaker_retry_budget_test.h"
+#include "circuit_breaker/circuit_breaker_test.h"
+#include "circuit_breaker/circuit_breaker_wait_queue_drain_test.h"
+
+// cli/
+#include "cli/cli_test.h"
+
+// config/
+#include "config/config_test.h"
+
+// grpc/
+#include "grpc/grpc_obs_test.h"
+#include "grpc/grpc_proxy_test.h"
+#include "grpc/grpc_test.h"
+#include "grpc/grpc_web_edge_test.h"
+#include "grpc/grpc_web_test.h"
+
+// http/ (http_internal_test.h included above in the internal-tests group)
+#include "http/http_test.h"
+#include "http/route_test.h"
+#include "http/router_async_middleware_test.h"
+#include "http/streaming_request_test.h"
+#include "http/timeout_test.h"
+
+// http2/ (http2_internal_test.h included above in the internal-tests group)
+#include "http2/h2_trailer_test.h"
+#include "http2/http2_test.h"
+
+// net/
 #include "net/dns_resolver_test.h"
 #include "net/dual_stack_test.h"
-#include "upstream/h2_upstream_test.h"
-#include "http/router_async_middleware_test.h"
-#include "auth/introspection_cache_test.h"
-#include "sharded_lru_cache_test.h"
-#include "auth/introspection_client_test.h"
-#include "auth/auth_introspection_integration_test.h"
-#include "auth/auth_observability_test.h"
-#include "observability/observability_foundation_test.h"
-#include "observability/observability_tracer_test.h"
-#include "observability/observability_metrics_test.h"
-#include "observability/observability_manager_test.h"
-#include "observability/observability_propagator_test.h"
-#include "observability/observability_jaeger_propagator_test.h"
-#include "observability/observability_export_pipeline_test.h"
-#include "observability/observability_prometheus_test.h"
-#include "observability/observability_config_test.h"
-#include "observability/observability_shutdown_test.h"
-#include "observability/observability_link_kill_test.h"
-#include "observability/observability_issue_inject_test.h"
-#include "observability/observability_stress_test.h"
-#include "observability/observability_e2e_test.h"
-#include "observability/observability_self_handler_test.h"
-#include "observability/observability_proxy_client_test.h"
+
+// observability/
 #include "observability/observability_auth_trace_test.h"
 #include "observability/observability_catalog_test.h"
-#include "observability/observability_middleware_metrics_test.h"
-#include "observability/observability_kill_marshal_test.h"
-#include "observability/observability_ws_messages_test.h"
-#include "observability/observability_self_metrics_test.h"
+#include "observability/observability_config_test.h"
 #include "observability/observability_connection_metrics_test.h"
+#include "observability/observability_e2e_test.h"
+#include "observability/observability_export_pipeline_test.h"
+#include "observability/observability_foundation_test.h"
+#include "observability/observability_issue_inject_test.h"
+#include "observability/observability_jaeger_propagator_test.h"
+#include "observability/observability_kill_marshal_test.h"
+// observability_link_kill_test.h included above in the internal-tests group
+#include "observability/observability_manager_test.h"
+#include "observability/observability_metrics_test.h"
+#include "observability/observability_middleware_metrics_test.h"
 #include "observability/observability_pool_gauges_test.h"
-#include "http/streaming_request_test.h"
-#include "http2/h2_trailer_test.h"
-#include "grpc/grpc_test.h"
-#include "grpc/grpc_proxy_test.h"
-#include "grpc/grpc_obs_test.h"
-#include "grpc/grpc_web_test.h"
-#include "grpc/grpc_web_edge_test.h"
+#include "observability/observability_prometheus_test.h"
+#include "observability/observability_propagator_test.h"
+#include "observability/observability_proxy_client_test.h"
+#include "observability/observability_self_handler_test.h"
+#include "observability/observability_self_metrics_test.h"
+#include "observability/observability_shutdown_test.h"
+#include "observability/observability_stress_test.h"
+#include "observability/observability_tracer_test.h"
+#include "observability/observability_ws_messages_test.h"
+
+// rate_limit/
+#include "rate_limit/rate_limit_test.h"
+
+// tls/
+#include "tls/tls_test.h"
+
+// upstream/ (proxy_transaction_internal_test.h included above in the internal-tests group)
+#include "upstream/h2_upstream_test.h"
+#include "upstream/proxy_test.h"
+#include "upstream/upstream_pool_test.h"
+
+// ws/
+#include "ws/websocket_test.h"
+
+// test/ (root — cross-cutting infrastructure + shared framework)
+#include "basic_test.h"
+#include "kqueue_test.h"
+#include "race_condition_test.h"
+#include "sharded_lru_cache_test.h"
+#include "stress_test.h"
 #include "test_framework.h"
+
 #include <algorithm>
 #include <sys/resource.h>
 
