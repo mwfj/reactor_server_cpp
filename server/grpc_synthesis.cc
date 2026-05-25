@@ -5,6 +5,7 @@
 #include "grpc/grpc_web_bridge.h"
 #include "http/http_status.h"
 #include "log/logger.h"
+#include "log/log_utils.h"
 #include "observability/observability_snapshot.h"
 #include <charconv>
 
@@ -124,10 +125,11 @@ bool MaybeSynthesizeGrpcRejectFromHttpStatus(const HttpRequest& req,
         case HttpStatus::INTERNAL_SERVER_ERROR: kind = MiddlewareRejectKind::InternalError;      break;
         case HttpStatus::BAD_GATEWAY:           kind = MiddlewareRejectKind::BadGateway;         break;
         case HttpStatus::SERVICE_UNAVAILABLE:   kind = MiddlewareRejectKind::ServiceUnavailable; break;
+        case HttpStatus::REQUEST_TIMEOUT:       kind = MiddlewareRejectKind::DeadlineExceeded;   break;
         case HttpStatus::GATEWAY_TIMEOUT:       kind = MiddlewareRejectKind::GatewayTimeout;     break;
         default:
             // 2xx (success), 1xx (interim), 3xx (rare for gRPC),
-            // unrecognized 4xx/5xx (e.g. 408, 412) — pass through.
+            // unrecognized 4xx/5xx (e.g. 412) — pass through.
             return false;
     }
     return SynthesizeMiddlewareReject(req, resp, kind);
@@ -279,7 +281,7 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
         logging::Get()->debug(
             "gRPC classifier: inbound request missing `te: trailers` path={} "
             "(non-fatal — outbound emits `te: trailers` unconditionally)",
-            req.path);
+            logging::SanitizePath(req.path));
     }
 
     // Warn-only on non-streaming request_mode for gRPC routes.
@@ -287,7 +289,7 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
         logging::Get()->debug(
             "gRPC classifier: route request_mode is not Streaming for gRPC "
             "request path={} — gRPC works best with streaming-mode routes",
-            req.path);
+            logging::SanitizePath(req.path));
     }
 }
 

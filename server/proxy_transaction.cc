@@ -2956,8 +2956,28 @@ void ProxyTransaction::OnResponseComplete() {
     EnsureGrpcResponseTrailers();
 
     if (relay_mode_ == RelayMode::STREAMING && response_committed_) {
-        // Streaming path: breaker/span already committed at headers; just
-        // close the stream with the trailer frame.
+        // Streaming path: trailer frame goes out as in-stream bytes; breaker +
+        // span finalize per-branch mirror the buffered path below.
+        // 5xx was already reported at OnHeaders via BREAKER_OUTCOME_RESPONSE_5XX_SENTINEL.
+        // 4xx is neutral; 2xx/3xx is success, unless the client disconnected.
+        auto report_streaming_breaker_and_span =
+            [&](bool client_disconnected) {
+                if (response_head_.status_code >=
+                        HttpStatus::INTERNAL_SERVER_ERROR &&
+                    response_head_.status_code < 600) {
+                    // already reported at OnHeaders
+                } else if (response_head_.status_code >=
+                               HttpStatus::BAD_REQUEST ||
+                           client_disconnected) {
+                    ReleaseBreakerAdmissionNeutral();
+                } else {
+                    ReportBreakerOutcome(RESULT_SUCCESS);
+                }
+                FinalizeAttemptSpan(
+                    client_disconnected ? 0 : response_head_.status_code,
+                    client_disconnected ? "client_disconnect" : "");
+            };
+
         if (is_grpc_web_ && grpc_web_bridge_) {
             // gRPC-Web streaming terminal: emit the trailer-frame as
             // in-stream DATA (with text-mode residue flush) BEFORE the
@@ -2980,6 +3000,7 @@ void ProxyTransaction::OnResponseComplete() {
                 const auto send_rv = stream_sender_.SendData(
                     trailer_bytes.data(), trailer_bytes.size());
                 if (send_rv == SR::SendResult::CLOSED) {
+                    report_streaming_breaker_and_span(/*client_disconnected=*/true);
                     stream_sender_.Abort(SR::AbortReason::CLIENT_DISCONNECT);
                     complete_cb_invoked_.store(true, std::memory_order_release);
                     complete_cb_ = nullptr;
@@ -2989,10 +3010,13 @@ void ProxyTransaction::OnResponseComplete() {
             }
             response_trailers_.clear();
         }
-        auto result = stream_sender_.End(response_trailers_);
-        if (result == HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::SendResult::CLOSED) {
-            stream_sender_.Abort(
-                HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender::AbortReason::CLIENT_DISCONNECT);
+        using SR = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender;
+        const auto end_result = stream_sender_.End(response_trailers_);
+        const bool client_disc =
+            (end_result == SR::SendResult::CLOSED);
+        report_streaming_breaker_and_span(client_disc);
+        if (client_disc) {
+            stream_sender_.Abort(SR::AbortReason::CLIENT_DISCONNECT);
         }
         complete_cb_invoked_.store(true, std::memory_order_release);
         complete_cb_ = nullptr;

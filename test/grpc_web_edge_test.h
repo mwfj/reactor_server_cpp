@@ -332,7 +332,8 @@ inline void TestGWE10_InboundStreamAbortedAfterPush() {
     inner->Push("data");
     inner->Abort("inner_transport_error");
 
-    char buf[64] = {};
+    static constexpr size_t kReadChunkBytes = 64;
+    char buf[kReadChunkBytes] = {};
     size_t bytes_read = 0;
     // Drain whatever was pushed before the abort.
     http::BodyStreamResult last_rc = http::BodyStreamResult::WOULD_BLOCK;
@@ -1026,7 +1027,8 @@ inline void TestGWE21_InboundStreamDestructReleasesInner() {
             inner.reset();  // release again
         }
 
-        char buf[16] = {};
+        static constexpr size_t kEosReadBytes = 16;
+        char buf[kEosReadBytes] = {};
         size_t n = 0;
         wrapper.Read(buf, sizeof(buf), &n);  // consume EOS
         // wrapper destructs at end of this block.

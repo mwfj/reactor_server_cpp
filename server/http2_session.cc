@@ -329,7 +329,7 @@ static int OnHeaderCallback(
 }
 
 static int OnDataChunkRecvCallback(
-    nghttp2_session* session, uint8_t /*flags*/,
+    nghttp2_session* session, uint8_t flags,
     int32_t stream_id, const uint8_t* data, size_t len, void* user_data) {
 
     auto* self = static_cast<Http2Session*>(user_data);
@@ -427,6 +427,12 @@ static int OnDataChunkRecvCallback(
                 GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(r, cap_err);
                 if (self->SubmitResponse(stream_id, cap_err) == 0) {
                     stream->MarkRejected();
+                    // If the client has not yet sent END_STREAM, the request
+                    // side is still open. Defer the RST so the response
+                    // reaches the wire before the stream slot is released.
+                    if (!(flags & NGHTTP2_FLAG_END_STREAM)) {
+                        stream->MarkRstPendingAfterResponse();
+                    }
                     self->FinalizeAbortedStreamFlowControl(stream_id);
                     return 0;
                 }
@@ -677,6 +683,11 @@ static int OnFrameRecvCallback(
                         GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, cap_err);
                         if (self->SubmitResponse(frame->hd.stream_id, cap_err) == 0) {
                             stream->MarkRejected();
+                            // Defer RST if request side is still open so the
+                            // response reaches the wire before the slot closes.
+                            if (!(frame->hd.flags & NGHTTP2_FLAG_END_STREAM)) {
+                                stream->MarkRstPendingAfterResponse();
+                            }
                             break;
                         }
                         // SubmitResponse failed — fall through to RST.
