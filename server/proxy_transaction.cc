@@ -2717,6 +2717,15 @@ bool ProxyTransaction::OnBodyChunk(const char* data, size_t len) {
             // DeliverTerminalError keeps the breaker accounting symmetric.
             if (is_grpc_web_) {
                 ReleaseBreakerAdmissionNeutral();
+                // Mirror the buffered-terminal cap-overrun path: stamp
+                // attempt_grpc_status_ + snapshot BEFORE OnError fires so the
+                // per-attempt CLIENT span's grpc-status label is populated
+                // rather than emitting __missing__ for this failure mode.
+                constexpr int grpc_status = GRPC_NAMESPACE::GrpcStatus::INTERNAL;
+                attempt_grpc_status_ = grpc_status;
+                if (obs_snapshot_) {
+                    obs_snapshot_->set_grpc_response_status(grpc_status);
+                }
             }
             OnError(RESULT_RESPONSE_TOO_LARGE,
                     is_grpc_web_

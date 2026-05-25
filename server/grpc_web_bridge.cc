@@ -196,11 +196,6 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
     std::string suffix;
     if (!IsGrpcWebMediaType(ct, &is_text, &suffix)) return;
 
-    req.is_grpc_web_ = true;
-    req.is_grpc_web_text_ = is_text;
-    req.grpc_web_suffix_ = std::move(suffix);
-    req.is_grpc_ = true;
-
     // Parse `:path` into service / method. Format mirrors PROTOCOL-WEB
     // (which inherits from PROTOCOL-HTTP2): /Service/Method.
     // A path that lacks a second slash (e.g. "/" or "/Service") is malformed
@@ -210,6 +205,11 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
     // header lines under permissive settings; a crafted path could inject
     // extra headers into a forwarded H1 upstream request via grpc_service_ /
     // grpc_method_ fields used in log formatting or upstream header writes.
+    //
+    // NOTE: is_grpc_web_ / is_grpc_ / grpc_web_suffix_ are set AFTER all
+    // validation passes (below) so that a rejected request leaves the flags
+    // in their zero-initialized state. Only grpc_reject_kind_ and
+    // grpc_service_ / grpc_method_ are written during validation.
     static const auto IsValidGrpcPathToken = [](const std::string& s) {
         for (unsigned char c : s) {
             if (c == '\r' || c == '\n' || c == '\0') return false;
@@ -258,6 +258,13 @@ void MaybeClassifyGrpcWebOnH1(HttpRequest& req,
                 break;
         }
     }
+
+    // All validation passed: stamp the classification flags. Suffix is consumed
+    // here (it was captured from IsGrpcWebMediaType earlier).
+    req.is_grpc_web_ = true;
+    req.is_grpc_web_text_ = is_text;
+    req.grpc_web_suffix_ = std::move(suffix);
+    req.is_grpc_ = true;
 
     logging::Get()->debug(
         "gRPC-Web classifier (H1): admitted path={} text_mode={} suffix={}",

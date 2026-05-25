@@ -208,6 +208,12 @@ void GrpcWebInboundBodyStream::WaitForData(DataAvailableCallback callback) {
     inner_->WaitForData(std::move(callback));
 }
 
+// Returns the wrapper's queued post-decode estimate for backpressure
+// decisions. The terminal / abort state (e.g. truncated base64 residue at
+// inner EOS) surfaces via SnapshotForSubmit() and Read(); this getter does
+// NOT flip to zero on abort. Consumers that need terminal-state detection
+// MUST consult SnapshotForSubmit() or Read() before treating a non-zero
+// BytesQueued() result as forward progress.
 size_t GrpcWebInboundBodyStream::BytesQueued() const {
     if (mode_ == Mode::Binary) return inner_->BytesQueued();
     // Best-effort post-decode estimate for backpressure decisions.

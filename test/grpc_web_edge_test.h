@@ -730,20 +730,43 @@ inline void TestGWE15_ConcurrentBinaryRequestsNoCorruption() {
     }
 }
 
-// GWE16: Server stops while a gRPC-Web handler is in flight.
-// Verifies clean teardown — no hang, no crash, no sanitizer report.
+// GWE16: Server stops while a gRPC-Web handler is in flight (truly async).
+//
+// The key invariant: HttpServer::Stop() must complete within its drain
+// timeout even when an async handler has captured `complete` and has not
+// yet called it. The handler lambda must return immediately (dispatcher
+// is not blocked) — a background thread holds `complete` and calls it
+// AFTER Stop() returns. This exercises the teardown-vs-in-flight race
+// without blocking the dispatcher thread.
+//
+// Regression contract: Stop() returns within 15 s (drain budget 2 s +
+// multi-phase overhead). After Stop() returns, the background thread
+// calls `complete` harmlessly — no crash, no sanitizer report.
 inline void TestGWE16_ServerStopWithInFlightRequest() {
     std::cout << "\n[TEST] GWE16: Server stop with in-flight gRPC-Web request..."
               << std::endl;
     try {
-        HttpServer server(MakeGwEdgeTestConfig());
+        // Short drain timeout: Stop() returns quickly once the H2 drain
+        // phase force-closes the stalled connection.
+        ServerConfig cfg = MakeGwEdgeTestConfig();
+        cfg.shutdown_drain_timeout_sec = 2;
+        HttpServer server(cfg);
 
+        // Shared control between the async handler background thread and the
+        // test driver. The background thread holds `complete`; the test driver
+        // signals it to call (or drop) complete after Stop() returns.
         std::atomic<bool> handler_started{false};
         std::atomic<bool> allow_complete{false};
 
         http::RouteOptions opts;
-        opts.protocol        = http::RouteProtocol::Grpc;
+        opts.protocol         = http::RouteProtocol::Grpc;
         opts.grpc_web_enabled = true;
+
+        // Detached background threads created by the handler that outlive the
+        // server are joined here so the test does not exit with live threads.
+        std::vector<std::thread> bg_threads;
+        std::mutex bg_threads_mtx;
+
         server.RouteAsync(
             "POST", "/svc.Race/Slow",
             [&](const HttpRequest&,
@@ -751,19 +774,30 @@ inline void TestGWE16_ServerStopWithInFlightRequest() {
                HttpRouter::ResourcePusher,
                HttpRouter::StreamingResponseSender,
                HttpRouter::AsyncCompletionCallback complete) {
+                // Return immediately from the dispatcher thread — the
+                // background thread holds `complete` and delays the reply.
                 handler_started.store(true, std::memory_order_release);
-                while (!allow_complete.load(std::memory_order_acquire)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                }
-                complete(GRPC_NAMESPACE::MakeTrailersOnlyResponse(
-                    GRPC_NAMESPACE::GrpcStatus::OK, "late-ok"));
+                auto complete_ptr =
+                    std::make_shared<HttpRouter::AsyncCompletionCallback>(
+                        std::move(complete));
+                std::lock_guard<std::mutex> lck(bg_threads_mtx);
+                bg_threads.emplace_back([&allow_complete, complete_ptr]() {
+                    while (!allow_complete.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                    // Server may already be stopped — complete() is a no-op
+                    // after teardown (connection already closed).
+                    (*complete_ptr)(GRPC_NAMESPACE::MakeTrailersOnlyResponse(
+                        GRPC_NAMESPACE::GrpcStatus::OK, "late-ok"));
+                });
             },
             opts);
 
         TestServerRunner<HttpServer> runner(server);
         const int port = runner.GetPort();
 
-        std::atomic<bool> client_done{false};
+        // Send a request; the handler will return immediately to the
+        // dispatcher while the background thread holds `complete`.
         std::thread client_thread([&]() {
             TrailerAwareHttp2Client client;
             if (client.Connect("127.0.0.1", port)) {
@@ -772,28 +806,57 @@ inline void TestGWE16_ServerStopWithInFlightRequest() {
                     {{"content-type", "application/grpc-web"}});
                 client.Disconnect();
             }
-            client_done.store(true, std::memory_order_release);
         });
 
-        // Wait for the handler to start (max 3 s).
+        // Wait for the handler to fire (max 3 s).
         auto t0 = std::chrono::steady_clock::now();
         while (!handler_started.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            if (std::chrono::steady_clock::now() - t0 >
-                std::chrono::seconds(3))
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(3))
                 break;
         }
 
-        // Signal the handler to complete then let the runner's RAII stop the server.
+        // Stop the server WHILE the background thread still holds `complete`.
+        // Stop() must return within its drain budget — the H2 drain phase
+        // will force-close the stalled session after the 2 s timeout.
+        std::atomic<bool> stop_done{false};
+        std::thread stop_thread([&]() {
+            server.Stop();
+            stop_done.store(true, std::memory_order_release);
+        });
+
+        // Poll for up to 15 s — 2 s drain × ~3 sequential phases + margin.
+        auto t1 = std::chrono::steady_clock::now();
+        bool stop_returned_in_time = false;
+        while (std::chrono::steady_clock::now() - t1 < std::chrono::seconds(15)) {
+            if (stop_done.load(std::memory_order_acquire)) {
+                stop_returned_in_time = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        // Unblock everything for clean join.
         allow_complete.store(true, std::memory_order_release);
+        stop_thread.join();
         client_thread.join();
+        {
+            std::lock_guard<std::mutex> lck(bg_threads_mtx);
+            for (auto& t : bg_threads) {
+                if (t.joinable()) t.join();
+            }
+        }
 
         TestFramework::RecordTest(
-            "GWE16: Server stop with in-flight gRPC-Web: clean teardown",
-            true, "", TestFramework::TestCategory::RACE_CONDITION);
+            "GWE16: Server stop with in-flight gRPC-Web: drain completes within deadline",
+            stop_returned_in_time,
+            stop_returned_in_time
+                ? ""
+                : "Stop() did not return within 15 s — drain may be blocked",
+            TestFramework::TestCategory::RACE_CONDITION);
     } catch (const std::exception& e) {
         TestFramework::RecordTest(
-            "GWE16: Server stop with in-flight gRPC-Web: clean teardown",
+            "GWE16: Server stop with in-flight gRPC-Web: drain completes within deadline",
             false, e.what(), TestFramework::TestCategory::RACE_CONDITION);
     }
 }

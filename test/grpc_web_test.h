@@ -518,7 +518,7 @@ inline void TestMaybeClassifyGrpcWebOnH1_EmptyServiceRejected() {
     GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
     TestFramework::RecordTest(
         "H1 hook: path '//Method' (empty service) sets grpc_reject_kind_",
-        req.is_grpc_ && req.grpc_reject_kind_.has_value() &&
+        !req.is_grpc_web_ && req.grpc_reject_kind_.has_value() &&
         *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument,
         "grpc_service='" + req.grpc_service_ + "'");
 }
@@ -536,7 +536,7 @@ inline void TestMaybeClassifyGrpcWebOnH1_EmptyMethodRejected() {
     GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
     TestFramework::RecordTest(
         "H1 hook: path '/Service/' (empty method) sets grpc_reject_kind_",
-        req.is_grpc_ && req.grpc_reject_kind_.has_value() &&
+        !req.is_grpc_web_ && req.grpc_reject_kind_.has_value() &&
         *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument,
         "grpc_method='" + req.grpc_method_ + "'");
 }
@@ -618,7 +618,7 @@ inline void TestMaybeClassifyGrpcWebOnH1_NonPostRejected() {
     GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
     TestFramework::RecordTest(
         "H1 hook: GET on grpc-web route sets InvalidArgument reject kind",
-        req.is_grpc_web_ && req.grpc_reject_kind_.has_value() &&
+        !req.is_grpc_web_ && req.grpc_reject_kind_.has_value() &&
         *req.grpc_reject_kind_ == GRPC_NAMESPACE::MiddlewareRejectKind::InvalidArgument,
         "");
 }

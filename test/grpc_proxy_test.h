@@ -3277,6 +3277,160 @@ inline void TestGW22_H2ExpectRejectionEmitsGrpcWebTrailerFrameAndCleansUp() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// GW23: gRPC-Web bridge decode failures are breaker-neutral.
+//
+// Contract (from pitfalls/GRPC.md): bridge-driven failures (decode
+// corruption, cap overrun, MaybeRetry denial) MUST call
+// ReleaseBreakerAdmissionNeutral() before OnError / LocalAbortAndDeliver so
+// the circuit breaker never counts them as upstream health failures.
+//
+// Setup: H1 gRPC-Web-text gateway with a circuit breaker set to trip on
+// consecutive_failure_threshold=3. Send 5 requests with invalid base64
+// bodies — each fires RESULT_PARSE_ERROR via LocalAbortAndDeliver (neutral).
+// Then send a valid request and verify the upstream still gets it (breaker
+// stayed CLOSED). A tripped breaker would return a Trailers-Only UNAVAILABLE
+// grpc-status:14 with no upstream contact, so a successful proxy response
+// proves neutrality.
+// ---------------------------------------------------------------------------
+inline void TestGW23_BreakerNeutralOnBridgeDecodeFailure() {
+    std::cout << "\n[TEST] GW23: gRPC-Web decode failure is breaker-neutral..."
+              << std::endl;
+    try {
+        // Backend: simple echo that always succeeds.
+        ServerConfig backend_cfg;
+        backend_cfg.bind_host      = "127.0.0.1";
+        backend_cfg.bind_port      = 0;
+        backend_cfg.worker_threads = 2;
+        backend_cfg.http2.enabled  = false;
+        HttpServer backend(backend_cfg);
+        backend.Post("/svc.Neutral/Test",
+                     [](const HttpRequest&, HttpResponse& resp) {
+                         resp.Status(200)
+                             .Header("content-type", "application/grpc")
+                             .Header("Trailer", "grpc-status,grpc-message");
+                     });
+        TestServerRunner<HttpServer> backend_runner(backend);
+
+        // Gateway: circuit breaker with a LOW threshold so that 5 counted
+        // failures would trip it. The test asserts it stays CLOSED.
+        UpstreamConfig uc =
+            MakeGrpcProxyUpstreamConfig("127.0.0.1", backend_runner.GetPort(),
+                                        "/svc.Neutral/Test");
+        uc.proxy.grpc_web.enabled = true;
+        // Trip threshold = 3. If decode failures were NOT neutral, 3 bad
+        // requests would open the breaker and the 4th would get UNAVAILABLE.
+        uc.circuit_breaker.enabled                       = true;
+        uc.circuit_breaker.consecutive_failure_threshold = 3;
+        uc.circuit_breaker.failure_rate_threshold        = 100;
+        uc.circuit_breaker.minimum_volume                = 1;
+        uc.circuit_breaker.window_seconds                = 60;
+        uc.circuit_breaker.permitted_half_open_calls     = 1;
+        uc.circuit_breaker.base_open_duration_ms         = 60000;
+        uc.circuit_breaker.max_open_duration_ms          = 60000;
+        uc.circuit_breaker.retry_budget_percent          = 100;
+        uc.circuit_breaker.retry_budget_min_concurrency  = 1;
+
+        ServerConfig gw_cfg;
+        gw_cfg.bind_host      = "127.0.0.1";
+        gw_cfg.bind_port      = 0;
+        gw_cfg.worker_threads = 2;
+        gw_cfg.http2.enabled  = false;
+        gw_cfg.upstreams.push_back(std::move(uc));
+        HttpServer gateway(gw_cfg);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+        const int gw_port = gw_runner.GetPort();
+
+        // "!!!!" contains invalid base64 characters — decode fails with
+        // RESULT_PARSE_ERROR via LocalAbortAndDeliver (breaker-neutral).
+        const std::string bad_b64 = "!!!!";
+        bool pass = true;
+        std::string err;
+
+        // Send 5 decode-failure requests. If ANY trip the breaker, request 4+
+        // will short-circuit without reaching the upstream. We assert they all
+        // produce INTERNAL (grpc-status:13), not UNAVAILABLE (grpc-status:14).
+        for (int i = 0; i < 5; ++i) {
+            const std::string request =
+                "POST /svc.Neutral/Test HTTP/1.1\r\n"
+                "Host: localhost\r\n"
+                "Content-Type: application/grpc-web-text\r\n"
+                "Content-Length: " + std::to_string(bad_b64.size()) + "\r\n"
+                "Connection: close\r\n"
+                "\r\n" + bad_b64;
+
+            const std::string raw =
+                TestHttpClient::SendHttpRequest(gw_port, request, 5000);
+            if (raw.empty()) {
+                pass = false;
+                err += "bad-b64 req#" + std::to_string(i) +
+                       ": empty response; ";
+                continue;
+            }
+            // Decode the base64-wrapped body to check the trailer frame.
+            const std::string encoded_body = TestHttpClient::ExtractBody(raw);
+            std::string body;
+            if (!UTIL_NAMESPACE::DecodeStandard(encoded_body, &body)) {
+                // Treat non-base64 response as failure.
+                body = encoded_body;
+            }
+            // Neutral path → INTERNAL (13). Non-neutral (tripped breaker) → UNAVAILABLE (14).
+            const bool got_unavailable =
+                (body.find("grpc-status: 14") != std::string::npos ||
+                 body.find("grpc-status:14") != std::string::npos);
+            if (got_unavailable) {
+                pass = false;
+                err += "req#" + std::to_string(i) +
+                       ": got UNAVAILABLE(14) — breaker tripped (not neutral); ";
+            }
+        }
+
+        // Valid request: send a properly encoded binary gRPC frame (5-byte no-op).
+        const std::string binary_frame = std::string("\x00\x00\x00\x00\x00", 5);
+        const std::string valid_b64    = UTIL_NAMESPACE::EncodeNoNewline(binary_frame);
+        const std::string valid_req =
+            "POST /svc.Neutral/Test HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/grpc-web-text\r\n"
+            "Content-Length: " + std::to_string(valid_b64.size()) + "\r\n"
+            "Connection: close\r\n"
+            "\r\n" + valid_b64;
+
+        const std::string valid_raw =
+            TestHttpClient::SendHttpRequest(gw_port, valid_req, 5000);
+        if (valid_raw.empty()) {
+            pass = false;
+            err += "valid req: empty response (circuit open or timeout); ";
+        } else {
+            // If the breaker tripped, PrepareAttemptAdmission returns RESULT_CIRCUIT_OPEN
+            // which maps to grpc-status:14 UNAVAILABLE. A proxied response from the
+            // backend arrives as HTTP 200 with content-type: application/grpc.
+            const bool got_unavailable =
+                (valid_raw.find("grpc-status: 14") != std::string::npos ||
+                 valid_raw.find("grpc-status:14") != std::string::npos);
+            if (got_unavailable) {
+                pass = false;
+                err += "valid req: got UNAVAILABLE(14) — breaker tripped after decode failures; ";
+            }
+            // Also check the HTTP status is 200 for the valid proxy response.
+            if (!TestHttpClient::HasStatus(valid_raw, 200)) {
+                auto lf = valid_raw.find('\n');
+                err += "valid req: expected HTTP 200, got: '" +
+                       (lf != std::string::npos ? valid_raw.substr(0, lf) : valid_raw) + "'; ";
+                pass = false;
+            }
+        }
+
+        TestFramework::RecordTest(
+            "GW23: gRPC-Web decode failures are breaker-neutral (CLOSED after 5 failures)",
+            pass, err, TestFramework::TestCategory::OTHER);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW23: gRPC-Web decode failures are breaker-neutral (CLOSED after 5 failures)",
+            false, e.what(), TestFramework::TestCategory::OTHER);
+    }
+}
+
 inline void RunAllTests() {
     std::cout << "\n========== gRPC proxy wire-level suite ==========\n";
     TestG1_BufferedGrpcResponseEmitsTrailerFrame();
@@ -3306,6 +3460,7 @@ inline void RunAllTests() {
     TestGW20_H2ContentLengthOverflowEmitsResourceExhaustedTrailerFrame();
     TestGW21_H2StreamingTextTruncatedBase64EmitsInternalTrailerFrame();
     TestGW22_H2ExpectRejectionEmitsGrpcWebTrailerFrameAndCleansUp();
+    TestGW23_BreakerNeutralOnBridgeDecodeFailure();
     TestG5_ProxyForwardsUpstreamGrpcTrailers();
     TestG6_GrpcDeadlineExpiryFiresDeadlineExceeded();
     TestG7_CircuitOpenIsTrailersOnlyUnavailable();
