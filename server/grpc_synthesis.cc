@@ -230,6 +230,16 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
     // (per PROTOCOL-HTTP2.md). A path that lacks a second slash (e.g. "/"
     // or "/Service") is malformed — reject immediately with INVALID_ARGUMENT.
     {
+        // nghttp2 enforces strict :path validation at the wire layer for the
+        // production H2 entry point, but the CR/LF/NUL token check defends
+        // any future caller that invokes ClassifyRequest outside an
+        // nghttp2-validated context — mirrors MaybeClassifyGrpcWebOnH1.
+        auto valid_token = [](const std::string& s) {
+            for (unsigned char c : s) {
+                if (c == '\r' || c == '\n' || c == '\0') return false;
+            }
+            return true;
+        };
         const std::string& p = req.path;
         if (!p.empty() && p[0] == '/') {
             const size_t slash2 = p.find('/', 1);
@@ -237,7 +247,9 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
                 req.grpc_service_ = p.substr(1, slash2 - 1);
                 req.grpc_method_ = p.substr(slash2 + 1);
                 // Both parts must be non-empty: "/Svc/" or "//Method" are invalid.
-                if (req.grpc_service_.empty() || req.grpc_method_.empty()) {
+                if (req.grpc_service_.empty() || req.grpc_method_.empty() ||
+                    !valid_token(req.grpc_service_) ||
+                    !valid_token(req.grpc_method_)) {
                     req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
                     return;
                 }

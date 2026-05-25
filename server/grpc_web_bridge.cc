@@ -11,7 +11,7 @@
 #include "observability/observability_snapshot.h"
 
 #include <cctype>
-#include <cstdint>
+// <cstdint> provided transitively via common.h
 
 namespace GRPC_NAMESPACE {
 
@@ -278,8 +278,9 @@ std::string ComputeClientFacingContentType(bool is_text,
 
 namespace {
 
-// Lowercase ASCII helper that does not allocate when the input is
-// already lowercase. Hot-path for trailer-name normalisation.
+// Lowercase ASCII helper for trailer-name normalisation. Always allocates
+// a new string sized to the input; callers on hot paths should consider
+// case-insensitive compare instead of repeated conversion.
 std::string AsciiToLower(const std::string& s) {
     std::string out;
     out.reserve(s.size());

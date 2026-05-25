@@ -3,8 +3,7 @@
 #include "base64.h"
 #include "log/logger.h"
 
-#include <algorithm>
-#include <cstring>
+// <algorithm>, <cstring> provided transitively via common.h
 
 namespace {
 
