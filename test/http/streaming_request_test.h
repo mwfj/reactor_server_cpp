@@ -111,55 +111,6 @@ static int ConnectRaw(int port) {
     return fd;
 }
 
-// Receive until the string contains needle or timeout elapses.
-static std::string RecvUntilContains(int fd, const std::string& needle, int timeout_ms) {
-    std::string out;
-    auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline &&
-           out.find(needle) == std::string::npos) {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now());
-        struct pollfd pfd{fd, POLLIN, 0};
-        int rv;
-        do { rv = poll(&pfd, 1, static_cast<int>(remaining.count())); }
-        while (rv < 0 && errno == EINTR);
-        if (rv <= 0) break;
-        char buf[4096];
-        ssize_t n = recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        out.append(buf, static_cast<size_t>(n));
-    }
-    return out;
-}
-
-// Build a minimal ServerConfig for integration tests.
-static ServerConfig MakeStreamingGwConfig(const std::string& upstream_name = "",
-                                           const std::string& upstream_host = "",
-                                           int upstream_port = 0,
-                                           const std::string& route_prefix = "") {
-    ServerConfig cfg;
-    cfg.bind_host = "127.0.0.1";
-    cfg.bind_port = 0;
-    cfg.worker_threads = 2;
-    cfg.http2.enabled  = false;  // plain HTTP/1.1 for most streaming tests
-    if (!upstream_name.empty()) {
-        UpstreamConfig u;
-        u.name = upstream_name;
-        u.host = upstream_host;
-        u.port = upstream_port;
-        u.pool.max_connections      = 4;
-        u.pool.max_idle_connections = 2;
-        u.pool.connect_timeout_ms   = 3000;
-        u.pool.idle_timeout_sec     = 30;
-        u.proxy.route_prefix        = route_prefix;
-        u.proxy.response_timeout_ms = 5000;
-        u.request_mode = http::RouteRequestMode::Streaming;
-        cfg.upstreams.push_back(u);
-    }
-    return cfg;
-}
-
 // Poll until pred() returns true or timeout elapses.
 static bool WaitFor(std::function<bool()> pred,
                     std::chrono::milliseconds timeout = std::chrono::milliseconds{3000}) {
@@ -726,13 +677,13 @@ void TestJ10_IsMethodRetryableForReplay() {
         std::string err;
 
         // RFC 7231 §4.2.2 idempotent methods → retryable.
-        for (const std::string& m : {"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"}) {
+        for (const std::string m : {"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"}) {
             if (!policy.IsMethodRetryableForReplay(m)) {
                 pass = false; err += m + " should be retryable; ";
             }
         }
         // Non-idempotent methods → not retryable.
-        for (const std::string& m : {"POST", "PATCH", "CONNECT"}) {
+        for (const std::string m : {"POST", "PATCH", "CONNECT"}) {
             if (policy.IsMethodRetryableForReplay(m)) {
                 pass = false; err += m + " should NOT be retryable; ";
             }

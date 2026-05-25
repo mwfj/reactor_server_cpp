@@ -160,7 +160,7 @@ public:
     int GetTimerInterval() const { return timer_interval_; }
 
     // Get the actual worker thread count (resolved from auto mode).
-    int GetWorkerCount() { return sock_workers_.GetThreadWorkerNum(); }
+    int GetWorkerCount() const { return sock_workers_.GetThreadWorkerNum(); }
 
     // Access the socket dispatchers (one per worker thread).
     // Used by upstream connection pooling to pin outbound connections

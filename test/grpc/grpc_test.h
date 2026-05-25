@@ -444,7 +444,7 @@ void TestClassifyRequest_GrpcWeb_Suppressed() {
 void TestClassifyRequest_PlusVariants() {
     std::cout << "\n[TEST] ClassifyRequest: application/grpc+proto / +json variants" << std::endl;
     bool all_good = true;
-    for (const std::string& ct :
+    for (const std::string ct :
          {"application/grpc+proto", "application/grpc+json", "application/grpc+xxx"}) {
         HttpRequest req;
         req.http_major = 2;

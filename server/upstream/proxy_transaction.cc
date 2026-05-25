@@ -3824,8 +3824,13 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
         poison_connection_ = true;
     }
 
-    // Retry not allowed -- map condition to appropriate error response
-    int result_code;
+    // Retry not allowed -- map condition to appropriate error response.
+    // Defensive default (matches the GRPC_UNAVAILABLE branch below) ensures
+    // any future RetryCondition enum value that forgets to assign falls back
+    // to a neutral 502, and silences -Wmaybe-uninitialized at -O1 where the
+    // compiler cannot see that RESPONSE_5XX returns before reaching the
+    // DeliverTerminalError call.
+    int result_code = RESULT_UPSTREAM_DISCONNECT;
     switch (condition) {
         case RetryPolicy::RetryCondition::CONNECT_FAILURE:
             result_code = RESULT_CHECKOUT_FAILED;

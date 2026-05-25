@@ -36,12 +36,12 @@ void ThreadPool::LogError(const std::string& msg) {
     }
 }
 
-inline void ThreadPool::SetThreadWorkerNum(int nums, bool /*set_by_init*/){
-    thread_nums = nums;
+void ThreadPool::SetThreadWorkerNum(int nums, bool /*set_by_init*/) {
+    thread_nums.store(nums, std::memory_order_relaxed);
 }
 
-inline int ThreadPool::GetThreadWorkerNum(){
-    return thread_nums;
+int ThreadPool::GetThreadWorkerNum() const {
+    return thread_nums.load(std::memory_order_relaxed);
 }
 
 void ThreadPool::Init(int worker_nums){

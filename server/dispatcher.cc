@@ -610,7 +610,14 @@ void Dispatcher::TimerHandler(){
     // explicitly re-armed via ResetTimer().
 #if defined(__linux__)
     uint64_t expirations;
-    ::read(timer_fd_, &expirations, sizeof(expirations));
+    // Drain the timerfd to clear epoll readability. Value is unused — only
+    // the side effect (consuming the pending read) matters. EAGAIN is the
+    // expected race outcome when the fd was drained by a sibling event.
+    ssize_t n = ::read(timer_fd_, &expirations, sizeof(expirations));
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        logging::Get()->warn("timerfd drain read failed: {} (errno={})",
+                             logging::SafeStrerror(errno), errno);
+    }
     TimeStamp::ResetTimerFd(timer_fd_, end_t_);
 #elif defined(__APPLE__) || defined(__MACH__)
     ep_->ResetTimer(end_t_);
