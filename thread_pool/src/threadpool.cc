@@ -40,7 +40,7 @@ inline void ThreadPool::SetThreadWorkerNum(int nums, bool /*set_by_init*/){
     thread_nums = nums;
 }
 
-inline int ThreadPool::GetThreadWorkerNum(){
+int ThreadPool::GetThreadWorkerNum(){
     return thread_nums;
 }
 
