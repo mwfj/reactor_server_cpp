@@ -32,7 +32,6 @@ namespace UPSTREAM_CALLBACKS_NAMESPACE {
     // false.
     //
     // Args: (result_code, message, breaker_neutral).
-    using H2StreamingAbortCallback =
-        std::function<void(int, const std::string&, bool)>;
+    using H2StreamingAbortCallback = std::function<void(int, const std::string&, bool)>;
 
 } // namespace UPSTREAM_CALLBACKS_NAMESPACE

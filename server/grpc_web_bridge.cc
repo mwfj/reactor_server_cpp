@@ -409,8 +409,7 @@ bool GrpcWebBridge::DecodeBufferedTextBody(std::string& body,
     return true;
 }
 
-std::string GrpcWebBridge::TranslateOutboundData(const char* data,
-                                                  size_t len) {
+std::string GrpcWebBridge::TranslateOutboundData(const char* data, size_t len) {
     // Defensive: nullptr+len>0 is UB for std::string(data, len) and
     // EncodeNoNewline. Mirror the guard pattern in base64.cc::EncodeNoNewline.
     if (len == 0 || data == nullptr) return std::string();

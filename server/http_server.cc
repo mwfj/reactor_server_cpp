@@ -4054,12 +4054,10 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
                             // handler didn't return a Trailers-Only or
                             // when the request wasn't gRPC / gRPC-Web.
                             HttpRequest synthetic_req;
-                            synthetic_req.is_grpc_ = req_is_grpc_local;
-                            synthetic_req.is_grpc_web_ = req_is_grpc_web_local;
-                            synthetic_req.is_grpc_web_text_ =
-                                req_is_grpc_web_text_local;
-                            synthetic_req.grpc_web_suffix_ =
-                                req_grpc_web_suffix_local;
+                            synthetic_req.is_grpc_          = req_is_grpc_local;
+                            synthetic_req.is_grpc_web_      = req_is_grpc_web_local;
+                            synthetic_req.is_grpc_web_text_ = req_is_grpc_web_text_local;
+                            synthetic_req.grpc_web_suffix_  = req_grpc_web_suffix_local;
                             // Populate snapshot so gRPC wrap paths that
                             // write grpc_response_status_ fire correctly.
                             synthetic_req.obs_snapshot = obs_snap_local;
@@ -5311,12 +5309,10 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                             // handler didn't return a Trailers-Only or
                             // when the request wasn't gRPC / gRPC-Web.
                             HttpRequest synthetic_req;
-                            synthetic_req.is_grpc_ = req_is_grpc_local;
-                            synthetic_req.is_grpc_web_ = req_is_grpc_web_local;
-                            synthetic_req.is_grpc_web_text_ =
-                                req_is_grpc_web_text_local;
-                            synthetic_req.grpc_web_suffix_ =
-                                req_grpc_web_suffix_local;
+                            synthetic_req.is_grpc_          = req_is_grpc_local;
+                            synthetic_req.is_grpc_web_      = req_is_grpc_web_local;
+                            synthetic_req.is_grpc_web_text_ = req_is_grpc_web_text_local;
+                            synthetic_req.grpc_web_suffix_  = req_grpc_web_suffix_local;
                             // Populate the snapshot so that gRPC wrap paths
                             // that write grpc_response_status_ (via
                             // SynthesizeMiddlewareReject → obs_snapshot->
@@ -5325,10 +5321,8 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                             // __missing__ for every async-handler 4xx/5xx on
                             // gRPC-routed requests.
                             synthetic_req.obs_snapshot = obs_snap_local;
-                            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
-                                synthetic_req, *shared_resp);
-                            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
-                                synthetic_req, *shared_resp);
+                            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(synthetic_req, *shared_resp);
+                            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(synthetic_req, *shared_resp);
                             // Finalize AFTER submit + flush so we know
                             // the response actually reached the wire.
                             // SubmitStreamResponse returns -1 if

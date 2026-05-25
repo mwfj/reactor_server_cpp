@@ -92,8 +92,8 @@ bool GrpcWebInboundBodyStream::DecodeAlignedFromRawBuffer() {
 }
 
 http::BodyStreamResult GrpcWebInboundBodyStream::Read(char* buf,
-                                                        size_t max_len,
-                                                        size_t* bytes_read) {
+                                                      size_t max_len,
+                                                      size_t* bytes_read) {
     // WaitForData level-trigger safety: when the caller re-arms via
     // WaitForData (forwarded to inner_), the inner stream fires the
     // callback as soon as new raw bytes arrive. The caller then retries

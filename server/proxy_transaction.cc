@@ -398,9 +398,9 @@ ProxyTransaction::ProxyTransaction(
     // constructed in Start() so the consumer-side decorator can wrap
     // body_stream_ at the same point the rest of the dispatch state
     // is built.
-    is_grpc_web_ = client_request.is_grpc_web_;
+    is_grpc_web_      = client_request.is_grpc_web_;
     is_grpc_web_text_ = client_request.is_grpc_web_text_;
-    grpc_web_suffix_ = client_request.grpc_web_suffix_;
+    grpc_web_suffix_  = client_request.grpc_web_suffix_;
 
     // Capture streaming body source before the request is invalidated.
     // is_streaming_request_ governs H1/H2 send-path branching; body_stream_
@@ -1724,6 +1724,7 @@ void ProxyTransaction::PumpH1StreamingBody_() {
                 if (reason == "body_size_limit_exceeded" ||
                     reason == "content_length_overrun" ||
                     reason == "content_length_underrun") {
+
                     result_code = RESULT_REQUEST_BODY_LIMIT_EXCEEDED;
                 } else if (GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason(reason)) {
                     // Client-shape decode failure on inbound gRPC-Web
@@ -2039,9 +2040,9 @@ void ProxyTransaction::DispatchH2() {
                 client_fd_, service_name_, snap_reason);
             ++h2_send_stall_generation_;
             ++h2_response_timeout_generation_;
-            h2_path_ = false;
+            h2_path_                   = false;
             h2_response_timeout_armed_ = false;
-            h2_request_fully_sent_ = false;
+            h2_request_fully_sent_     = false;
             ReleaseBreakerAdmissionNeutral();
             const int snap_result = GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason(snap_reason)
                                     ? RESULT_PARSE_ERROR
@@ -2986,6 +2987,9 @@ void ProxyTransaction::OnResponseComplete() {
                     client_disconnected ? 0 : response_head_.status_code,
                     client_disconnected ? "client_disconnect" : "");
             };
+        
+        // If the client already disconnected, skip End and abort.
+        using SR = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender;
 
         if (is_grpc_web_ && grpc_web_bridge_) {
             // gRPC-Web streaming terminal: emit the trailer-frame as
@@ -3013,7 +3017,7 @@ void ProxyTransaction::OnResponseComplete() {
                     "trailers fd={} service={} attempt={}",
                     client_fd_, service_name_, attempt_);
                 report_streaming_breaker_and_span(/*client_disconnected=*/false);
-                using SR = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender;
+                
                 stream_sender_.Abort(SR::AbortReason::UPSTREAM_ERROR);
                 complete_cb_invoked_.store(true, std::memory_order_release);
                 complete_cb_ = nullptr;
@@ -3021,8 +3025,7 @@ void ProxyTransaction::OnResponseComplete() {
                 return;
             }
             {
-                // If the client already disconnected, skip End and abort.
-                using SR = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender;
+            
                 const auto send_rv = stream_sender_.SendData(
                     trailer_bytes.data(), trailer_bytes.size());
                 if (send_rv == SR::SendResult::CLOSED) {
@@ -3036,7 +3039,7 @@ void ProxyTransaction::OnResponseComplete() {
             }
             response_trailers_.clear();
         }
-        using SR = HTTP_CALLBACKS_NAMESPACE::StreamingResponseSender;
+
         const auto end_result = stream_sender_.End(response_trailers_);
         const bool client_disc =
             (end_result == SR::SendResult::CLOSED);
@@ -3090,8 +3093,7 @@ void ProxyTransaction::OnResponseComplete() {
             return;
         }
         if (trailer_bytes.size() > UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE ||
-            response_body_.size() >
-                UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE - trailer_bytes.size()) {
+            response_body_.size() > (UpstreamHttpCodec::MAX_RESPONSE_BODY_SIZE - trailer_bytes.size())) {
             constexpr int grpc_status = GRPC_NAMESPACE::GrpcStatus::INTERNAL;
             attempt_grpc_status_ = grpc_status;
             if (obs_snapshot_) {
@@ -5715,9 +5717,9 @@ HttpResponse ProxyTransaction::MakeGrpcTerminalResponse(int result_code) {
         // + 0x80-flagged frame) so gRPC-Web clients can parse the status.
         // A raw Trailers-Only response is only valid for native gRPC-over-H2.
         HttpRequest synthetic_req;
-        synthetic_req.is_grpc_web_ = true;
+        synthetic_req.is_grpc_web_      = true;
         synthetic_req.is_grpc_web_text_ = is_grpc_web_text_;
-        synthetic_req.grpc_web_suffix_ = grpc_web_suffix_;
+        synthetic_req.grpc_web_suffix_  = grpc_web_suffix_;
         synthetic_req.is_grpc_ = true;
         return GRPC_NAMESPACE::MakeGrpcWebErrorResponse(
             synthetic_req, grpc_status,
@@ -5832,8 +5834,8 @@ void ProxyTransaction::EmitGrpcTrailersOrAbort(int grpc_status,
             {"grpc-status",  std::to_string(grpc_status)},
             {"grpc-message", GRPC_NAMESPACE::PercentEncodeGrpcMessage(grpc_message)},
         };
-        std::string frame_bytes =
-            grpc_web_bridge_->FlushAndBuildTrailerFrame(trailers);
+        std::string frame_bytes = grpc_web_bridge_->FlushAndBuildTrailerFrame(trailers);
+
         if (frame_bytes.empty()) {
             // FlushAndBuildTrailerFrame returned empty — OpenSSL BIO failure in
             // base64 encoding. Abort instead of sending clean End with no
@@ -5846,12 +5848,12 @@ void ProxyTransaction::EmitGrpcTrailersOrAbort(int grpc_status,
             return;
         }
         // If the client already disconnected, skip End and abort.
-        const auto send_rv =
-            stream_sender_.SendData(frame_bytes.data(), frame_bytes.size());
+        const auto send_rv = stream_sender_.SendData(frame_bytes.data(), frame_bytes.size());
         if (send_rv == SendResult::CLOSED) {
             stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);
             return;
         }
+        
         const auto rv = stream_sender_.End({});
         if (rv == SendResult::CLOSED) {
             stream_sender_.Abort(AbortReason::CLIENT_DISCONNECT);

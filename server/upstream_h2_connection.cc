@@ -827,13 +827,12 @@ void UpstreamH2Connection::OnStreamClose(int32_t stream_id,
                 if (stream->streaming_abort_pending) {
                     const int code = stream->streaming_abort_code;
                     std::string msg = std::move(stream->streaming_abort_message);
-                    const bool breaker_neutral =
-                        stream->streaming_abort_breaker_neutral;
-                    auto deferred_cb = std::move(stream->streaming_abort_callback);
-                    stream->streaming_abort_pending = false;
+                    const bool breaker_neutral              = stream->streaming_abort_breaker_neutral;
+                    auto deferred_cb                        = std::move(stream->streaming_abort_callback);
+                    stream->streaming_abort_pending         = false;
                     stream->streaming_abort_breaker_neutral = false;
-                    auto* raw_sink = stream->sink;
-                    stream->sink = nullptr;
+                    auto* raw_sink                          = stream->sink;
+                    stream->sink                            = nullptr;
                     // Stage the stream for erase BEFORE dispatching the
                     // terminal error. Other error-dispatch paths in this
                     // function set pending_erase_ + push to
