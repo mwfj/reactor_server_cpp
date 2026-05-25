@@ -11,7 +11,6 @@
 #undef private
 
 #include "test_framework.h"
-#include "grpc/grpc_status.h"
 #include "http/body_stream_impl.h"
 #include "http/http_status.h"
 #include "observability/observability_manager.h"
@@ -1346,7 +1345,7 @@ inline void TestGW17_H2StreamingAbortedBodySnapshotDeliversResourceExhausted() {
     }
 }
 
-void RunAllTests() {
+inline void RunAllTests() {
     TestHeldRetryable5xxResumeCompletesBodylessResponse();
     TestHeldRetryable5xxResumeCompletesNoBodyHeadResponse();
     TestEarlyResponseHeadersExitSendPhase();

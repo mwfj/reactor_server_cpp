@@ -566,6 +566,13 @@ HttpResponse MakeGrpcWebErrorResponse(const HttpRequest& req,
     };
     resp.Body(bridge.FlushAndBuildTrailerFrame(trailers));
     resp.MarkGrpcWebRewritten();
+    // Defense-in-depth snapshot publish — mirrors SynthesizeMiddlewareReject.
+    // Callers historically had to write this themselves; doing it here
+    // guarantees rpc.response.status_code never reports __missing__ for any
+    // gRPC-Web synthesized error response, regardless of caller discipline.
+    if (req.obs_snapshot) {
+        req.obs_snapshot->set_grpc_response_status(grpc_status);
+    }
     return resp;
 }
 

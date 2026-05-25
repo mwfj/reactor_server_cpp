@@ -160,10 +160,13 @@ public:
     // Terminal-emission helper used by every gRPC-Web response path
     // (streaming OnResponseComplete fork, post-commit
     // EmitGrpcTrailersOrAbort fork, buffered BuildClientResponse fork).
-    // Flushes any text-mode outbound residue with padding (=, ==),
-    // builds the trailer-frame raw bytes, base64-encodes the trailer-
-    // frame as a separate segment for text mode, and returns the
-    // concatenation.
+    //
+    // Text mode: concatenates any pending outbound residue with the raw
+    // trailer-frame bytes and base64-encodes the WHOLE concatenation as
+    // a SINGLE segment (one trailing padding run at most). Two-segment
+    // encoding would place `=` padding mid-stream, which strict single-
+    // pass decoders (e.g. browser `atob`, `Buffer.from(_, 'base64')`)
+    // truncate at — dropping the trailer frame.
     //
     // Binary mode: returns BuildTrailerFrame(trailers, false) directly.
     std::string FlushAndBuildTrailerFrame(
