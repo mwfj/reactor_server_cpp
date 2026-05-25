@@ -19,7 +19,13 @@ private:
     // double-end link list to store the tasks awaiting processing
     std::deque<std::shared_ptr<ThreadTaskInterface>> tasks_;
 
-    int thread_nums = 0;
+    // Worker count is read concurrently from net_server dispatch hot paths
+    // (`sock_workers_.GetThreadWorkerNum()` in OnNewConnection / close / error
+    // handlers) while writes happen only from Init() under state_->mtx. The
+    // atomic prevents a data race (TSan-visible) and avoids needing a lock in
+    // the getter, which would deadlock when called from Start() while
+    // state_->mtx is held.
+    std::atomic<int> thread_nums{0};
     const int DEFAULT_THREAD_NUMS = 6;
     // Shared state: heap-allocated and ref-counted so worker threads can
     // safely access it after a task destroys the pool (self-stop path).
@@ -65,7 +71,7 @@ public:
     void Stop();
 
     void SetThreadWorkerNum(int, bool);
-    int GetThreadWorkerNum();
+    int GetThreadWorkerNum() const;
 
     // Set a custom error logger. Default: std::cerr. Set this to route
     // errors through spdlog when running in daemon mode (stderr is /dev/null).
