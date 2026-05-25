@@ -14,8 +14,8 @@
 #include "test_framework.h"
 #include "observability/observability_manager.h"
 #include "observability/observability_snapshot.h"
-#include "observability_test_helpers.h"
-#include "proxy_transaction_internal_test.h"
+#include "observability/observability_test_helpers.h"
+#include "upstream/proxy_transaction_internal_test.h"
 
 #include <atomic>
 #include <chrono>
@@ -53,7 +53,7 @@ private:
 
 // ---- ProxyTransaction implements the interface correctly ----
 
-void TestProxyTxIsLink() {
+inline void TestProxyTxIsLink() {
     try {
         HttpRequest req;
         auto tx = ProxyTransactionInternalTests::MakeInternalProxyTransaction(req);
@@ -75,7 +75,7 @@ void TestProxyTxIsLink() {
 
 // ---- Linked snapshot kill flow: KillOutstandingSnapshots fires the kill ----
 
-void TestKillFlipsLinkedTransaction() {
+inline void TestKillFlipsLinkedTransaction() {
     try {
         auto m = MakeManager();
         auto snap = std::make_shared<ObservabilitySnapshot>();
@@ -108,7 +108,7 @@ void TestKillFlipsLinkedTransaction() {
 
 // ---- Empty link slot — kill loop must not crash on weak.lock() == null ----
 
-void TestKillTolerantOfMissingLink() {
+inline void TestKillTolerantOfMissingLink() {
     try {
         auto m = MakeManager();
         auto snap = std::make_shared<ObservabilitySnapshot>();
@@ -135,7 +135,7 @@ void TestKillTolerantOfMissingLink() {
 // finalized state under link_mtx and immediately mark the link
 // killed-for-shutdown so the caller's terminal gates short-circuit.
 
-void TestAttachAfterKillFlipsLinkImmediately() {
+inline void TestAttachAfterKillFlipsLinkImmediately() {
     try {
         auto m = MakeManager();
         auto snap = std::make_shared<ObservabilitySnapshot>();
@@ -192,7 +192,7 @@ void TestAttachAfterKillFlipsLinkImmediately() {
 // false, and leave the link's kill flag untouched. The kill loop
 // (or any future finalizer) is still in charge of marking the link.
 
-void TestAttachBeforeKillIsBenign() {
+inline void TestAttachBeforeKillIsBenign() {
     try {
         auto m = MakeManager();
         auto snap = std::make_shared<ObservabilitySnapshot>();
@@ -233,7 +233,7 @@ void TestAttachBeforeKillIsBenign() {
 // reach `serialized_request_ = HttpRequestSerializer::Serialize(...)`
 // and produce a non-empty wire image — the assertion catches that.
 
-void TestStartShortCircuitsOnFinalizedSnapshot() {
+inline void TestStartShortCircuitsOnFinalizedSnapshot() {
     try {
         auto m = MakeManager();
         auto snap = std::make_shared<ObservabilitySnapshot>();
@@ -266,7 +266,7 @@ void TestStartShortCircuitsOnFinalizedSnapshot() {
 
 // ---- AttachObservabilitySnapshot stores the snapshot for the link site ----
 
-void TestAttachSnapshotStoresHandle() {
+inline void TestAttachSnapshotStoresHandle() {
     try {
         HttpRequest req;
         auto tx = ProxyTransactionInternalTests::MakeInternalProxyTransaction(req);

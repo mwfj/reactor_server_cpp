@@ -25,7 +25,7 @@
 #include <unistd.h>
 
 // Pull in the H2 test client (declared in http2_test.h).
-#include "http2_test.h"
+#include "http2/http2_test.h"
 
 namespace RouterAsyncMiddlewareTests {
 

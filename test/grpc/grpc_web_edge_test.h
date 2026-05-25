@@ -78,7 +78,7 @@
 #include "upstream/grpc_web_inbound_body_stream.h"
 #include "base64.h"
 
-#include "h2_trailer_test.h"   // TrailerAwareHttp2Client, FindTrailer
+#include "http2/h2_trailer_test.h"   // TrailerAwareHttp2Client, FindTrailer
 
 #include <atomic>
 #include <chrono>

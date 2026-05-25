@@ -8,7 +8,7 @@
 #include "test_framework.h"
 #include "observability/observability_manager.h"
 #include "observability/observability_snapshot.h"
-#include "observability_test_helpers.h"
+#include "observability/observability_test_helpers.h"
 
 #include <chrono>
 #include <memory>

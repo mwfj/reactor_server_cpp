@@ -44,7 +44,7 @@
 #include "observability/sampler.h"
 #include "observability/trace_id.h"  // RandomSource
 
-#include "h2_trailer_test.h"  // reuse TrailerAwareHttp2Client + FindTrailer
+#include "http2/h2_trailer_test.h"  // reuse TrailerAwareHttp2Client + FindTrailer
 #include "grpc/grpc_web_bridge.h"  // BuildTrailerFrame for GW1 expected-bytes
 #include "base64.h"                 // UTIL_NAMESPACE::EncodeNoNewline for GW2
 #include "http_test_client.h"       // SendHttpRequest, HasStatus, ExtractBody
