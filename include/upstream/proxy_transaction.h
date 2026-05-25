@@ -14,6 +14,7 @@
 #include "http/http_callbacks.h"
 #include "http/http_response.h"
 #include "http/body_stream.h"
+#include "grpc/grpc_web_bridge.h"  // GRPC_NAMESPACE::GrpcWebBridge for unique_ptr
 #include "observability/observability_snapshot.h"  // UpstreamTransactionLink
 #include "observability/trace_context.h"            // AttemptTraceContext / RequestTraceContext
 // <string>, <map>, <unordered_map>, <memory>, <functional>, <chrono>, <optional> provided by common.h
@@ -244,23 +245,23 @@ public:
     // <reason>) without needing a live ProxyTransaction.
     static HttpResponse MakeErrorResponse(int result_code);
 
-    // gRPC variant — Trailers-Only response for the given RESULT_* code.
-    // Pure static factory like MakeErrorResponse. Callers gate on
-    // `is_grpc_ && !response_committed_` and use MakeErrorResponse
-    // otherwise:
-    //   resp = (is_grpc_ && !response_committed_)
-    //          ? MakeGrpcErrorResponse(result_code)
-    //          : MakeErrorResponse(result_code);
+    // gRPC Trailers-Only response for the given RESULT_* code. Static factory
+    // — does NOT check is_grpc_web_. Callers that need gRPC-Web shaping
+    // (HTTP 200 + in-body trailer frame) should use MakeGrpcTerminalResponse.
     //
-    // CALLER OBLIGATION: the static factory cannot reach the per-request
-    // ObservabilitySnapshot. Every caller MUST write the mapped grpc-status
-    // to `obs_snapshot_->set_grpc_response_status(...)` BEFORE invoking
-    // this function (the observability finalize site reads that field at
-    // emit time, and a missed write surfaces as `__missing__` in
-    // `rpc.response.status_code`). The instance method DeliverTerminalError
-    // is the canonical wrapper that handles the snapshot write — prefer
-    // it over hand-calling this factory.
+    // CALLER OBLIGATION: every caller MUST write the mapped grpc-status to
+    // `obs_snapshot_->set_grpc_response_status(...)` BEFORE invoking this
+    // function (the observability finalize site reads that field at emit
+    // time; a missed write surfaces as `__missing__` in
+    // `rpc.response.status_code`). DeliverTerminalError is the canonical
+    // wrapper that handles the snapshot write — prefer it.
     static HttpResponse MakeGrpcErrorResponse(int result_code);
+
+    // gRPC or gRPC-Web error response for pre-commit terminal paths.
+    // Routes to MakeGrpcWebErrorResponse (HTTP 200 + 0x80 trailer frame)
+    // when is_grpc_web_=true, else to MakeGrpcErrorResponse (Trailers-Only).
+    // Callers gate on `is_grpc_ && !response_committed_`.
+    HttpResponse MakeGrpcTerminalResponse(int result_code);
 
 private:
     // Synthetic result-code sentinel routed through `ReportBreakerOutcome`
@@ -847,6 +848,13 @@ private:
     bool DeliverPendingRetryable5xxResponse(const char* reject_source);
     bool ResumeHeldRetryable5xxResponse(const char* reject_source);
 
+    // Ensure response_trailers_ is non-empty for gRPC-Web buffered responses
+    // whose upstream omitted trailers. When response_trailers_ is already
+    // populated (Trailers-Only copy from OnHeaders, or OnTrailers fill) this
+    // is a no-op. Must be called BEFORE FinalizeAttemptSpan so the per-attempt
+    // CLIENT span observes the synthesised grpc-status.
+    void EnsureGrpcResponseTrailers();
+
     // Build the final client-facing HttpResponse from the parsed upstream response
     HttpResponse BuildClientResponse();
     HttpResponse BuildResponseFromHead(
@@ -950,6 +958,17 @@ private:
     //   - grpc-timeout deadline arming,
     //   - LocalAbortAndDeliver synthesis paths.
     bool is_grpc_ = false;
+
+    // gRPC-Web bridge mode. Captured at construction from
+    // client_request.is_grpc_web_ / is_grpc_web_text_ / grpc_web_suffix_.
+    // The bridge is purely a wire-format shim — is_grpc_ is also true
+    // on these requests so every gRPC surface keeps applying.
+    // grpc_web_bridge_ holds the per-request residue buffer + mode for
+    // outbound translation; constructed in Start() iff is_grpc_web_.
+    bool is_grpc_web_ = false;
+    bool is_grpc_web_text_ = false;
+    std::string grpc_web_suffix_;
+    std::unique_ptr<GRPC_NAMESPACE::GrpcWebBridge> grpc_web_bridge_;
 
     // Effective per-request deadline budget in milliseconds. Computed in
     // Start() as min(client grpc-timeout, route response_timeout_ms);

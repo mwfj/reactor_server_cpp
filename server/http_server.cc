@@ -2,8 +2,8 @@
 #include "http/http_status.h"
 #include "http/push_helper.h"
 #include "config/config_loader.h"
-#include "grpc/grpc_status.h"
 #include "grpc/grpc_synthesis.h"
+#include "grpc/grpc_web_bridge.h"
 #include "net/dns_resolver.h"            // IsValidHostOrIpLiteral grammar
 #include "upstream/upstream_manager.h"
 #include "upstream/proxy_handler.h"
@@ -62,12 +62,22 @@ static uint64_t ObsWireBodySize(const HttpResponse& response,
 void HttpServer::FinalizeIfSnapshot(HttpRequest& request,
                                       HttpResponse& response,
                                       std::string error_type) {
-    // gRPC wrap MUST run BEFORE the snapshot captures the status.
-    // Idempotent (IsTrailersOnly short-circuit) so call sites that
-    // wrap manually before invoking this method observe a no-op.
-    // No-op for non-gRPC requests (the wrapper's `!req.is_grpc_`
-    // early-return).
+    // Both gRPC wraps MUST run BEFORE the snapshot captures the status
+    // so observability records the post-bridge wire shape (Trailers-Only
+    // OR in-stream trailer frame for gRPC-Web) rather than the pre-
+    // synthesis HTTP status. Idempotent — the gRPC reject wrap short-
+    // circuits on !req.is_grpc_ or already-Trailers-Only; the gRPC-Web
+    // rewrite short-circuits on !req.is_grpc_web_ or already-rewritten
+    // (IsGrpcWebRewritten).
+    //
+    // H1 vs H2 wrap-ownership asymmetry: FinalizeIfSnapshot owns BOTH
+    // wraps for H1 paths because H1 finalizes BEFORE wire submit. H2
+    // callsites run both wraps explicitly BEFORE SubmitResponse because
+    // H2 ordering requires submit-then-finalize for correctness — the
+    // defense-in-depth wraps here still cover H2 too (idempotent), but
+    // the authoritative wrap on H2 is at the callsite.
     GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(request, response);
+    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(request, response);
 
     if (!request.obs_snapshot) return;
     auto& snap = *request.obs_snapshot;
@@ -781,6 +791,15 @@ static HttpResponse MergeAsyncResponseHeaders(
     }
     for (const auto& [k, v] : final_resp.GetTrailers()) {
         merged.Trailer(k, v);
+    }
+    // Preserve the gRPC-Web bridge-rewritten marker. The async-completion
+    // closure calls MaybeSynthesizeGrpcRejectFromHttpStatus which guards on
+    // IsGrpcWebRewritten() to avoid clobbering the upstream's grpc-status that
+    // already lives in the in-body trailer frame. Without this copy the guard
+    // would miss: the merged response is a fresh HttpResponse with the flag
+    // cleared, so the synthesis would overwrite the authoritative grpc-status.
+    if (final_resp.IsGrpcWebRewritten()) {
+        merged.MarkGrpcWebRewritten();
     }
 
     std::unordered_set<std::string> final_non_repeatable;
@@ -2321,7 +2340,8 @@ void HttpServer::Proxy(const std::string& route_pattern,
                 http::RouteOptions{
                     found->request_mode,
                     GRPC_NAMESPACE::RouteProtocolFromConfigString(
-                        found->proxy.protocol)});
+                        found->proxy.protocol),
+                    found->proxy.grpc_web.enabled});
             // Mark the derived bare-prefix companion only for the
             // methods this proxy actually registers on it. A method
             // not in the proxy's method list should NOT yield — a
@@ -2739,7 +2759,8 @@ void HttpServer::RegisterProxyRoutes() {
                     http::RouteOptions{
                         upstream.request_mode,
                         GRPC_NAMESPACE::RouteProtocolFromConfigString(
-                            upstream.proxy.protocol)});
+                            upstream.proxy.protocol),
+                        upstream.proxy.grpc_web.enabled});
                 if (!derived_companion.empty() && pattern == derived_companion) {
                     router_.MarkProxyCompanion(mr.method, pattern);
                 }
@@ -3793,6 +3814,25 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
             active_requests_->fetch_add(1, std::memory_order_relaxed);
             RequestGuard guard{active_requests_};
 
+            // Classifier-reject short-circuit MUST fire here, BEFORE
+            // GetAsyncHandler / RunMiddleware. The async-proxy and
+            // middleware-reject branches below return early without ever
+            // reaching the sync-route HandleClassifierReject site; a
+            // request whose classifier wrote grpc_reject_kind_ (non-POST
+            // on a gRPC route, malformed grpc-timeout, sub-ms timeout)
+            // would otherwise contact the upstream or run middleware on
+            // structurally invalid input. FinalizeIfSnapshot owns both
+            // gRPC wraps (MaybeSynthesizeGrpcRejectFromHttpStatus
+            // + RewriteTrailersOnlyForGrpcWeb) for H1 paths
+            // — see the wrap-ownership asymmetry note above the H2
+            // submit lambda. H2 carries through Http2Session's existing
+            // HandleClassifierReject check at its own dispatch sites.
+            if (GRPC_NAMESPACE::HandleClassifierReject(request, response)) {
+                FinalizeIfSnapshot(request, response,
+                                    /*error_type=*/"grpc_classifier_reject");
+                return;
+            }
+
             // Async routes take precedence over sync routes for the same
             // path. The framework dispatches async handlers as follows:
             //   1. Run middleware (auth, CORS, rate limiting). If it
@@ -3943,6 +3983,18 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
                 // request. snap may be null when observability is disabled.
                 auto obs_snap_local = request.obs_snapshot;
                 const bool was_head_local = (request.method == "HEAD");
+                // gRPC + gRPC-Web classifier flags captured by value so
+                // the gRPC + gRPC-Web wraps fire at submit time even
+                // though the live request goes out of scope across the
+                // async boundary. The dispatcher-side wrap site needs
+                // is_grpc_web_ / is_grpc_web_text_ / grpc_web_suffix_
+                // to convert handler-returned Trailers-Only responses
+                // into the in-stream trailer-frame wire shape.
+                const bool req_is_grpc_local      = request.is_grpc_;
+                const bool req_is_grpc_web_local  = request.is_grpc_web_;
+                const bool req_is_grpc_web_text_local = request.is_grpc_web_text_;
+                const std::string req_grpc_web_suffix_local =
+                    request.grpc_web_suffix_;
                 // Allocate a cancel slot for handler-installed cleanup
                 // (e.g., ProxyHandler registers tx->Cancel() here).
                 // Fired by the async abort hook below. Populated BEFORE
@@ -3954,7 +4006,10 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
                 HttpRouter::AsyncCompletionCallback complete =
                     [weak_self, active_counter,
                      mw_headers, response_claimed, bookkeeping_done,
-                     cancelled, obs_snap_local, was_head_local](HttpResponse final_resp) {
+                     cancelled, obs_snap_local, was_head_local,
+                     req_is_grpc_local, req_is_grpc_web_local,
+                     req_is_grpc_web_text_local,
+                     req_grpc_web_suffix_local](HttpResponse final_resp) {
                         if (response_claimed->exchange(
                                 true, std::memory_order_acq_rel)) {
                             return;
@@ -3984,8 +4039,32 @@ void HttpServer::SetupHandlers(std::shared_ptr<HttpConnectionHandler> http_conn)
                         conn->RunOnDispatcher(
                             [s, shared_resp, active_counter,
                              bookkeeping_done, cancelled,
-                             obs_snap_local, was_head_local]() {
+                             obs_snap_local, was_head_local,
+                             req_is_grpc_local, req_is_grpc_web_local,
+                             req_is_grpc_web_text_local,
+                             req_grpc_web_suffix_local]() {
                             if (cancelled->load(std::memory_order_acquire)) return;
+                            // gRPC + gRPC-Web wraps. The async-handler
+                            // path doesn't carry a live HttpRequest into
+                            // the dispatcher closure; we use the per-
+                            // request gRPC flags captured at dispatch
+                            // time to drive a synthetic request the
+                            // wraps consult for is_grpc_ / is_grpc_web_.
+                            // Idempotent — short-circuits when the
+                            // handler didn't return a Trailers-Only or
+                            // when the request wasn't gRPC / gRPC-Web.
+                            HttpRequest synthetic_req;
+                            synthetic_req.is_grpc_          = req_is_grpc_local;
+                            synthetic_req.is_grpc_web_      = req_is_grpc_web_local;
+                            synthetic_req.is_grpc_web_text_ = req_is_grpc_web_text_local;
+                            synthetic_req.grpc_web_suffix_  = req_grpc_web_suffix_local;
+                            // Populate snapshot so gRPC wrap paths that
+                            // write grpc_response_status_ fire correctly.
+                            synthetic_req.obs_snapshot = obs_snap_local;
+                            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                                synthetic_req, *shared_resp);
+                            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
+                                synthetic_req, *shared_resp);
                             // Finalize the snapshot BEFORE handing the
                             // response to CompleteAsyncResponse: that
                             // call (a) move-consumes the response, so a
@@ -5151,6 +5230,18 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                 // full rationale; same pattern.
                 auto obs_snap_local = request.obs_snapshot;
                 const bool was_head_local = (request.method == "HEAD");
+                // gRPC + gRPC-Web classifier flags captured by value so
+                // the gRPC + gRPC-Web wraps fire at submit time even
+                // though the live request goes out of scope across the
+                // async boundary. The dispatcher-side wrap site needs
+                // is_grpc_web_ / is_grpc_web_text_ / grpc_web_suffix_
+                // to convert handler-returned Trailers-Only responses
+                // into the in-stream trailer-frame wire shape.
+                const bool req_is_grpc_local      = request.is_grpc_;
+                const bool req_is_grpc_web_local  = request.is_grpc_web_;
+                const bool req_is_grpc_web_text_local = request.is_grpc_web_text_;
+                const std::string req_grpc_web_suffix_local =
+                    request.grpc_web_suffix_;
                 // Handler-installed cancel slot — mirrors HTTP/1.
                 // Populated before async_handler runs; fired by the
                 // per-stream abort hook on client-side abort (stream
@@ -5161,7 +5252,10 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                 HttpRouter::AsyncCompletionCallback complete =
                     [weak_self, stream_id, active_counter,
                      mw_headers, response_claimed, bookkeeping_done,
-                     cancelled, obs_snap_local, was_head_local](HttpResponse final_resp) {
+                     cancelled, obs_snap_local, was_head_local,
+                     req_is_grpc_local, req_is_grpc_web_local,
+                     req_is_grpc_web_text_local,
+                     req_grpc_web_suffix_local](HttpResponse final_resp) {
                         if (response_claimed->exchange(
                                 true, std::memory_order_acq_rel)) {
                             return;
@@ -5191,7 +5285,10 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                         conn->RunOnDispatcher(
                             [s, stream_id, shared_resp, active_counter,
                              bookkeeping_done, cancelled,
-                             obs_snap_local, was_head_local]() {
+                             obs_snap_local, was_head_local,
+                             req_is_grpc_local, req_is_grpc_web_local,
+                             req_is_grpc_web_text_local,
+                             req_grpc_web_suffix_local]() {
                             if (cancelled->load(std::memory_order_acquire)) return;
                             // Erase the per-stream abort hook BEFORE
                             // SubmitStreamResponse: that call drives
@@ -5202,6 +5299,30 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                             // a stale abort hook AFTER our finalize and
                             // re-record bookkeeping/observability.
                             s->EraseStreamAbortHook(stream_id);
+                            // gRPC + gRPC-Web wraps. The async-handler
+                            // path doesn't carry a live HttpRequest into
+                            // the dispatcher closure; we use the per-
+                            // request gRPC flags captured at dispatch
+                            // time to drive a synthetic request the
+                            // wraps consult for is_grpc_ / is_grpc_web_.
+                            // Idempotent — short-circuits when the
+                            // handler didn't return a Trailers-Only or
+                            // when the request wasn't gRPC / gRPC-Web.
+                            HttpRequest synthetic_req;
+                            synthetic_req.is_grpc_          = req_is_grpc_local;
+                            synthetic_req.is_grpc_web_      = req_is_grpc_web_local;
+                            synthetic_req.is_grpc_web_text_ = req_is_grpc_web_text_local;
+                            synthetic_req.grpc_web_suffix_  = req_grpc_web_suffix_local;
+                            // Populate the snapshot so that gRPC wrap paths
+                            // that write grpc_response_status_ (via
+                            // SynthesizeMiddlewareReject → obs_snapshot->
+                            // set_grpc_response_status) fire correctly. Without
+                            // this, rpc.response.status_code exports as
+                            // __missing__ for every async-handler 4xx/5xx on
+                            // gRPC-routed requests.
+                            synthetic_req.obs_snapshot = obs_snap_local;
+                            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(synthetic_req, *shared_resp);
+                            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(synthetic_req, *shared_resp);
                             // Finalize AFTER submit + flush so we know
                             // the response actually reached the wire.
                             // SubmitStreamResponse returns -1 if
@@ -5555,6 +5676,14 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
                 auto submit =
                     [stream_id](Http2ConnectionHandler& h, HttpRequest& req,
                                 HttpResponse& r, std::string error_type) {
+                    // Both wraps hoisted to the TOP of the lambda so they
+                    // run before EITHER SubmitStreamResponse or
+                    // FinalizeIfSnapshot, translating handler-produced 4xx
+                    // responses on gRPC / gRPC-Web routes correctly.
+                    // Idempotent — wraps short-circuit on already-Trailers-
+                    // Only / already-grpc-web-rewritten responses.
+                    GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, r);
+                    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, r);
                     // H2 ordering: defer FinalizeIfSnapshot until AFTER
                     // submit + flush so the recorded outcome reflects
                     // whether nghttp2 actually accepted the response.
@@ -5627,8 +5756,13 @@ void HttpServer::SetupH2Handlers(std::shared_ptr<Http2ConnectionHandler> h2_conn
             // IsTrailersOnly early-return). Running the wrap here
             // ensures observability sees the synthesized Trailers-Only
             // wire shape rather than the pre-synthesis HTTP status.
+            // RewriteTrailersOnlyForGrpcWeb runs immediately after
+            // the gRPC reject wrap so the observability snapshot
+            // sees the post-bridge wire body size (the rewrite changes
+            // both the wire shape AND the body byte count).
             GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
                 request, response);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(request, response);
             // H2 sync-path observability finalize MUST defer until
             // AFTER OnRawData's post-receive flush. This callback runs
             // INSIDE Http2Session::DispatchStreamRequest, BEFORE that

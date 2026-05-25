@@ -206,6 +206,17 @@ struct ProxyRetryConfig {
     bool operator!=(const ProxyRetryConfig& o) const { return !(*this == o); }
 };
 
+// Per-route gRPC-Web bridge sub-config. Restart-only: enabling
+// changes route content-type acceptance baked at registration time. Lives
+// under proxy.grpc_web in JSON. Applies on protocol = "grpc" AND
+// protocol = "auto"; ignored (warn at load) on protocol = "rest" because
+// gRPC-Web on a REST-only route is unambiguously a config bug.
+struct GrpcWebConfig {
+    bool enabled = false;
+    bool operator==(const GrpcWebConfig& o) const { return enabled == o.enabled; }
+    bool operator!=(const GrpcWebConfig& o) const { return !(*this == o); }
+};
+
 struct ProxyConfig {
     // Response relay mode:
     //   auto   = choose at runtime from framing / content type / size
@@ -269,6 +280,9 @@ struct ProxyConfig {
     // Retry policy configuration
     ProxyRetryConfig retry;
 
+    // gRPC-Web bridge sub-config. See GrpcWebConfig above.
+    GrpcWebConfig grpc_web;
+
     // Inline auth policy for this proxy (applies_to derived from route_prefix).
     // Reload-propagated via AuthManager::Reload — EXCLUDED from operator==
     // below so that proxy.auth edits do not trip the outer "restart required"
@@ -301,7 +315,8 @@ struct ProxyConfig {
                strip_prefix == o.strip_prefix &&
                methods == o.methods &&
                header_rewrite == o.header_rewrite &&
-               retry == o.retry;
+               retry == o.retry &&
+               grpc_web == o.grpc_web;
     }
     bool operator!=(const ProxyConfig& o) const { return !(*this == o); }
 };

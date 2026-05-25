@@ -5,6 +5,8 @@
 #include "http/trailer_policy.h"
 #include "http/streaming_response_sender_utils.h"
 #include "http/body_stream_impl.h"
+#include "grpc/grpc_synthesis.h"    // GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus
+#include "grpc/grpc_web_bridge.h"  // GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1, RewriteTrailersOnlyForGrpcWeb
 #include "log/logger.h"
 #include "log/log_utils.h"
 #include "observability/observability_manager.h"  // ->FinalizeFromSnapshot mgr-method calls
@@ -638,8 +640,20 @@ HttpConnectionHandler::HttpConnectionHandler(std::shared_ptr<ConnectionHandler> 
     // directly (safe: parser_ is a member, lifetime matches).
     parser_.SetHeadersCompleteCallback([this]() {
         if (!callbacks_.resolve_route_options_callback) return;
-        const HttpRequest& req = parser_.GetRequest();
+        // Non-const so the H1 gRPC-Web classifier hook can write
+        // is_grpc_web_ / is_grpc_ classification fields back into
+        // the parser's request. The streaming-body-stream branch below
+        // does not mutate `req`; it only reads method / path / complete.
+        HttpRequest& req = parser_.GetRequest();
         auto opts = callbacks_.resolve_route_options_callback(req.method, req.path);
+        // H1 gRPC-Web classifier — runs once per request, BEFORE any
+        // HttpServer-side dispatch logic (async-proxy, middleware-reject,
+        // sync route). gRPC-Web-ONLY: raw application/grpc on H1 is not
+        // classified (gRPC requires HTTP/2 per PROTOCOL-HTTP2 §3.2). When
+        // the route admits gRPC-Web AND the content-type matches, sets
+        // is_grpc_web_ AND is_grpc_=true so every gRPC surface
+        // applies unchanged.
+        GRPC_NAMESPACE::MaybeClassifyGrpcWebOnH1(req, opts);
         if (opts.request_mode != http::RouteRequestMode::Streaming) return;
         if (req.complete) return;  // END_STREAM on headers — no body coming
 
@@ -805,6 +819,10 @@ HttpConnectionHandler::CreateStreamingResponseSender(
         self->deferred_keep_alive_ = true;
         self->deferred_start_ = std::chrono::steady_clock::time_point{};
         self->deferred_obs_snapshot_.reset();
+        self->deferred_is_grpc_          = false;
+        self->deferred_is_grpc_web_      = false;
+        self->deferred_is_grpc_web_text_ = false;
+        self->deferred_grpc_web_suffix_.clear();
         self->async_abort_hook_ = nullptr;
 
         if (self->conn_->IsClosing()) {
@@ -841,6 +859,10 @@ HttpConnectionHandler::CreateStreamingResponseSender(
         self->deferred_pending_buf_.clear();
         self->deferred_start_ = std::chrono::steady_clock::time_point{};
         self->deferred_obs_snapshot_.reset();
+        self->deferred_is_grpc_          = false;
+        self->deferred_is_grpc_web_      = false;
+        self->deferred_is_grpc_web_text_ = false;
+        self->deferred_grpc_web_suffix_.clear();
         self->async_abort_hook_ = nullptr;
         self->conn_->SetShutdownExempt(false);
         self->conn_->ClearDeadline();
@@ -1010,11 +1032,17 @@ void HttpConnectionHandler::BeginAsyncResponse(const HttpRequest& req) {
     deferred_response_committed_ = false;
     deferred_was_head_ = (req.method == "HEAD");
     deferred_keep_alive_ = req.keep_alive;
-    // Capture obs_snapshot before the parser request slot gets Reset()
-    // so the cap-fire safety-cap path can finalize against the
-    // ORIGINAL deferred request, not whatever (empty) request slot
-    // the parser owns by the time the deadline callback runs.
-    deferred_obs_snapshot_ = req.obs_snapshot;
+    // Capture obs_snapshot and gRPC flags before the parser request slot
+    // gets Reset() so the cap-fire safety-cap path can finalize against
+    // the ORIGINAL deferred request, not whatever (empty) request slot the
+    // parser owns by the time the deadline callback runs. The gRPC flags
+    // are needed by the cap-fire path to apply MaybeSynthesizeGrpcRejectFromHttpStatus
+    // + RewriteTrailersOnlyForGrpcWeb on the 504 timeout response for H1 gRPC-Web.
+    deferred_obs_snapshot_       = req.obs_snapshot;
+    deferred_is_grpc_            = req.is_grpc_;
+    deferred_is_grpc_web_        = req.is_grpc_web_;
+    deferred_is_grpc_web_text_   = req.is_grpc_web_text_;
+    deferred_grpc_web_suffix_    = req.grpc_web_suffix_;
     // Reset so interim responses can be emitted before the final response
     // on this new async cycle. Without this, back-to-back requests on a
     // keep-alive connection would inherit the previous request's
@@ -1037,6 +1065,10 @@ void HttpConnectionHandler::CancelAsyncResponse() {
     deferred_pending_buf_.clear();
     deferred_start_ = std::chrono::steady_clock::time_point{};
     deferred_obs_snapshot_.reset();
+    deferred_is_grpc_          = false;
+    deferred_is_grpc_web_      = false;
+    deferred_is_grpc_web_text_ = false;
+    deferred_grpc_web_suffix_.clear();
     // Release the abort hook's captured shared_ptrs so the request's
     // atomic flags and active_counter handle can be freed. The throw
     // path that calls CancelAsyncResponse already has its own
@@ -1150,6 +1182,10 @@ void HttpConnectionHandler::CompleteAsyncResponseBeforeReplay(
     deferred_keep_alive_ = true;
     deferred_start_ = std::chrono::steady_clock::time_point{};
     deferred_obs_snapshot_.reset();
+    deferred_is_grpc_          = false;
+    deferred_is_grpc_web_      = false;
+    deferred_is_grpc_web_text_ = false;
+    deferred_grpc_web_suffix_.clear();
     // Release the abort hook's captures — by the time CompleteAsyncResponse
     // runs on the normal path, the complete closure already owns the
     // bookkeeping and the safety cap no longer needs to fire.
@@ -1443,12 +1479,27 @@ void HttpConnectionHandler::HandleParseError() {
     switch (parser_.GetErrorType()) {
         case HttpParser::ParseError::BODY_TOO_LARGE:
             err_resp = HttpResponse::PayloadTooLarge();
+            // gRPC-Web: body-too-large must become a Trailers-Only
+            // RESOURCE_EXHAUSTED frame, not a raw HTTP 413.
+            // The H1 classifier ran at headers-complete so is_grpc_web_ is set.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                parser_.GetRequest(), err_resp);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
+                parser_.GetRequest(), err_resp);
             break;
         case HttpParser::ParseError::HEADER_TOO_LARGE:
             err_resp = HttpResponse::HeaderTooLarge();
             break;
         default:
             err_resp = HttpResponse::BadRequest(parser_.GetError());
+            // gRPC-Web: body-phase parse errors after headers-complete (where
+            // the H1 classifier already ran) must become Trailers-Only frames,
+            // not raw HTTP 400. The BODY_TOO_LARGE branch above is the common
+            // case; this mirrors it for all other body-phase parse errors.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(
+                parser_.GetRequest(), err_resp);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
+                parser_.GetRequest(), err_resp);
             break;
     }
     err_resp.Header("Connection", "close");
@@ -1549,6 +1600,10 @@ bool HttpConnectionHandler::HandleCompleteRequest(const char*& buf, size_t& rema
             HttpResponse err;
             err.Status(HttpStatus::EXPECTATION_FAILED, "Expectation Failed");
             err.Header("Connection", "close");
+            // gRPC-Web: 417 must be translated to a Trailers-Only gRPC-Web
+            // trailer frame so the client can decode the grpc-status.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, err);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, err);
             SendResponse(err);
             CloseConnection();
             return false;
@@ -2263,6 +2318,27 @@ void HttpConnectionHandler::ArmAsyncDeferredDeadline(int heartbeat_sec,
                     cap_sec, self->conn_ ? self->conn_->fd() : -1);
                 HttpResponse timeout_resp = HttpResponse::GatewayTimeout();
                 timeout_resp.Header("Connection", "close");
+                // Apply gRPC / gRPC-Web wraps using the classifier flags
+                // captured at BeginAsyncResponse time so an H1 gRPC-Web
+                // client receives a properly framed Trailers-Only
+                // DEADLINE_EXCEEDED trailer-frame instead of a raw 504.
+                // Use SynthesizeMiddlewareReject with DeadlineExceeded so the
+                // gateway-driven timeout maps to grpc-status DEADLINE_EXCEEDED(4)
+                // rather than UNAVAILABLE(14) which MaybeSynthesizeGrpcRejectFromHttpStatus
+                // would produce for HTTP 504 (GatewayTimeout kind).
+                {
+                    HttpRequest synthetic_req;
+                    synthetic_req.is_grpc_          = self->deferred_is_grpc_;
+                    synthetic_req.is_grpc_web_      = self->deferred_is_grpc_web_;
+                    synthetic_req.is_grpc_web_text_ = self->deferred_is_grpc_web_text_;
+                    synthetic_req.grpc_web_suffix_  = self->deferred_grpc_web_suffix_;
+                    synthetic_req.obs_snapshot      = self->deferred_obs_snapshot_;
+                    GRPC_NAMESPACE::SynthesizeMiddlewareReject(
+                        synthetic_req, timeout_resp,
+                        GRPC_NAMESPACE::MiddlewareRejectKind::DeadlineExceeded);
+                    GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(
+                        synthetic_req, timeout_resp);
+                }
                 // Pre-finalize against the snapshot captured at
                 // BeginAsyncResponse time. The parser slot may have been
                 // Reset() between dispatch and now; the abort hook's later
@@ -2372,6 +2448,10 @@ bool HttpConnectionHandler::DispatchStreamingRouteFromHeaders() {
         }
         HttpResponse err = HttpResponse::PayloadTooLarge();
         err.Header("Connection", "close");
+        // gRPC-Web: 413 must be translated to a Trailers-Only gRPC-Web
+        // trailer frame so the client can decode the grpc-status.
+        GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, err);
+        GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, err);
         SendResponse(err);
         CloseConnection();
         return false;
@@ -2402,6 +2482,10 @@ bool HttpConnectionHandler::DispatchStreamingRouteFromHeaders() {
             HttpResponse err;
             err.Status(HttpStatus::EXPECTATION_FAILED, "Expectation Failed");
             err.Header("Connection", "close");
+            // gRPC-Web: 417 must be translated to a Trailers-Only gRPC-Web
+            // trailer frame so the client can decode the grpc-status.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(req, err);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(req, err);
             SendResponse(err);
             CloseConnection();
             return false;
@@ -2540,6 +2624,11 @@ void HttpConnectionHandler::HandleIncompleteRequest() {
             count_request();
             HttpResponse ver_resp = HttpResponse::HttpVersionNotSupported();
             ver_resp.Header("Connection", "close");
+            // gRPC-Web: headers_complete means the H1 classifier already ran.
+            // Wrap to a Trailers-Only trailer frame so browser clients can parse
+            // the grpc-status instead of receiving a raw HTTP 505.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(partial, ver_resp);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(partial, ver_resp);
             SendResponse(ver_resp);
             CloseConnection();
             return;
@@ -2551,6 +2640,9 @@ void HttpConnectionHandler::HandleIncompleteRequest() {
             count_request();
             HttpResponse bad_req = HttpResponse::BadRequest("Missing Host header");
             bad_req.Header("Connection", "close");
+            // gRPC-Web: same rationale as the HTTP-version reject above.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(partial, bad_req);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(partial, bad_req);
             SendResponse(bad_req);
             CloseConnection();
             return;
@@ -2566,6 +2658,10 @@ void HttpConnectionHandler::HandleIncompleteRequest() {
             count_request();
             HttpResponse err = HttpResponse::PayloadTooLarge();
             err.Header("Connection", "close");
+            // gRPC-Web: 413 must be translated to a Trailers-Only gRPC-Web
+            // trailer frame so the client can decode the grpc-status.
+            GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(partial, err);
+            GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(partial, err);
             SendResponse(err);
             CloseConnection();
             return;
@@ -2608,6 +2704,10 @@ void HttpConnectionHandler::HandleIncompleteRequest() {
                 HttpResponse err;
                 err.Status(HttpStatus::EXPECTATION_FAILED, "Expectation Failed");
                 err.Header("Connection", "close");
+                // gRPC-Web: 417 must be translated to a Trailers-Only gRPC-Web
+                // trailer frame so the client can decode the grpc-status.
+                GRPC_NAMESPACE::MaybeSynthesizeGrpcRejectFromHttpStatus(partial, err);
+                GRPC_NAMESPACE::RewriteTrailersOnlyForGrpcWeb(partial, err);
                 SendResponse(err);
                 CloseConnection();
                 return;

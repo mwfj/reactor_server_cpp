@@ -2,8 +2,10 @@
 
 #include "grpc/grpc_status.h"
 #include "grpc/grpc_timeout.h"
+#include "grpc/grpc_web_bridge.h"
 #include "http/http_status.h"
 #include "log/logger.h"
+#include "log/log_utils.h"
 #include "observability/observability_snapshot.h"
 #include <charconv>
 
@@ -15,18 +17,6 @@ constexpr char kHexUpper[] = "0123456789ABCDEF";
 
 bool IsAsciiPrintableExceptPercent(unsigned char b) noexcept {
     return b >= 0x20 && b <= 0x7E && b != 0x25;
-}
-
-bool StartsWithCi(std::string_view s, std::string_view prefix) noexcept {
-    if (s.size() < prefix.size()) return false;
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        const unsigned char a = static_cast<unsigned char>(s[i]);
-        const unsigned char b = static_cast<unsigned char>(prefix[i]);
-        const unsigned char la = (a >= 'A' && a <= 'Z') ? a + 32 : a;
-        const unsigned char lb = (b >= 'A' && b <= 'Z') ? b + 32 : b;
-        if (la != lb) return false;
-    }
-    return true;
 }
 
 }  // namespace
@@ -46,14 +36,36 @@ std::string PercentEncodeGrpcMessage(std::string_view message) {
     return out;
 }
 
+void AssignTrailersOnlyInPlace(HttpResponse& resp,
+                               int grpc_status,
+                               std::string_view grpc_message) {
+    // Precondition: caller must NOT have set IsGrpcWebRewritten() before
+    // calling this function. RewriteTrailersOnlyForGrpcWeb checks
+    // IsGrpcWebRewritten() as its idempotency gate — if the flag is already
+    // set, the rewrite is silently skipped and the response is emitted as
+    // a raw gRPC Trailers-Only, not as a gRPC-Web in-body trailer frame.
+    // MaybeSynthesizeGrpcRejectFromHttpStatus → SynthesizeMiddlewareReject
+    // → AssignTrailersOnlyInPlace is the canonical call chain; callers that
+    // set MarkGrpcWebRewritten() before this chain short-circuit the bridge.
+
+    // Preserve all caller-stamped headers (Connection: close, CORS, etc.).
+    // Header() uses set-semantics: replaces any existing grpc/ct header.
+    resp.Status(HttpStatus::OK);
+    resp.Header("content-type", "application/grpc");
+    resp.Header("grpc-status", std::to_string(grpc_status));
+    resp.Header("grpc-message", PercentEncodeGrpcMessage(grpc_message));
+    // Clear any prior body and trailer-vector; set the Trailers-Only intent
+    // flag. Existing non-gRPC headers (Connection, CORS, etc.) survive.
+    resp.Body("");
+    resp.ClearPreservedContentLength();
+    resp.ClearTrailerState();
+    resp.MarkTrailersOnly();
+}
+
 HttpResponse MakeTrailersOnlyResponse(int grpc_status,
                                       std::string_view grpc_message) {
     HttpResponse resp;
-    resp.Status(HttpStatus::OK)
-        .Header("content-type", "application/grpc")
-        .Header("grpc-status", std::to_string(grpc_status))
-        .Header("grpc-message", PercentEncodeGrpcMessage(grpc_message))
-        .MarkTrailersOnly();
+    AssignTrailersOnlyInPlace(resp, grpc_status, grpc_message);
     return resp;
 }
 
@@ -71,6 +83,7 @@ int MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind kind) noexcept {
         case MiddlewareRejectKind::ServiceUnavailable: return GrpcStatus::UNAVAILABLE;
         case MiddlewareRejectKind::GatewayTimeout:     return GrpcStatus::UNAVAILABLE;
         case MiddlewareRejectKind::DeadlineExceeded:   return GrpcStatus::DEADLINE_EXCEEDED;
+        case MiddlewareRejectKind::ExpectationFailed:  return GrpcStatus::FAILED_PRECONDITION;
     }
     return GrpcStatus::UNKNOWN;
 }
@@ -78,7 +91,10 @@ int MapMiddlewareRejectToGrpcStatus(MiddlewareRejectKind kind) noexcept {
 bool HandleClassifierReject(const HttpRequest& req, HttpResponse& resp) {
     if (!req.grpc_reject_kind_) return false;
     const int grpc_status = MapMiddlewareRejectToGrpcStatus(*req.grpc_reject_kind_);
-    resp = MakeTrailersOnlyResponse(grpc_status, GrpcStatusName(grpc_status));
+    // Use in-place assignment to preserve caller-stamped headers on resp
+    // (e.g. Connection: close from async cap-fire, CORS, auth-debug headers).
+    // Wholesale `resp = MakeTrailersOnlyResponse(...)` would destroy them.
+    AssignTrailersOnlyInPlace(resp, grpc_status, GrpcStatusName(grpc_status));
     if (req.obs_snapshot) {
         req.obs_snapshot->set_grpc_response_status(grpc_status);
     }
@@ -105,13 +121,15 @@ bool MaybeSynthesizeGrpcRejectFromHttpStatus(const HttpRequest& req,
         case HttpStatus::METHOD_NOT_ALLOWED:    kind = MiddlewareRejectKind::MethodNotAllowed;   break;
         case HttpStatus::PAYLOAD_TOO_LARGE:     kind = MiddlewareRejectKind::PayloadTooLarge;    break;
         case HttpStatus::TOO_MANY_REQUESTS:     kind = MiddlewareRejectKind::RateLimit;          break;
+        case HttpStatus::EXPECTATION_FAILED:    kind = MiddlewareRejectKind::ExpectationFailed;  break;
         case HttpStatus::INTERNAL_SERVER_ERROR: kind = MiddlewareRejectKind::InternalError;      break;
         case HttpStatus::BAD_GATEWAY:           kind = MiddlewareRejectKind::BadGateway;         break;
         case HttpStatus::SERVICE_UNAVAILABLE:   kind = MiddlewareRejectKind::ServiceUnavailable; break;
+        case HttpStatus::REQUEST_TIMEOUT:       kind = MiddlewareRejectKind::DeadlineExceeded;   break;
         case HttpStatus::GATEWAY_TIMEOUT:       kind = MiddlewareRejectKind::GatewayTimeout;     break;
         default:
             // 2xx (success), 1xx (interim), 3xx (rare for gRPC),
-            // unrecognized 4xx/5xx (e.g. 408, 412) — pass through.
+            // unrecognized 4xx/5xx (e.g. 412) — pass through.
             return false;
     }
     return SynthesizeMiddlewareReject(req, resp, kind);
@@ -120,6 +138,14 @@ bool MaybeSynthesizeGrpcRejectFromHttpStatus(const HttpRequest& req,
 bool SynthesizeMiddlewareReject(const HttpRequest& req,
                                 HttpResponse& resp,
                                 MiddlewareRejectKind kind) {
+    // A bridge-rewritten response already carries grpc-status inside an
+    // in-body trailer frame. Re-synthesizing would clobber the upstream's
+    // authoritative grpc-status with an HTTP-derived one, violating the
+    // rule that grpc-status on the wire takes precedence over HTTP→gRPC
+    // mapping. This guard must precede all other checks.
+    if (resp.IsGrpcWebRewritten()) {
+        return false;
+    }
     if (!req.is_grpc_) {
         return false;
     }
@@ -141,7 +167,10 @@ bool SynthesizeMiddlewareReject(const HttpRequest& req,
         req.obs_snapshot->set_grpc_response_status(grpc_status);
     }
 
-    resp = MakeTrailersOnlyResponse(grpc_status, message_default);
+    // Use in-place assignment to preserve caller-stamped headers on resp
+    // (e.g. Connection: close from async cap-fire, CORS, auth-debug headers).
+    // Wholesale `resp = MakeTrailersOnlyResponse(...)` would destroy them.
+    AssignTrailersOnlyInPlace(resp, grpc_status, message_default);
 
     logging::Get()->debug(
         "grpc synth reject: kind={} grpc_status={} ({})",
@@ -163,29 +192,74 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
     static const std::string kEmpty;
     const auto ct_it = req.headers.find("content-type");
     const std::string& ct = (ct_it != req.headers.end()) ? ct_it->second : kEmpty;
-    const bool is_grpc_web = StartsWithCi(ct, "application/grpc-web");
-    const bool is_grpc_by_ct = StartsWithCi(ct, "application/grpc") && !is_grpc_web;
+
+    // gRPC-Web detection — strict media-type parser per the bridge's
+    // contract (rejects spelling-adjacent neighbours like
+    // application/grpc-websocket). Only admitted when the route opts in
+    // via grpc_web.enabled AND the protocol isn't Rest. When admitted,
+    // is_grpc_web_ is set AND is_grpc_=true so every gRPC surface
+    // applies unchanged — the bridge is purely a wire-format shim.
+    bool ct_is_grpc_web_text = false;
+    std::string ct_grpc_web_suffix;
+    const bool ct_is_grpc_web = IsGrpcWebMediaType(
+        ct, &ct_is_grpc_web_text, &ct_grpc_web_suffix);
+    const bool grpc_web_route_allows =
+        route_opts.grpc_web_enabled &&
+        route_opts.protocol != http::RouteProtocol::Rest;
+    const bool admit_grpc_web = ct_is_grpc_web && grpc_web_route_allows;
+
+    // Pure-gRPC detection — application/grpc[+suffix] strictly. Uses the
+    // strict IsNativeGrpcMediaType parser instead of the loose StartsWithCi
+    // check that was admitting spelling-adjacent media types (e.g.
+    // application/grpc-websocket, application/grpcfoo) as native gRPC.
+    const bool is_grpc_by_ct = IsNativeGrpcMediaType(ct);
 
     bool grpc_by_route = (route_opts.protocol == http::RouteProtocol::Grpc);
     bool grpc_by_ct_auto =
         (route_opts.protocol == http::RouteProtocol::Auto) && is_grpc_by_ct;
 
-    req.is_grpc_ = grpc_by_route || grpc_by_ct_auto;
+    req.is_grpc_ = grpc_by_route || grpc_by_ct_auto || admit_grpc_web;
+    if (admit_grpc_web) {
+        req.is_grpc_web_ = true;
+        req.is_grpc_web_text_ = ct_is_grpc_web_text;
+        req.grpc_web_suffix_ = std::move(ct_grpc_web_suffix);
+    }
     if (!req.is_grpc_) return;
 
     // Parse `:path` into service / method. Format is "/Service/Method"
-    // (per PROTOCOL-HTTP2.md). The path is set by the HTTP/2 parser
-    // verbatim; we extract the first two '/'-separated segments. A
-    // malformed path leaves the fields empty — the upstream surfaces the
-    // protocol error if it reaches dispatch.
+    // (per PROTOCOL-HTTP2.md). A path that lacks a second slash (e.g. "/"
+    // or "/Service") is malformed — reject immediately with INVALID_ARGUMENT.
     {
+        // nghttp2 enforces strict :path validation at the wire layer for the
+        // production H2 entry point, but the CR/LF/NUL token check defends
+        // any future caller that invokes ClassifyRequest outside an
+        // nghttp2-validated context — mirrors MaybeClassifyGrpcWebOnH1.
+        auto valid_token = [](const std::string& s) {
+            for (unsigned char c : s) {
+                if (c == '\r' || c == '\n' || c == '\0') return false;
+            }
+            return true;
+        };
         const std::string& p = req.path;
         if (!p.empty() && p[0] == '/') {
             const size_t slash2 = p.find('/', 1);
             if (slash2 != std::string::npos) {
                 req.grpc_service_ = p.substr(1, slash2 - 1);
                 req.grpc_method_ = p.substr(slash2 + 1);
+                // Both parts must be non-empty: "/Svc/" or "//Method" are invalid.
+                if (req.grpc_service_.empty() || req.grpc_method_.empty() ||
+                    !valid_token(req.grpc_service_) ||
+                    !valid_token(req.grpc_method_)) {
+                    req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+                    return;
+                }
+            } else {
+                req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+                return;
             }
+        } else {
+            req.grpc_reject_kind_ = MiddlewareRejectKind::InvalidArgument;
+            return;
         }
     }
 
@@ -219,7 +293,7 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
         logging::Get()->debug(
             "gRPC classifier: inbound request missing `te: trailers` path={} "
             "(non-fatal — outbound emits `te: trailers` unconditionally)",
-            req.path);
+            logging::SanitizePath(req.path));
     }
 
     // Warn-only on non-streaming request_mode for gRPC routes.
@@ -227,7 +301,7 @@ void ClassifyRequest(HttpRequest& req, const http::RouteOptions& route_opts) {
         logging::Get()->debug(
             "gRPC classifier: route request_mode is not Streaming for gRPC "
             "request path={} — gRPC works best with streaming-mode routes",
-            req.path);
+            logging::SanitizePath(req.path));
     }
 }
 

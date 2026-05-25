@@ -73,6 +73,8 @@
 #include "grpc_test.h"
 #include "grpc_proxy_test.h"
 #include "grpc_obs_test.h"
+#include "grpc_web_test.h"
+#include "grpc_web_edge_test.h"
 #include "test_framework.h"
 #include <algorithm>
 #include <sys/resource.h>
@@ -363,6 +365,16 @@ void RunAllTest(){
     // GRPC UNAVAILABLE trailer-driven retry, pushback semantics.
     GrpcObsTests::RunAllTests();
 
+    // gRPC-Web bridge tests — per-request fields, HttpResponse helpers
+    // (ClearTrailerState / ClearPreservedContentLength / MarkGrpcWebRewritten),
+    // base64 DecodeStandard, classifier + bridge body behaviour.
+    GrpcWebTests::RunAllTests();
+
+    // gRPC-Web edge cases, race conditions, memory-safety, and performance
+    // tests — boundary conditions, concurrent requests, cleanup validation,
+    // and throughput benchmarks NOT covered by grpc_web_test.h.
+    GrpcWebEdgeTests::RunAllTests();
+
     std::cout << "====================================\n" << std::endl;
 }
 
@@ -478,6 +490,12 @@ void PrintUsage(const char* program_name) {
     std::cout << "  grpc_proxy             gRPC wire-level tests — buffered-trailer emit," << std::endl;
     std::cout << "                         Trailers-Only synthesis, classifier sentinel," << std::endl;
     std::cout << "                         grpc-web non-classification" << std::endl;
+    std::cout << "  grpc_web               gRPC-Web bridge tests — per-request fields," << std::endl;
+    std::cout << "                         HttpResponse helpers, base64 DecodeStandard," << std::endl;
+    std::cout << "                         classifier + bridge body behaviour." << std::endl;
+    std::cout << "  grpc_web_edge          gRPC-Web edge/race/memory/perf tests — boundary" << std::endl;
+    std::cout << "                         conditions, concurrent requests, cleanup validation," << std::endl;
+    std::cout << "                         and throughput benchmarks (GWE1–GWE24)." << std::endl;
     std::cout << "  grpc_obs               gRPC observability + trailer-status retry tests —" << std::endl;
     std::cout << "                         rpc.* OTel attribute / histogram emission," << std::endl;
     std::cout << "                         GRPC UNAVAILABLE retry, pushback semantics" << std::endl;
@@ -742,6 +760,12 @@ int main(int argc, char* argv[]) {
         // gRPC observability + trailer-status retry tests.
         }else if(mode == "grpc_obs"){
             GrpcObsTests::RunAllTests();
+        // gRPC-Web bridge tests.
+        }else if(mode == "grpc_web"){
+            GrpcWebTests::RunAllTests();
+        // gRPC-Web edge cases, race conditions, memory safety, and performance.
+        }else if(mode == "grpc_web_edge"){
+            GrpcWebEdgeTests::RunAllTests();
         // Show help
         }else if(mode == "help" || mode == "-h" || mode == "--help"){
             PrintUsage(argv[0]);

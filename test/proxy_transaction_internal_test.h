@@ -11,6 +11,7 @@
 #undef private
 
 #include "test_framework.h"
+#include "http/body_stream_impl.h"
 #include "http/http_status.h"
 #include "observability/observability_manager.h"
 #include "observability/resource.h"
@@ -21,7 +22,7 @@
 
 namespace ProxyTransactionInternalTests {
 
-std::shared_ptr<ProxyTransaction> MakeInternalProxyTransaction(
+inline std::shared_ptr<ProxyTransaction> MakeInternalProxyTransaction(
     const HttpRequest& request,
     HTTP_CALLBACKS_NAMESPACE::AsyncCompletionCallback complete_cb =
         [](HttpResponse) {},
@@ -94,7 +95,7 @@ private:
     int send_headers_result_ = -1;
 };
 
-void TestHeldRetryable5xxResumeCompletesBodylessResponse() {
+inline void TestHeldRetryable5xxResumeCompletesBodylessResponse() {
     std::cout << "\n[TEST] ProxyTransaction internal: held 5xx resume completes bodyless response..."
               << std::endl;
     try {
@@ -156,7 +157,7 @@ void TestHeldRetryable5xxResumeCompletesBodylessResponse() {
     }
 }
 
-void TestHeldRetryable5xxResumeCompletesNoBodyHeadResponse() {
+inline void TestHeldRetryable5xxResumeCompletesNoBodyHeadResponse() {
     std::cout << "\n[TEST] ProxyTransaction internal: held HEAD 5xx resume completes no-body response..."
               << std::endl;
     try {
@@ -217,7 +218,7 @@ void TestHeldRetryable5xxResumeCompletesNoBodyHeadResponse() {
     }
 }
 
-void TestEarlyResponseHeadersExitSendPhase() {
+inline void TestEarlyResponseHeadersExitSendPhase() {
     std::cout << "\n[TEST] ProxyTransaction internal: early upstream headers exit send phase..."
               << std::endl;
     try {
@@ -275,7 +276,7 @@ void TestEarlyResponseHeadersExitSendPhase() {
     }
 }
 
-void TestBufferedOverflowPoisonsConnection() {
+inline void TestBufferedOverflowPoisonsConnection() {
     std::cout << "\n[TEST] ProxyTransaction internal: buffered overflow poisons connection..."
               << std::endl;
     try {
@@ -332,7 +333,7 @@ void TestBufferedOverflowPoisonsConnection() {
     }
 }
 
-void TestCheckoutCapsAndCleanupRestoresIdleUpstreamTransportInputCap() {
+inline void TestCheckoutCapsAndCleanupRestoresIdleUpstreamTransportInputCap() {
     std::cout << "\n[TEST] ProxyTransaction internal: checkout caps upstream transport input buffer..."
               << std::endl;
     try {
@@ -412,7 +413,7 @@ void TestCheckoutCapsAndCleanupRestoresIdleUpstreamTransportInputCap() {
     }
 }
 
-void TestRetryable5xxRetryReleasesLeaseBeforeBackoff() {
+inline void TestRetryable5xxRetryReleasesLeaseBeforeBackoff() {
     std::cout << "\n[TEST] ProxyTransaction internal: retryable 5xx releases lease before backoff..."
               << std::endl;
     try {
@@ -511,7 +512,7 @@ void TestRetryable5xxRetryReleasesLeaseBeforeBackoff() {
     }
 }
 
-void TestRetryable5xxIncompleteSnapshotKeepsLeaseDuringBackoff() {
+inline void TestRetryable5xxIncompleteSnapshotKeepsLeaseDuringBackoff() {
     std::cout << "\n[TEST] ProxyTransaction internal: retryable 5xx incomplete snapshot keeps lease during backoff..."
               << std::endl;
     try {
@@ -621,7 +622,7 @@ void TestRetryable5xxIncompleteSnapshotKeepsLeaseDuringBackoff() {
 // fire after the original 5xx was already delivered. The fix in
 // MaybeRetry forces pending_retryable_5xx_body_complete_=true for
 // h2_path_ so Cleanup runs and the actual retry attempt fires.
-void TestRetryable5xxH2PathClearsHoldingDespiteIncompleteSnapshot() {
+inline void TestRetryable5xxH2PathClearsHoldingDespiteIncompleteSnapshot() {
     std::cout << "\n[TEST] ProxyTransaction internal: H2 retryable 5xx clears holding even with incomplete snapshot..."
               << std::endl;
     try {
@@ -723,7 +724,7 @@ void TestRetryable5xxH2PathClearsHoldingDespiteIncompleteSnapshot() {
     }
 }
 
-void TestH2DispatchFailureStampsClientProtocolVersionBeforeRetry() {
+inline void TestH2DispatchFailureStampsClientProtocolVersionBeforeRetry() {
     std::cout << "\n[TEST] ProxyTransaction internal: H2 dispatch failure stamps protocol version before retry..."
               << std::endl;
     try {
@@ -829,7 +830,7 @@ void TestH2DispatchFailureStampsClientProtocolVersionBeforeRetry() {
     }
 }
 
-void TestWebSocketSnapshotInstallOnceContract() {
+inline void TestWebSocketSnapshotInstallOnceContract() {
     // SetObservabilitySnapshot is now install-once: the cached
     // instrument pointers are read lock-free from MaybeEmitMessageSpan /
     // BumpFrameCounter, so a second call (including reset-to-null)
@@ -907,7 +908,7 @@ void TestWebSocketSnapshotInstallOnceContract() {
     }
 }
 
-void TestHeldRetryable5xxIncompleteSnapshotResumesInsteadOfRetrying() {
+inline void TestHeldRetryable5xxIncompleteSnapshotResumesInsteadOfRetrying() {
     std::cout << "\n[TEST] ProxyTransaction internal: held 5xx incomplete snapshot resumes instead of retrying..."
               << std::endl;
     try {
@@ -992,7 +993,7 @@ void TestHeldRetryable5xxIncompleteSnapshotResumesInsteadOfRetrying() {
     }
 }
 
-void TestCheckoutLocalFailureRelaysStoredRetryable5xx() {
+inline void TestCheckoutLocalFailureRelaysStoredRetryable5xx() {
     std::cout << "\n[TEST] ProxyTransaction internal: checkout local failure relays stored retryable 5xx..."
               << std::endl;
     try {
@@ -1062,7 +1063,7 @@ void TestCheckoutLocalFailureRelaysStoredRetryable5xx() {
     }
 }
 
-void TestCheckoutCircuitOpenRelaysStoredRetryable5xx() {
+inline void TestCheckoutCircuitOpenRelaysStoredRetryable5xx() {
     std::cout << "\n[TEST] ProxyTransaction internal: checkout circuit-open relays stored retryable 5xx..."
               << std::endl;
     try {
@@ -1142,7 +1143,7 @@ void TestCheckoutCircuitOpenRelaysStoredRetryable5xx() {
     }
 }
 
-void TestStreamingCommitFailureAbortsSenderOnHeaders() {
+inline void TestStreamingCommitFailureAbortsSenderOnHeaders() {
     std::cout << "\n[TEST] ProxyTransaction internal: streaming header commit failure aborts sender..."
               << std::endl;
     try {
@@ -1196,7 +1197,7 @@ void TestStreamingCommitFailureAbortsSenderOnHeaders() {
     }
 }
 
-void TestHeldRetryable5xxCommitFailureAbortsSender() {
+inline void TestHeldRetryable5xxCommitFailureAbortsSender() {
     std::cout << "\n[TEST] ProxyTransaction internal: held 5xx commit failure aborts sender..."
               << std::endl;
     try {
@@ -1249,7 +1250,102 @@ void TestHeldRetryable5xxCommitFailureAbortsSender() {
     }
 }
 
-void RunAllTests() {
+// GW17: Validates that DispatchH2's snap.aborted gate depends on the body
+// stream's SnapshotForSubmit reporting aborted=true, and that OnError with
+// RESULT_REQUEST_BODY_LIMIT_EXCEEDED on a gRPC-Web transaction delivers a
+// Trailers-Only gRPC-Web trailer frame (RESOURCE_EXHAUSTED, status 8) to
+// the complete callback.
+//
+// Note: Reaching the snap.aborted check inside DispatchH2 requires an H2
+// session to be already acquired — not exercisable without a live TLS H2
+// backend. This test validates the two independent components that compose
+// the guard: (1) ChunkQueueBodyStream::Abort propagates through
+// SnapshotForSubmit, and (2) OnError(RESULT_REQUEST_BODY_LIMIT_EXCEEDED) on
+// a gRPC-Web transaction produces RESOURCE_EXHAUSTED Trailers-Only output.
+inline void TestGW17_H2StreamingAbortedBodySnapshotDeliversResourceExhausted() {
+    std::cout << "\n[TEST] ProxyTransaction internal: GW17 H2 streaming aborted body "
+                 "→ SnapshotForSubmit reports aborted + gRPC-Web RESOURCE_EXHAUSTED..."
+              << std::endl;
+    try {
+        // Part 1: ChunkQueueBodyStream::Abort propagates through SnapshotForSubmit.
+        {
+            http::ChunkQueueBodyStream::Config cfg;
+            auto body = std::make_shared<http::ChunkQueueBodyStream>(cfg);
+            body->Abort("body_size_limit_exceeded");
+            auto snap = body->SnapshotForSubmit();
+            TestFramework::RecordTest(
+                "GW17: ChunkQueueBodyStream::Abort propagates to SnapshotForSubmit.aborted",
+                snap.aborted,
+                snap.aborted ? "" : "SnapshotForSubmit.aborted was false after Abort()");
+        }
+
+        // Part 2: OnError(RESULT_REQUEST_BODY_LIMIT_EXCEEDED) on a gRPC-Web
+        // transaction delivers RESOURCE_EXHAUSTED to the complete callback.
+        {
+            HttpRequest request;
+            request.method = "POST";
+            request.url = "/svc.Service/Method";
+            request.path = "/svc.Service/Method";
+            request.headers["host"] = "example.test";
+            request.headers["content-type"] = "application/grpc-web";
+            request.client_fd = 42;
+            request.is_grpc_web_ = true;
+            request.is_grpc_web_text_ = false;
+            request.grpc_web_suffix_ = "";
+            request.http_major = 2;
+
+            HttpResponse delivered;
+            auto tx = MakeInternalProxyTransaction(
+                request,
+                [&delivered](HttpResponse resp) { delivered = std::move(resp); });
+
+            // Simulate the state DispatchH2 sets before the snap check.
+            tx->is_grpc_web_ = true;
+            tx->is_grpc_web_text_ = false;
+            tx->is_grpc_ = true;
+            tx->is_streaming_request_ = true;
+            tx->state_ = ProxyTransaction::State::SENDING_REQUEST;
+            tx->h2_path_ = true;
+
+            // Call OnError directly — mirrors the DispatchH2 snap.aborted branch.
+            tx->h2_path_ = false;  // pre-clear as the abort branch does
+            tx->complete_cb_invoked_ = false;
+            tx->OnError(ProxyTransaction::RESULT_REQUEST_BODY_LIMIT_EXCEEDED,
+                        "h2 streaming: body stream aborted before wire commit");
+
+            // gRPC-Web: expect HTTP 200 + in-body trailer frame with
+            // grpc-status: 8 (RESOURCE_EXHAUSTED).
+            bool got_200 = (delivered.GetStatusCode() == HttpStatus::OK);
+            const std::string& body = delivered.GetBody();
+            bool has_trailer_frame =
+                body.size() > 5 && (static_cast<unsigned char>(body[0]) == 0x80);
+            bool has_grpc_status_8 =
+                body.size() > 5 &&
+                body.substr(5).find("grpc-status: 8") != std::string::npos;
+
+            bool pass = got_200 && has_trailer_frame && has_grpc_status_8;
+            std::string err;
+            if (!got_200) err += "status=" + std::to_string(delivered.GetStatusCode()) + " want 200; ";
+            if (!has_trailer_frame) err += "no 0x80 trailer frame; ";
+            if (!has_grpc_status_8) err += "grpc-status: 8 not found in trailer frame; ";
+
+            tx->complete_cb_invoked_ = true;
+            tx->complete_cb_ = nullptr;
+            tx->Cancel();
+
+            TestFramework::RecordTest(
+                "GW17: OnError(RESULT_REQUEST_BODY_LIMIT_EXCEEDED) on gRPC-Web → "
+                "HTTP 200 + trailer frame grpc-status:8 (RESOURCE_EXHAUSTED)",
+                pass, err);
+        }
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "GW17: H2 streaming aborted body delivers RESOURCE_EXHAUSTED",
+            false, e.what());
+    }
+}
+
+inline void RunAllTests() {
     TestHeldRetryable5xxResumeCompletesBodylessResponse();
     TestHeldRetryable5xxResumeCompletesNoBodyHeadResponse();
     TestEarlyResponseHeadersExitSendPhase();
@@ -1265,6 +1361,7 @@ void RunAllTests() {
     TestCheckoutCircuitOpenRelaysStoredRetryable5xx();
     TestStreamingCommitFailureAbortsSenderOnHeaders();
     TestHeldRetryable5xxCommitFailureAbortsSender();
+    TestGW17_H2StreamingAbortedBodySnapshotDeliversResourceExhausted();
 }
 
 }  // namespace ProxyTransactionInternalTests

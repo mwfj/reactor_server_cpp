@@ -1,7 +1,7 @@
 #include "grpc/grpc_timeout.h"
 
-#include <cstdint>
 #include <limits>
+// <cstdint> provided transitively via common.h
 
 namespace GRPC_NAMESPACE {
 

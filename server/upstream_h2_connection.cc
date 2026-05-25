@@ -1,6 +1,7 @@
 #include "upstream/upstream_h2_connection.h"
 #include "upstream/h2_settings.h"
 #include "upstream/proxy_transaction.h"  // for RESULT_UPSTREAM_DISCONNECT
+#include "grpc/grpc_web_bridge.h"        // IsGrpcWebBridgeDecodeFailureReason
 #include "upstream/upstream_connection.h"
 #include "upstream/upstream_http_codec.h"
 #include "upstream/header_rewriter.h"
@@ -826,10 +827,12 @@ void UpstreamH2Connection::OnStreamClose(int32_t stream_id,
                 if (stream->streaming_abort_pending) {
                     const int code = stream->streaming_abort_code;
                     std::string msg = std::move(stream->streaming_abort_message);
-                    auto deferred_cb = std::move(stream->streaming_abort_callback);
-                    stream->streaming_abort_pending = false;
-                    auto* raw_sink = stream->sink;
-                    stream->sink = nullptr;
+                    const bool breaker_neutral              = stream->streaming_abort_breaker_neutral;
+                    auto deferred_cb                        = std::move(stream->streaming_abort_callback);
+                    stream->streaming_abort_pending         = false;
+                    stream->streaming_abort_breaker_neutral = false;
+                    auto* raw_sink                          = stream->sink;
+                    stream->sink                            = nullptr;
                     // Stage the stream for erase BEFORE dispatching the
                     // terminal error. Other error-dispatch paths in this
                     // function set pending_erase_ + push to
@@ -862,13 +865,22 @@ void UpstreamH2Connection::OnStreamClose(int32_t stream_id,
                     if (deferred_cb && d) {
                         d->EnQueue(
                             [cb = std::move(deferred_cb),
-                             code, msg = std::move(msg)]() mutable {
-                                cb(code, msg);
+                             code, msg = std::move(msg),
+                             breaker_neutral]() mutable {
+                                cb(code, msg, breaker_neutral);
                                 // cb destructs here, releasing the captured
                                 // strong shared_ptr<ProxyTransaction>.
                             });
                     } else if (raw_sink) {
-                        // Synchronous fallback for legacy/test sinks.
+                        // Synchronous fallback for legacy/test sinks. Production
+                        // sinks always route through the deferred channel above.
+                        if (breaker_neutral) {
+                            logging::Get()->warn(
+                                "H2 sync-fallback OnError: breaker_neutral=true "
+                                "dropped (non-ProxyTransaction sink) stream={} "
+                                "code={} msg={}",
+                                stream_id, code, msg);
+                        }
                         raw_sink->OnError(code, msg);
                     } else {
                         // Both channels empty: DetachSink's preserve-callback
@@ -1656,6 +1668,7 @@ int32_t UpstreamH2Connection::SubmitStreamingRequest(
     // the HEADERS frame. EmptyBodyWithTrailers and Bodied both use the
     // non-null-provider path (StreamingDataSourceReadCallback).
     const auto snap = body_stream->SnapshotForSubmit();
+
     const bool pure_bodyless =
         snap.eos && !snap.has_trailers && snap.bytes_queued == 0;
 
@@ -1830,18 +1843,31 @@ ssize_t UpstreamH2Connection::StreamingDataSourceReadCallback(
             // dispatches the terminal sink->OnError on a clean call stack
             // via the deferred EnQueue path.
             const std::string& reason = s.body_stream->AbortReason();
-            const int result_code =
-                (reason == "body_size_limit_exceeded" ||
-                 reason == "content_length_overrun"  ||
-                 reason == "content_length_underrun")
-                    ? ProxyTransaction::RESULT_REQUEST_BODY_LIMIT_EXCEEDED
-                    : ProxyTransaction::RESULT_SEND_FAILED;
+            int result_code;
+            bool breaker_neutral = false;
+            if (reason == "body_size_limit_exceeded" ||
+                reason == "content_length_overrun" ||
+                reason == "content_length_underrun") {
+                result_code = ProxyTransaction::RESULT_REQUEST_BODY_LIMIT_EXCEEDED;
+            } else if (GRPC_NAMESPACE::IsGrpcWebBridgeDecodeFailureReason(reason)) {
+                // Client-shape decode failure (malformed base64 in
+                // gRPC-Web text mode). Wire-side maps to RESULT_PARSE_ERROR
+                // → INTERNAL via MapProxyResultToGrpcStatus (no dedicated
+                // RESULT_* code for bridge decode failures). Breaker-side is
+                // gateway-traffic-shape, NOT upstream health, so the
+                // txn-side closure releases the admission as neutral.
+                result_code = ProxyTransaction::RESULT_PARSE_ERROR;
+                breaker_neutral = true;
+            } else {
+                result_code = ProxyTransaction::RESULT_SEND_FAILED;
+            }
             logging::Get()->warn(
                 "H2 streaming body_stream aborted stream={} reason={} "
-                "code={} (deferring sink dispatch to OnStreamClose)",
-                stream_id, reason, result_code);
+                "code={} neutral={} (deferring sink dispatch to OnStreamClose)",
+                stream_id, reason, result_code, breaker_neutral);
             s.streaming_abort_pending = true;
             s.streaming_abort_code = result_code;
+            s.streaming_abort_breaker_neutral = breaker_neutral;
             s.streaming_abort_message = "streaming body aborted: " + reason;
             // streaming_abort_callback was already populated at submit time.
             // Do NOT construct it lazily here: on the WOULD_BLOCK-then-resume

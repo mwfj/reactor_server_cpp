@@ -25,6 +25,7 @@ enum class MiddlewareRejectKind {
     GatewayTimeout,     // 504 → UNAVAILABLE (14)
     DeadlineExceeded,   // grpc-only — sub-ms grpc-timeout pre-dispatch
                         //              OR grpc-timeout expiry (→ DEADLINE_EXCEEDED, 4)
+    ExpectationFailed,  // 417 → FAILED_PRECONDITION (9) (unsupported Expect value)
 };
 
 }  // namespace GRPC_NAMESPACE

@@ -883,6 +883,17 @@ ServerConfig ConfigLoader::LoadFromString(const std::string& json_str) {
                     upstream.proxy.retry.retry_on_grpc_unavailable = r.value("retry_on_grpc_unavailable", false);
                 }
 
+                // gRPC-Web bridge sub-config. Restart-only —
+                // baked at route registration. Disabled by default; flips
+                // the H1 and H2 classifier gates to admit
+                // application/grpc-web[-text] when true.
+                if (proxy.contains("grpc_web")) {
+                    if (!proxy["grpc_web"].is_object())
+                        throw std::runtime_error("upstream proxy grpc_web must be an object");
+                    auto& gw = proxy["grpc_web"];
+                    upstream.proxy.grpc_web.enabled = gw.value("enabled", false);
+                }
+
                 // Inline per-proxy auth policy. `applies_to` is derived from
                 // `route_prefix` at AuthManager::RegisterPolicy time — the
                 // inline stanza never declares its own `applies_to`. Pass
@@ -3099,6 +3110,19 @@ void ConfigLoader::Validate(const ServerConfig& config, bool reload_copy) {
                     idx + " ('" + u.name +
                     "'): proxy.protocol must be one of auto|grpc|rest");
             }
+            // gRPC-Web bridge applies on protocol = "grpc" AND
+            // protocol = "auto" (runtime classification picks up the
+            // content-type per request). Hard-reject on protocol =
+            // "rest" because gRPC-Web on a REST-only route is
+            // unambiguously a config bug — failing loudly at boot
+            // avoids quiet misconfigurations reaching production.
+            if (u.proxy.grpc_web.enabled && u.proxy.protocol == "rest") {
+                throw std::invalid_argument(
+                    idx + " ('" + u.name +
+                    "'): proxy.grpc_web.enabled requires proxy.protocol "
+                    "in {auto, grpc}; \"rest\" suppresses gRPC classification "
+                    "and is incompatible with the bridge");
+            }
             // `retry_on_grpc_unavailable` applies to runtime-gRPC
             // routes — protocol "grpc" (forced) OR "auto" (classified
             // per-request from content-type). Only protocol "rest"
@@ -4353,6 +4377,13 @@ std::string ConfigLoader::ToJson(const ServerConfig& config) {
             rj["retry_non_idempotent"] = u.proxy.retry.retry_non_idempotent;
             rj["retry_on_grpc_unavailable"] = u.proxy.retry.retry_on_grpc_unavailable;
             pj["retry"] = rj;
+
+            // gRPC-Web sub-config. Always serialized so a
+            // disable→enable→disable round-trip preserves the field
+            // and operators can read the live state from the dump.
+            nlohmann::json gwj;
+            gwj["enabled"] = u.proxy.grpc_web.enabled;
+            pj["grpc_web"] = gwj;
 
             // Inline per-proxy auth policy. Only emitted when differs from
             // default — same shape as the circuit_breaker block below —

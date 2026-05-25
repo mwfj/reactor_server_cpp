@@ -204,6 +204,20 @@ struct HttpRequest {
     // Parsed method-name from :path (after the second '/'). Populated only
     // when is_grpc_.
     std::string grpc_method_;
+
+    // gRPC-Web bridge mode. Set by the classifier when the inbound
+    // content-type matches application/grpc-web[-text][+suffix] AND
+    // the route has proxy.grpc_web.enabled = true. When true,
+    // is_grpc_ is also forced true so every gRPC surface (Trailers-
+    // Only synthesis, deadline, retry, OTel rpc.*) applies unchanged;
+    // is_grpc_web_ is purely the bridge-mode discriminator that drives
+    // wire-byte translation. is_grpc_web_text_ distinguishes the binary
+    // (application/grpc-web) and per-flush base64 (application/grpc-web-text)
+    // variants. grpc_web_suffix_ carries the +suffix slice (e.g. "+proto",
+    // "+json") so the response content-type can echo the client's variant.
+    bool is_grpc_web_ = false;
+    bool is_grpc_web_text_ = false;
+    std::string grpc_web_suffix_;
     // ============================================================
 
     // Case-insensitive header lookup
@@ -286,5 +300,8 @@ struct HttpRequest {
         grpc_reject_kind_.reset();
         grpc_service_.clear();
         grpc_method_.clear();
+        is_grpc_web_ = false;
+        is_grpc_web_text_ = false;
+        grpc_web_suffix_.clear();
     }
 };

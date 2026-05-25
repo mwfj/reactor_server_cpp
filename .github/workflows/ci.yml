@@ -220,7 +220,9 @@ jobs:
             h2_trailer \
             grpc \
             grpc_proxy \
-            grpc_obs ; do
+            grpc_obs \
+            grpc_web \
+            grpc_web_edge ; do
             echo "::group::test_runner $suite"
             ./test_runner "$suite"
             echo "::endgroup::"
@@ -316,6 +318,20 @@ jobs:
         # bound; retry timing and trailer-frame delivery are sensitive to
         # kqueue vs epoll EOF coalescing and scheduler ordering.
         run: ./test_runner grpc_obs
+      - name: Test - grpc_web (gRPC-Web bridge)
+        # Boots a real HttpServer; the gRPC-Web integration test (GW1)
+        # exercises the H2 async-handler complete callback, the wrap
+        # rollout, and the in-stream trailer-frame wire shape via live
+        # HPACK / nghttp2 framing. Socket-bound — admission classifier
+        # and rewriter interact with the H2 dispatch state machine.
+        run: ./test_runner grpc_web
+      - name: Test - grpc_web_edge (gRPC-Web edge/race/memory/perf)
+        # Boots real HttpServer instances for integration edge cases (GWE11-GWE18).
+        # Tests binary/text Trailers-Only rewrite, +proto suffix propagation,
+        # 64 KB pass-through, concurrent requests (4×10, 4×8), server stop
+        # with in-flight gRPC-Web handler, and sequential residue-bleed check.
+        # kqueue vs epoll EOF coalescing affects the H2 teardown path in GWE16.
+        run: ./test_runner grpc_web_edge
       - name: Test - obs_e2e (real-socket observability end-to-end)
         # Boots a real HttpServer and verifies SERVER spans / finalize
         # counters / 404 finalize. Socket-bound; the rest of the obs_*

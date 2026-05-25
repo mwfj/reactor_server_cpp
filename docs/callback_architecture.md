@@ -21,7 +21,7 @@ The server uses a 3-layer callback chain for separation of concerns. All callbac
 - **`include/upstream/upstream_callbacks.h`** — Upstream pool callbacks (`UPSTREAM_CALLBACKS_NAMESPACE`)
   - `ReadyCallback` — Delivers a valid UpstreamLease on successful checkout
   - `ErrorCallback` — Delivers a PoolPartition error code on checkout failure
-  - `H2StreamingAbortCallback` — Per-H2-stream keepalive + deferred terminal-error callable; used by `UpstreamH2Stream::streaming_abort_callback` and `UpstreamResponseSink::MakeDeferredErrorCallback()`
+  - `H2StreamingAbortCallback` — Per-H2-stream keepalive + deferred terminal-error callable `void(int code, string msg, bool breaker_neutral)`; used by `UpstreamH2Stream::streaming_abort_callback` and `UpstreamResponseSink::MakeDeferredErrorCallback()`
 
 **Re-export pattern.** Callback aliases live in their layer's `*_callbacks.h`. Class headers (`ConnectionHandler`, `HttpConnectionHandler`, `Http2ConnectionHandler`, `BodyStream`, `HttpParser`) re-export the short class-scope name via `using LocalAlias = NAMESPACE::CanonicalAlias;` so caller source stays stable.
 
@@ -142,7 +142,7 @@ All callbacks must handle partial reads/writes (EAGAIN/EWOULDBLOCK). Read loops 
 |------|-----------|---------|
 | `ReadyCallback` | `void(UpstreamLease)` | Successful checkout — delivers RAII lease |
 | `ErrorCallback` | `void(int error_code)` | Failed checkout — delivers error code |
-| `H2StreamingAbortCallback` | `void(int code, string msg)` | Per-H2-stream txn keepalive + deferred terminal-error callable; used by `UpstreamH2Stream::streaming_abort_callback` |
+| `H2StreamingAbortCallback` | `void(int code, string msg, bool breaker_neutral)` | Per-H2-stream txn keepalive + deferred terminal-error callable; used by `UpstreamH2Stream::streaming_abort_callback`. The third arg lets the ABORTED branch release the breaker admission as neutral (client-shape failure, not upstream health). |
 
 **Checkout error codes** (defined on `PoolPartition`):
 
