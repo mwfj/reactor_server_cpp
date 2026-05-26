@@ -3435,6 +3435,22 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
     // covers every caller path uniformly.
     if (cancelled_ || IsKilledForShutdown()) return false;
 
+    // Unwrap the optional via a raw pointer alias so the inline
+    // `has_value() && *opt <relop> X` pattern can never be lowered to a
+    // branchless `cmov` with a speculative load of the optional's payload.
+    // libstdc++ leaves a default-constructed std::optional<int>'s payload
+    // bytewise-uninitialised, so any speculative load triggers a valgrind
+    // "Conditional jump depends on uninitialised value(s)" report.
+    // Pointer dereference is the only language-level barrier here:
+    // speculatively loading via a possibly-null pointer would segfault
+    // on the null path, so the compiler MUST branch. `&*opt` is a
+    // compile-time offset computation, not a payload load.
+    const int* explicit_pushback_ptr =
+        explicit_pushback_ms.has_value() ? &*explicit_pushback_ms : nullptr;
+    const bool has_explicit_pushback = (explicit_pushback_ptr != nullptr);
+    const int explicit_pushback_value =
+        explicit_pushback_ptr ? *explicit_pushback_ptr : 0;
+
     // gRPC-Web bridge decode failure is terminal. The inbound bytes
     // are corrupted (or truncated mid-stream) — replay would
     // deterministically re-fail and waste an upstream attempt. Gate
@@ -3461,8 +3477,8 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
     // that bypasses MaybeTriggerGrpcTrailerStatusRetry MUST report
     // the breaker itself.
     const bool terminal_pushback =
-        (explicit_pushback_ms.has_value() &&
-         *explicit_pushback_ms == RetryPolicy::PUSHBACK_TERMINAL_SENTINEL);
+        has_explicit_pushback &&
+        explicit_pushback_value == RetryPolicy::PUSHBACK_TERMINAL_SENTINEL;
 
     // Streaming-only intent: fire TombstonePreBodyHeadersForRetry_() only
     // if both (a) the streaming preconditions hold AND (b) ShouldRetry
@@ -3677,8 +3693,8 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
         // The sentinel-encoded "terminal" case never reaches here — the
         // should_retry gate above already short-circuited.
         const auto delay =
-            (explicit_pushback_ms.has_value() && *explicit_pushback_ms >= 0)
-                ? std::chrono::milliseconds(*explicit_pushback_ms)
+            (has_explicit_pushback && explicit_pushback_value >= 0)
+                ? std::chrono::milliseconds(explicit_pushback_value)
                 : ((attempt_ <= 1 && is_transient_connection_failure)
                        ? std::chrono::milliseconds(0)
                        : retry_policy_.BackoffDelay(attempt_));
