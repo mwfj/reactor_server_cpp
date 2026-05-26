@@ -388,7 +388,7 @@ Runs at 07:00 UTC (= 00:00 PT). Stress suites are noisy on shared CI runners (20
 
 ### Weekly cron (`.github/workflows/weekly-valgrind.yml`)
 
-Runs Sundays at 09:00 UTC. Valgrind catches reads-of-uninitialized-memory and pointer-validity bugs that AddressSanitizer cannot, but its 10–50x runtime overhead makes it unsuitable for PR-blocking CI. The workflow has a 6-hour timeout cap and runs against a curated subset (excludes `stress`, `timeout`, `race`, `obs_stress`, `obs_export` — interpreter slowdown collapses their timing assertions). Unlike `nightly-stress.yml`, this workflow does NOT set `continue-on-error: true`: a memory error from `valgrind --error-exitcode=1` must surface as a red scheduled run so the failure is actionable, not silently swallowed.
+Runs Sundays at 09:00 UTC. Valgrind catches reads-of-uninitialized-memory and pointer-validity bugs that AddressSanitizer cannot, but its 10–50x runtime overhead makes it unsuitable for PR-blocking CI. The workflow runs as a 4-shard matrix (`fail-fast: false`, 4-hour per-shard cap) over a curated subset (excludes `stress`, `timeout`, `race`, `obs_stress`, `obs_export` — interpreter slowdown collapses their timing assertions). Shards: `protocol-fast`, `proxy-heavy`, `auth-crypto`, `observability`. Critical-path wall time is single-digit minutes; one shard hanging does not cancel the others. Unlike `nightly-stress.yml`, this workflow does NOT set `continue-on-error: true`: a memory error from `valgrind --error-exitcode=1` must surface as a red scheduled run so the failure is actionable, not silently swallowed.
 
 ### Adding a new test suite to CI
 
@@ -398,7 +398,7 @@ When adding a suite to `test/run_test.cc::RunAllTest()`:
 2. **Add the new flag to the loop in `build-linux-tsan-rest`** — TSan does not auto-pick-up. If the new suite is heavy (>30s base runtime) or is itself a multi-suite umbrella, add it to `build-linux-tsan-heavy` instead.
 3. If the suite touches OS-level primitives (sockets, signals, FDs, kqueue, TLS, DNS) add it to the macOS subset in `build-macos`.
 4. If it's stress-shaped, add it to `nightly-stress.yml` (invoked via an explicit `./test_runner <flag>` step). If the suite has heavy variants you also want to gate out of the per-PR no-arg invocation, mirror the existing stress pattern: gate the call site in `RunAllTest()` on `getenv("GITHUB_ACTIONS")` so local runs include it but the GitHub Actions PR matrix skips it.
-5. If it's memory-safety-flavored and not timing-sensitive, add it to the loop in `weekly-valgrind.yml`.
+5. If it's memory-safety-flavored and not timing-sensitive, append it to the appropriate shard's `suites:` list in `weekly-valgrind.yml::strategy.matrix.include` — pick the shard whose theme matches (`protocol-fast` / `proxy-heavy` / `auth-crypto` / `observability`).
 
 
 ## Thread Pool Tests
