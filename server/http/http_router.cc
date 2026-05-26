@@ -45,7 +45,13 @@ void AsyncPendingState::Complete(AsyncMiddlewarePayload payload) {
         if (completed_) return;            // one-shot
         completed_ = true;
         if (resume_armed_) {
-            cb_to_fire = resume_cb_;       // copy under lock
+            // Move (not copy) — the resume callback's lambda captures `state`
+            // by value (strong shared_ptr), so leaving the std::function
+            // alive in resume_cb_ keeps a self-cycle that prevents the state
+            // (and any captured Span / IssueTraceContext) from destructing.
+            // Resume is one-shot; after Complete fires it, no future call
+            // ever wants it again.
+            cb_to_fire = std::move(resume_cb_);
             payload_to_fire = std::move(payload);
         } else {
             result_slot_ = std::move(payload);
@@ -81,7 +87,10 @@ void AsyncPendingState::ArmResume(
             decrement_owed_ = false;
         }
         if (completion_pending_) {
-            cb_to_fire = resume_cb_;       // copy under lock
+            // Move (not copy) — see Complete() for the cycle rationale. Resume
+            // is one-shot; once this inline-replay fires, no future caller
+            // ever uses resume_cb_ again.
+            cb_to_fire = std::move(resume_cb_);
             payload_to_fire = std::move(result_slot_);
             completion_pending_ = false;
         }
@@ -134,6 +143,14 @@ void AsyncPendingState::TripCancel() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         local = std::move(cancel_cb_);
+        // Also release any armed resume callback — after cancel, resume is
+        // a no-op contract-wise and leaving it alive sustains the
+        // resume_cb→state self-cycle (the lambda captures `state` by value,
+        // so a never-fired resume_cb keeps the state alive forever).
+        // Safe vs a racing Complete: Complete's resume_armed_ check still
+        // sees true, but its move-out of resume_cb_ produces an empty
+        // std::function and the post-lock fire is the documented no-op.
+        resume_cb_ = nullptr;
     }
     if (local) {
         try { local(); }
