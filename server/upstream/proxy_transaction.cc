@@ -3435,6 +3435,26 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
     // covers every caller path uniformly.
     if (cancelled_ || IsKilledForShutdown()) return false;
 
+    // Unwrap the optional pushback ONCE into plain locals. GCC at -O1
+    // (the weekly-valgrind compile flag set) generates branchless code
+    // for the inline `has_value() && *opt <relop> X` pattern: it loads
+    // the optional's int payload BEFORE the engaged-flag check fires.
+    // libstdc++'s default-constructed std::optional<int> leaves that
+    // payload bytewise-uninitialised as a deliberate optimisation —
+    // only the engaged byte is zeroed by the default ctor — so the
+    // speculative load reads undefined memory and valgrind reports
+    // "Conditional jump or move depends on uninitialised value(s)"
+    // (weekly-valgrind CI run 26408214950, hits proxy_transaction.cc:3680
+    // via ProcessHeadersRetryDecision()'s nullopt-default call site).
+    // Reading via plain bool + int below keeps every downstream comparison
+    // on values whose every byte is defined, regardless of optimiser
+    // choices about branchless eval.
+    const bool has_explicit_pushback = explicit_pushback_ms.has_value();
+    int explicit_pushback_value = 0;
+    if (has_explicit_pushback) {
+        explicit_pushback_value = *explicit_pushback_ms;
+    }
+
     // gRPC-Web bridge decode failure is terminal. The inbound bytes
     // are corrupted (or truncated mid-stream) — replay would
     // deterministically re-fail and waste an upstream attempt. Gate
@@ -3461,8 +3481,8 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
     // that bypasses MaybeTriggerGrpcTrailerStatusRetry MUST report
     // the breaker itself.
     const bool terminal_pushback =
-        (explicit_pushback_ms.has_value() &&
-         *explicit_pushback_ms == RetryPolicy::PUSHBACK_TERMINAL_SENTINEL);
+        has_explicit_pushback &&
+        explicit_pushback_value == RetryPolicy::PUSHBACK_TERMINAL_SENTINEL;
 
     // Streaming-only intent: fire TombstonePreBodyHeadersForRetry_() only
     // if both (a) the streaming preconditions hold AND (b) ShouldRetry
@@ -3677,8 +3697,8 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
         // The sentinel-encoded "terminal" case never reaches here — the
         // should_retry gate above already short-circuited.
         const auto delay =
-            (explicit_pushback_ms.has_value() && *explicit_pushback_ms >= 0)
-                ? std::chrono::milliseconds(*explicit_pushback_ms)
+            (has_explicit_pushback && explicit_pushback_value >= 0)
+                ? std::chrono::milliseconds(explicit_pushback_value)
                 : ((attempt_ <= 1 && is_transient_connection_failure)
                        ? std::chrono::milliseconds(0)
                        : retry_policy_.BackoffDelay(attempt_));
