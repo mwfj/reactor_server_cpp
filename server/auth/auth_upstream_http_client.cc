@@ -255,10 +255,23 @@ void UpstreamHttpClient::ApplyOutboundTraceContext(Request& req) {
     // concurrent SIGHUP that swaps `ObservabilityManager::propagator_`
     // cannot free the composite between strip and inject — we hold a
     // reference for this call's duration.
+    // Unwrap the optional ONCE via a raw pointer. GCC at -O1 generates
+    // branchless `has_value() && opt-><field> <relop> X` evaluation that
+    // speculatively loads the optional's payload BEFORE the engaged-flag
+    // check fires. libstdc++'s default-constructed std::optional<T>
+    // deliberately leaves the payload bytewise-uninitialised (only the
+    // engaged byte is zeroed), so the speculative load reads undefined
+    // memory and valgrind reports "Conditional jump depends on
+    // uninitialised value(s)" — see the parallel fix at
+    // ProxyTransaction::MaybeRetry. Pointer dereference is always
+    // branchful (the compiler must not speculatively null-deref), so once
+    // `ictx` gates the access, the optional's payload is only read when
+    // it's actually engaged. `&*opt` is a compile-time offset computation,
+    // not a payload load — safe under the same branchless-eval rule.
+    const OBSERVABILITY_NAMESPACE::IssueTraceContext* ictx =
+        req.issue_ctx.has_value() ? &*req.issue_ctx : nullptr;
     const OBSERVABILITY_NAMESPACE::Propagator* propagator =
-        (req.issue_ctx.has_value() && req.issue_ctx->propagator)
-            ? req.issue_ctx->propagator.get()
-            : nullptr;
+        (ictx && ictx->propagator) ? ictx->propagator.get() : nullptr;
     OBSERVABILITY_NAMESPACE::Propagator::StripAllKnownTraceHeaders(req.headers);
     // Defense-in-depth gate: inject only when (a) `local` is valid AND
     // (b) a Tracer is bound. The Tracer field is the caller's contract
@@ -273,17 +286,15 @@ void UpstreamHttpClient::ApplyOutboundTraceContext(Request& req) {
     // See `auth_manager.cc`'s IssueTraceContext builder for the local-
     // span-id precedence (auth.idp_check span → inbound SERVER span →
     // fresh synthesized SpanContext with sampled=0 inherited).
-    if (req.issue_ctx.has_value()
-        && req.issue_ctx->local.IsValid()
-        && req.issue_ctx->tracer != nullptr) {
+    if (ictx && ictx->local.IsValid() && ictx->tracer != nullptr) {
         if (propagator) {
-            propagator->Inject(req.issue_ctx->local, req.headers);
+            propagator->Inject(ictx->local, req.headers);
         } else {
             // Stack-local W3C instance is stateless — vtable pointer
             // assignment, no allocation. Falls back to W3C-only when
             // no propagator is bound on `issue_ctx`.
             OBSERVABILITY_NAMESPACE::W3CPropagator{}.Inject(
-                req.issue_ctx->local, req.headers);
+                ictx->local, req.headers);
         }
     }
 }
