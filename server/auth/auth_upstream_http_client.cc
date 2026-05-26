@@ -255,19 +255,16 @@ void UpstreamHttpClient::ApplyOutboundTraceContext(Request& req) {
     // concurrent SIGHUP that swaps `ObservabilityManager::propagator_`
     // cannot free the composite between strip and inject — we hold a
     // reference for this call's duration.
-    // Unwrap the optional ONCE via a raw pointer. GCC at -O1 generates
-    // branchless `has_value() && opt-><field> <relop> X` evaluation that
-    // speculatively loads the optional's payload BEFORE the engaged-flag
-    // check fires. libstdc++'s default-constructed std::optional<T>
-    // deliberately leaves the payload bytewise-uninitialised (only the
-    // engaged byte is zeroed), so the speculative load reads undefined
-    // memory and valgrind reports "Conditional jump depends on
-    // uninitialised value(s)" — see the parallel fix at
-    // ProxyTransaction::MaybeRetry. Pointer dereference is always
-    // branchful (the compiler must not speculatively null-deref), so once
-    // `ictx` gates the access, the optional's payload is only read when
-    // it's actually engaged. `&*opt` is a compile-time offset computation,
-    // not a payload load — safe under the same branchless-eval rule.
+    // Unwrap the optional via a raw pointer alias so the inline
+    // `has_value() && opt-><field> <relop> X` pattern can never be lowered
+    // to a branchless `cmov` with a speculative load of the optional's
+    // payload. libstdc++ leaves a default-constructed std::optional<T>'s
+    // payload bytewise-uninitialised, so any speculative load triggers a
+    // valgrind "Conditional jump depends on uninitialised value(s)"
+    // report. Pointer dereference is the only language-level barrier:
+    // speculatively loading via a possibly-null pointer would segfault
+    // on the null path, so the compiler MUST branch. `&*opt` is a
+    // compile-time offset computation, not a payload load.
     const OBSERVABILITY_NAMESPACE::IssueTraceContext* ictx =
         req.issue_ctx.has_value() ? &*req.issue_ctx : nullptr;
     const OBSERVABILITY_NAMESPACE::Propagator* propagator =

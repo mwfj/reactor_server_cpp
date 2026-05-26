@@ -3435,25 +3435,21 @@ bool ProxyTransaction::MaybeRetry(RetryPolicy::RetryCondition condition,
     // covers every caller path uniformly.
     if (cancelled_ || IsKilledForShutdown()) return false;
 
-    // Unwrap the optional pushback ONCE into plain locals. GCC at -O1
-    // (the weekly-valgrind compile flag set) generates branchless code
-    // for the inline `has_value() && *opt <relop> X` pattern: it loads
-    // the optional's int payload BEFORE the engaged-flag check fires.
-    // libstdc++'s default-constructed std::optional<int> leaves that
-    // payload bytewise-uninitialised as a deliberate optimisation —
-    // only the engaged byte is zeroed by the default ctor — so the
-    // speculative load reads undefined memory and valgrind reports
-    // "Conditional jump or move depends on uninitialised value(s)"
-    // (weekly-valgrind CI run 26408214950, hits proxy_transaction.cc:3680
-    // via ProcessHeadersRetryDecision()'s nullopt-default call site).
-    // Reading via plain bool + int below keeps every downstream comparison
-    // on values whose every byte is defined, regardless of optimiser
-    // choices about branchless eval.
-    const bool has_explicit_pushback = explicit_pushback_ms.has_value();
-    int explicit_pushback_value = 0;
-    if (has_explicit_pushback) {
-        explicit_pushback_value = *explicit_pushback_ms;
-    }
+    // Unwrap the optional via a raw pointer alias so the inline
+    // `has_value() && *opt <relop> X` pattern can never be lowered to a
+    // branchless `cmov` with a speculative load of the optional's payload.
+    // libstdc++ leaves a default-constructed std::optional<int>'s payload
+    // bytewise-uninitialised, so any speculative load triggers a valgrind
+    // "Conditional jump depends on uninitialised value(s)" report.
+    // Pointer dereference is the only language-level barrier here:
+    // speculatively loading via a possibly-null pointer would segfault
+    // on the null path, so the compiler MUST branch. `&*opt` is a
+    // compile-time offset computation, not a payload load.
+    const int* explicit_pushback_ptr =
+        explicit_pushback_ms.has_value() ? &*explicit_pushback_ms : nullptr;
+    const bool has_explicit_pushback = (explicit_pushback_ptr != nullptr);
+    const int explicit_pushback_value =
+        explicit_pushback_ptr ? *explicit_pushback_ptr : 0;
 
     // gRPC-Web bridge decode failure is terminal. The inbound bytes
     // are corrupted (or truncated mid-stream) — replay would
