@@ -36,36 +36,144 @@ ConnectionHandler::~ConnectionHandler() {
 
 void ConnectionHandler::AttachTransportObservability(
         OBSERVABILITY_NAMESPACE::ObservabilityManager* mgr) {
-    if (net_active_incremented_) return;
     if (mgr == nullptr) return;
-    net_active_incremented_ = true;  // set before side effects (mirrors bound_once_ pattern)
-    const auto& cat = mgr->catalog();
-    net_active_counter_     = cat.reactor_net_connections_active;
-    net_accepted_counter_   = cat.reactor_net_connections_accepted;
-    http_active_counter_    = cat.reactor_http_connections_active;
-    tls_handshakes_counter_ = cat.reactor_tls_handshakes;
-    // Release-store: publishes the four preceding pointer writes to any
-    // socket-worker thread that later acquire-loads obs_attached_. Without
-    // this, the cross-thread happens-before edge from NetServer's EnQueue
-    // runs the wrong way (EnQueue happens BEFORE AttachTransportObservability
-    // in the accept-dispatcher call sequence) and the worker's read of
-    // http_active_counter_ races with this write. Plain bool writes / reads
-    // would be TSan-flagged even if benign on x86.
-    obs_attached_.store(true, std::memory_order_release);
-    if (net_active_counter_   != nullptr) net_active_counter_->Add(1.0, {});
-    if (net_accepted_counter_ != nullptr) net_accepted_counter_->Add(1.0, {});
+
+    // First-call work: cache instrument pointers, publish via
+    // obs_attached_=true, and emit the accept-time +1s. Idempotent —
+    // a defensive second call short-circuits this block but still
+    // runs the stash drain below in case a worker stashed between
+    // the first and second invocation.
+    if (!net_active_incremented_) {
+        net_active_incremented_ = true;  // set before side effects (mirrors bound_once_ pattern)
+        const auto& cat = mgr->catalog();
+        net_active_counter_     = cat.reactor_net_connections_active;
+        net_accepted_counter_   = cat.reactor_net_connections_accepted;
+        http_active_counter_    = cat.reactor_http_connections_active;
+        tls_handshakes_counter_ = cat.reactor_tls_handshakes;
+        // Release-store: publishes the four preceding pointer writes to any
+        // socket-worker thread that later acquire-loads obs_attached_. Without
+        // this, the cross-thread happens-before edge from NetServer's EnQueue
+        // runs the wrong way (EnQueue happens BEFORE AttachTransportObservability
+        // in the accept-dispatcher call sequence) and the worker's read of
+        // http_active_counter_ races with this write. Plain bool writes / reads
+        // would be TSan-flagged even if benign on x86.
+        obs_attached_.store(true, std::memory_order_release);
+        if (net_active_counter_   != nullptr) net_active_counter_->Add(1.0, {});
+        if (net_accepted_counter_ != nullptr) net_accepted_counter_->Add(1.0, {});
+    }
+
+    // Drain any protocol label the worker stashed before obs_attached_
+    // became visible. The exchange MUST happen AFTER the release-store
+    // above so a worker reaching its post-stash recheck observes
+    // obs_attached_=true and arbitrates correctly. Replay on the worker
+    // dispatcher to keep http_protocol_label_ single-writer (race-free
+    // vs concurrent MarkApplicationProtocolConfirmed / HandOffToWebSocket
+    // calls that also run on the worker).
+    //
+    // Pre-load shared_from_this() BEFORE the exchange so a throw
+    // (`std::bad_weak_ptr` if the connection isn't shared_ptr-managed)
+    // does not consume the stash with no rollback. If the lookup
+    // succeeds AND we can queue, only then do we take ownership of the
+    // label via exchange.
+    std::weak_ptr<ConnectionHandler> weak_self;
+    try {
+        weak_self = shared_from_this();
+    } catch (const std::bad_weak_ptr&) {
+        // Caller invoked attach without owning the connection via a
+        // shared_ptr. The stash drain is best-effort; leave the label
+        // in the slot so a future attach call (or no one) sees it.
+        // Both branches (no drain / late drain) are race-correct.
+        logging::Get()->warn(
+            "AttachTransportObservability: shared_from_this() failed; "
+            "stash drain skipped fd={}", fd());
+        return;
+    }
+    if (!event_dispatcher_) {
+        logging::Get()->warn(
+            "AttachTransportObservability: event_dispatcher_ is null; "
+            "stash drain skipped fd={}", fd());
+        return;
+    }
+    const char* stashed = pending_http_protocol_label_.exchange(
+        nullptr, std::memory_order_acquire);
+    if (stashed == nullptr) return;
+    event_dispatcher_->EnQueue([weak_self, stashed]() {
+        if (auto self = weak_self.lock()) {
+            // MarkApplicationProtocolConfirmed's `ws_handoff_done_`
+            // check at the top suppresses this publish if a
+            // HandOffToWebSocket happened on this worker between the
+            // exchange above and this lambda firing — otherwise we'd
+            // bump http/1.1 for a connection that is now a WebSocket.
+            self->MarkApplicationProtocolConfirmed(stashed);
+        }
+    });
 }
 
 void ConnectionHandler::MarkApplicationProtocolConfirmed(
         const char* protocol_label) {
     if (protocol_label == nullptr) return;
+    // Suppress publish once the connection has been committed to
+    // WebSocket — a late EnQueued replay arriving after the handoff
+    // would otherwise +1 the http/1.1 gauge for a connection that is
+    // already a WebSocket. HandOffToWebSocket sets ws_handoff_done_
+    // before doing anything else; both it and this function run on the
+    // same worker dispatcher, so the acquire-load here pairs with the
+    // release-store there.
+    if (ws_handoff_done_.load(std::memory_order_acquire)) return;
     // Acquire-load — pairs with AttachTransportObservability's release-
     // store so the pointer fields below are visible on this thread.
-    // When false, AttachTransportObservability never ran (observability
-    // disabled OR accept-time call hadn't completed yet); the counter
-    // pointers stay nullptr semantics — short-circuit to keep behavior
-    // identical to "no observability".
-    if (!obs_attached_.load(std::memory_order_acquire)) return;
+    // When false, the accept-dispatcher's attach has not finished
+    // publishing the counter pointers. Returning early would silently
+    // drop the gauge bump on fast-parsed connections where the worker
+    // outpaces the accept dispatcher (issue #43). Stash the label so
+    // attach replays it post-publish; recheck + take-back covers the
+    // window where attach completed between our load and our stash.
+    if (!obs_attached_.load(std::memory_order_acquire)) {
+        const char* expected = nullptr;
+        if (!pending_http_protocol_label_.compare_exchange_strong(
+                expected, protocol_label,
+                std::memory_order_release,
+                std::memory_order_relaxed)) {
+            // Another stash already in flight; first wins. Today the
+            // invariant is one Mark call per connection (H1 keep-alive
+            // re-confirms use the same literal), so `expected` always
+            // equals `protocol_label` here. A different literal means a
+            // future code path is racing two distinct protocol labels —
+            // a real bug surface; log so it doesn't fail silently.
+            if (expected != nullptr && protocol_label != expected) {
+                logging::Get()->error(
+                    "MarkApplicationProtocolConfirmed CAS-fail with label "
+                    "mismatch — stashed={}, dropped={}, fd={}",
+                    expected, protocol_label, fd());
+            }
+            return;
+        }
+        // Race recheck: if attach's exchange already ran (and got nullptr)
+        // before our stash landed, it won't run again and won't see our
+        // stash. Take it back and publish inline on this worker thread.
+        if (!obs_attached_.load(std::memory_order_acquire)) {
+            return;  // attach hasn't run — its post-store exchange will pick this up
+        }
+        const char* taken = pending_http_protocol_label_.exchange(
+            nullptr, std::memory_order_acquire);
+        if (taken == nullptr) {
+            return;  // attach grabbed our stash; replay will fire via EnQueue
+        }
+        // taken must equal protocol_label: pending_http_protocol_label_ is
+        // single-writer-via-CAS (this function) plus drain-readers
+        // (Attach and HandOffToWebSocket); none of the drainers write a
+        // non-null value back. If a future feature adds another writer,
+        // log the divergence so the silent override is observable.
+        if (taken != protocol_label) {
+            logging::Get()->error(
+                "MarkApplicationProtocolConfirmed take-back saw foreign "
+                "label — taken={}, expected={}, fd={}",
+                taken, protocol_label, fd());
+        }
+        protocol_label = taken;
+        // Fall through to publish inline (we're on the worker thread, so
+        // http_protocol_label_ writes below are single-writer).
+    }
     if (http_protocol_label_ != nullptr) {
         // Same-label re-confirm is normal: H1 keep-alive calls this on every
         // headers_complete. Different label is a real bug (protocol change
@@ -85,6 +193,18 @@ void ConnectionHandler::MarkApplicationProtocolConfirmed(
 }
 
 void ConnectionHandler::HandOffToWebSocket() {
+    // Suppress any late-arriving Mark replay before doing anything else.
+    // Set the flag FIRST so a racing MarkApplicationProtocolConfirmed
+    // (running on this same worker, serialized through the dispatcher
+    // loop, so 'racing' is really 'queued behind us') observes the
+    // commitment-to-WS via acquire-load and short-circuits.
+    ws_handoff_done_.store(true, std::memory_order_release);
+    // Also drain the pending stash so a not-yet-run Attach skips its
+    // EnQueue path. Best-effort optimisation — if Attach has already
+    // taken the stash and queued the replay, the ws_handoff_done_ check
+    // at the top of MarkApplicationProtocolConfirmed catches it.
+    pending_http_protocol_label_.exchange(nullptr, std::memory_order_acq_rel);
+
     // Acquire-load — same publication contract as MarkApplicationProtocolConfirmed.
     if (!obs_attached_.load(std::memory_order_acquire)) return;
     if (http_protocol_label_ == nullptr) return;

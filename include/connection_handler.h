@@ -142,6 +142,31 @@ private:
     // so the dtor can issue a matching -1 against the SAME labeled
     // series without per-connection string allocation.
     const char* http_protocol_label_ = nullptr;
+    // Stash slot for MarkApplicationProtocolConfirmed when it loses the
+    // race vs AttachTransportObservability (i.e. headers parsed on the
+    // worker thread before the accept dispatcher publishes the
+    // observability pointers). Late-running AttachTransportObservability
+    // exchanges this slot post-publish and EnQueues a replay on the
+    // worker dispatcher so the gauge bump still lands.
+    //
+    // Concurrent access model: BOTH threads read and write.
+    //   - Worker: CAS(nullptr → label) on stash; exchange(nullptr) on take-back.
+    //   - Accept dispatcher: exchange(nullptr) post-publish to drain.
+    //   - Worker: exchange(nullptr) in HandOffToWebSocket to suppress the
+    //     replay path for connections about to become WebSockets.
+    // Arbitration is via the exchange's total-order semantics on this
+    // single atomic — exactly one site observes a non-null value per
+    // stash event.
+    std::atomic<const char*> pending_http_protocol_label_{nullptr};
+
+    // Set by HandOffToWebSocket to suppress any late EnQueued replay of
+    // MarkApplicationProtocolConfirmed: once the connection has been
+    // committed to WebSocket, the http/1.1 gauge MUST NOT be bumped
+    // even if a stash drained successfully and the replay was already
+    // queued. Both HandOffToWebSocket and the replay (via Mark) run on
+    // the same worker dispatcher, so program order on that thread plus
+    // release/acquire on this flag arbitrate the race.
+    std::atomic<bool> ws_handoff_done_{false};
     OBSERVABILITY_NAMESPACE::UpDownCounter* http_active_counter_  = nullptr;
     OBSERVABILITY_NAMESPACE::Counter*       tls_handshakes_counter_ = nullptr;
 public:
@@ -209,6 +234,12 @@ public:
         read_pump_paused_.store(false, std::memory_order_release);
         close_on_resume_.store(false, std::memory_order_release);
         has_pending_reads_.store(false, std::memory_order_release);
+        // Inbound observability state — clear so a future code path
+        // that calls Mark / HandOff on a recycled outbound connection
+        // (today no such path exists) cannot inherit the prior
+        // borrower's stash or commitment flag.
+        pending_http_protocol_label_.store(nullptr, std::memory_order_release);
+        ws_handoff_done_.store(false, std::memory_order_release);
     }
     // Dispatcher-thread-only for reuse validation.
     size_t InputBufferSize() const { return input_bf_.Size(); }

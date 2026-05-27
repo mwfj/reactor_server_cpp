@@ -23,24 +23,29 @@ name: Weekly Valgrind
 # valgrind the 10-50x slowdown collapses their timing assertions. The
 # protocol / lifecycle suites carry the high-value memory-safety signal.
 #
-# Topology: sharded into 4 parallel matrix jobs. The previous single
+# Topology: sharded into 6 parallel matrix jobs. The original single
 # sequential job consumed the entire 6h GitHub job cap on the `auth`
 # umbrella alone (without ever finishing), starving every suite
-# scheduled after it. The shards keep critical-path wall time well
-# under 30 min and let an individual shard hang without blocking the
-# others (`fail-fast: false`). Per-shard 4h cap catches hangs while
-# leaving plenty of buffer for the slowest expected shard (~10 min
-# observed locally; CI is ~1.5-2x slower).
+# scheduled after it. A first 4-shard split brought critical-path wall
+# time down but left `auth-crypto` at 78 min (jwks alone 23 min);
+# splitting that one shard 3 ways drops the critical path to ~25 min.
+# `fail-fast: false` so an individual shard hanging or finding an
+# error doesn't cancel the others. Per-shard 4h cap catches hangs
+# while leaving plenty of buffer.
 #
 # Shard composition:
-#   - `protocol-fast`: lifecycle + parser + small unit tests
-#     (~4 min local, expect ~6-8 min on GitHub runner).
-#   - `proxy-heavy`: upstream-pool-heavy + auth_intro (the single
-#     longest auth sub-suite — moved out of `auth-crypto` for balance).
-#   - `auth-crypto`: auth umbrella minus the three integration sub-
-#     suites whose HTTP plumbing is already covered upstream
-#     (`auth2`, `auth_reload`, `auth_multi`). Loss of valgrind-unique
-#     coverage on those is bounded — see the table in PR #42 follow-up.
+#   - `protocol-fast`: lifecycle + parser + small unit tests.
+#   - `proxy-mixed`: upstream-pool-heavy + the longest auth integration
+#     suite (`auth_intro` — distinct from the `intro_client` unit suite
+#     that lives in the auth-intro shard below). The `-mixed` name
+#     flags the cross-theme content so contributors following the
+#     'pick the shard whose theme matches' convention see the exception.
+#   - `auth-jwks` / `auth-mgr` / `auth-intro`: auth umbrella split 3
+#     ways by measured per-suite cost (jwks/intro_client/auth_mgr are
+#     the heavy hitters; tiny suites distributed for balance).
+#     `auth2`, `auth_reload`, `auth_multi` are dropped because their
+#     HTTP plumbing is already covered upstream; `auth_race` is
+#     dropped per the race-suite-under-Valgrind exclusion.
 #   - `observability`: all obs_* suites — every one is small enough
 #     that the whole family fits in one shard.
 #
@@ -81,15 +86,28 @@ jobs:
               basic lru_cache http http2 ws tls cli route upstream h2_upstream
               rate_limit dns h2_trailer grpc_obs grpc_web_edge
               introspection_cache
-          - shard: proxy-heavy
+          # Renamed from `proxy-heavy` to signal that this shard packs
+          # one auth integration suite (`auth_intro`) alongside the
+          # upstream-heavy ones — operators following the
+          # "pick the shard whose theme matches" convention should see
+          # the mixed grouping from the name.
+          - shard: proxy-mixed
             suites: >-
               circuit_breaker proxy streaming_request grpc grpc_proxy grpc_web
               auth_intro
-          - shard: auth-crypto
+          # Auth umbrella split into 3 by measured CI per-suite wall-clock
+          # (run 26460686695): jwks 23m, intro_client 16m, auth_mgr 14m,
+          # jwt 7m dominate the budget. Greedy LPT balances each shard at
+          # ~21min suites + 2min build = ~23min total.
+          - shard: auth-jwks
             suites: >-
-              auth_foundation hrauth auth_mgr auth_fail auth_ws
-              jwt jwks oidc intro_client
-              router_async auth_observability
+              jwks auth_foundation hrauth
+          - shard: auth-mgr
+            suites: >-
+              auth_mgr jwt oidc router_async
+          - shard: auth-intro
+            suites: >-
+              intro_client auth_ws auth_fail auth_observability
           - shard: observability
             suites: >-
               obs_foundation obs_tracer obs_metrics obs_mgr obs_propagator
@@ -101,6 +119,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev valgrind
+      # Per DEVELOPMENT_RULES.md "CI workflow maintenance": every Linux
+      # CI job wraps the build in ccache-action with per-dimension keys.
+      # All 6 sharded matrix jobs build identical valgrind-flagged
+      # binaries, so they share the single `ccache-linux-valgrind` key.
+      # The sanitizer-class 500M cap matches the ASan/TSan jobs in
+      # ci.yml — valgrind builds carry similar debug-info bloat.
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ccache-linux-valgrind
+          max-size: 500M
+          create-symlink: true
       - name: Build (debug + frame pointers — valgrind needs accurate stacks)
         run: |
           make -j$(nproc) \
