@@ -93,6 +93,20 @@ void AsyncPendingState::ArmResume(
             cb_to_fire = std::move(resume_cb_);
             payload_to_fire = std::move(result_slot_);
             completion_pending_ = false;
+        } else if (cancelled_.load(std::memory_order_relaxed)) {
+            // TripCancel ran BEFORE us — at that point resume_cb_ was
+            // empty so TripCancel's own clear was a no-op, and no
+            // Complete is expected to follow (the upstream cancel
+            // propagation purges queued work silently per the comment
+            // in TripCancel). Without this clear, the resume_cb_→state
+            // self-cycle the move-on-fire pattern would otherwise
+            // resolve stays intact, leaking the state plus any
+            // captured Span / IssueTraceContext. Bookkeeping is
+            // already covered by the decrement_owed_ hand-off above
+            // (TripCancel sets it when active_counter_ wasn't wired;
+            // ArmResume consumes it on wire-in), so dropping
+            // resume_cb_ here does NOT leak active_requests_.
+            resume_cb_ = nullptr;
         }
     }
     if (consume_now) {
