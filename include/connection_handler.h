@@ -135,6 +135,10 @@ private:
     // completion path) acquire-load before touching the pointers.
     std::atomic<bool> obs_attached_{false};
     bool net_active_incremented_ = false;
+    // Separate latch for the monotonic accepted Counter — bumped by
+    // RecordAcceptedConnection before the fast-close guard, independent of
+    // the net_active_incremented_ latch that gates the active gauge +1/-1.
+    bool net_accepted_incremented_ = false;
     OBSERVABILITY_NAMESPACE::UpDownCounter* net_active_counter_   = nullptr;
     OBSERVABILITY_NAMESPACE::Counter*       net_accepted_counter_ = nullptr;
     // Null when no application protocol has been confirmed yet. Holds
@@ -319,14 +323,22 @@ public:
 
     bool IsTimeOut(std::chrono::seconds) const;
 
+    // Bumps the monotonic `reactor.net.connections.accepted` Counter +1 on
+    // first call (idempotent). Called before the fast-close guard in
+    // HttpServer::HandleNewConnection so a connection the kernel accepted is
+    // always counted, even when it closes before protocol setup. Never emits
+    // the active gauge — that is AttachTransportObservability's job, gated on
+    // the connection surviving the guard.
+    void RecordAcceptedConnection(OBSERVABILITY_NAMESPACE::ObservabilityManager* mgr);
     // Transport-level observability wiring. Idempotent — second calls
     // are silently ignored so accept paths that retry stay safe. Caches
     // catalog instrument pointers under the assumption that the
     // ObservabilityManager outlives this connection (every ConnectionHandler
     // is destroyed before the ObservabilityManager via the documented
-    // four-phase shutdown). 
-    // Bumps `reactor.net.connections.active` +1 and `reactor.net.connections.accepted` +1 on first call; 
-    // the matching -1 against the active gauge fires from ~ConnectionHandler.
+    // four-phase shutdown).
+    // Bumps `reactor.net.connections.active` +1 on first call; the matching
+    // -1 against the active gauge fires from ~ConnectionHandler. The accepted
+    // Counter is emitted separately by RecordAcceptedConnection.
     void AttachTransportObservability(OBSERVABILITY_NAMESPACE::ObservabilityManager* mgr);
     // Called once when the L7 protocol becomes known (HTTP/1.1 after
     // first parse, HTTP/2 after preface accept). 
