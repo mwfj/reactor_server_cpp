@@ -2749,21 +2749,27 @@ void TestReloadAcceptsPidFile() {
 void TestHelpIncludesReload() {
     std::cout << "\n[TEST] CliParser: help text includes 'reload'..." << std::endl;
 
-    // Run reactor_server --help (or help subcommand) and capture output.
-    // We redirect stdout to a pipe so we can inspect it.
-    std::string cmd = "./server_runner help 2>&1";
-    FILE* fp = popen(cmd.c_str(), "r");
-    std::string output;
-    if (fp) {
-        char buf[256];
-        while (fgets(buf, sizeof(buf), fp)) output += buf;
-        pclose(fp);
+    // Call CliParser::PrintUsage() directly and capture std::cout in-process.
+    // This exercises the SAME usage text the `help` subcommand prints, without
+    // shelling out to ./server_runner — the old popen() form coupled this unit
+    // test to a separately-built binary's presence, the current working
+    // directory, and that binary's freshness, so it spuriously failed whenever
+    // only test_runner had been rebuilt (the help text itself was never broken).
+    std::ostringstream captured;
+    std::streambuf* prev = std::cout.rdbuf(captured.rdbuf());
+    try {
+        CliParser::PrintUsage("reactor_server");
+    } catch (...) {
+        std::cout.rdbuf(prev);  // restore before rethrow so failures still print
+        throw;
     }
+    std::cout.rdbuf(prev);  // restore before RecordTest emits to the real stdout
 
+    const std::string output = captured.str();
     bool has_reload = (output.find("reload") != std::string::npos);
     TestFramework::RecordTest("CliParser: help text includes 'reload'",
                               has_reload,
-                              has_reload ? "" : "Help output does not mention 'reload'",
+                              has_reload ? "" : "PrintUsage output does not mention 'reload'",
                               CLI_CATEGORY);
 }
 

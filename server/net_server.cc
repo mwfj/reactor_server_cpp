@@ -460,6 +460,15 @@ void NetServer::HandleNewConnection(std::unique_ptr<SocketHandler> cilent_sock){
         auto dispatcher = socket_dispatchers_[idx];
         dispatcher->EnQueue([weak_conn, dispatcher]() {
             if (auto c = weak_conn.lock()) {
+                // Skip timer registration for a connection that already
+                // started closing. The close path EnQueues
+                // RemoveTimerConnectionIfMatch, which no-ops on a
+                // not-yet-registered conn; if that removal lost the race and
+                // ran before this AddConnection, registering now would strand
+                // the closed handler in the timer map until the idle scan
+                // (or, with idle timeout disabled, until shutdown). is_closing_
+                // is a one-way latch, so a closing conn never needs scanning.
+                if (c->IsClosing()) return;
                 dispatcher->AddConnection(c);
             }
         });

@@ -20,9 +20,10 @@ ConnectionHandler::ConnectionHandler(std::shared_ptr<Dispatcher> _dispatcher, st
 // Out-of-line destructor: unique_ptr<TlsConnection> requires complete type.
 // TlsConnection is forward-declared in the header; full definition is available here.
 ConnectionHandler::~ConnectionHandler() {
-    // Symmetric decrements for the accept-time +1 and any
-    // protocol-confirmed +1 still in flight. Run unconditionally — the
-    // latch flag protects against double-decrement, and operating on a
+    // Symmetric -1 for the net.connections.active +1 and any
+    // protocol-confirmed +1 still in flight. The monotonic accepted
+    // Counter (RecordAcceptedConnection) has no -1. Run unconditionally —
+    // the latch flag protects against double-decrement, and operating on a
     // cached instrument pointer keeps the dtor independent of whether
     // the manager's catalog has been swapped since AttachTransportObservability.
     if (net_active_incremented_ && net_active_counter_ != nullptr) {
@@ -34,23 +35,43 @@ ConnectionHandler::~ConnectionHandler() {
     }
 }
 
+void ConnectionHandler::RecordAcceptedConnection(
+        OBSERVABILITY_NAMESPACE::ObservabilityManager* mgr) {
+    if (mgr == nullptr) return;
+    // Monotonic Counter — bumped once per accepted connection, never
+    // decremented. Kept separate from the active-gauge publish in
+    // AttachTransportObservability so this fires BEFORE the fast-close
+    // guard in HttpServer::HandleNewConnection (the connection was
+    // genuinely accepted by the kernel) WITHOUT publishing
+    // net.connections.active for a connection that may never enter
+    // http_connections_ — an active +1 there would be balanced only by
+    // ~ConnectionHandler, which the timer-map reap can defer, surfacing a
+    // phantom active connection on /metrics.
+    if (net_accepted_incremented_) return;
+    net_accepted_incremented_ = true;
+    net_accepted_counter_ = mgr->catalog().reactor_net_connections_accepted;
+    if (net_accepted_counter_ != nullptr) net_accepted_counter_->Add(1.0, {});
+}
+
 void ConnectionHandler::AttachTransportObservability(
         OBSERVABILITY_NAMESPACE::ObservabilityManager* mgr) {
     if (mgr == nullptr) return;
 
     // First-call work: cache instrument pointers, publish via
-    // obs_attached_=true, and emit the accept-time +1s. Idempotent —
-    // a defensive second call short-circuits this block but still
-    // runs the stash drain below in case a worker stashed between
-    // the first and second invocation.
+    // obs_attached_=true, and emit the net.connections.active +1.
+    // Idempotent — a defensive second call short-circuits this block but
+    // still runs the stash drain below in case a worker stashed between
+    // the first and second invocation. The accepted Counter is emitted
+    // separately by RecordAcceptedConnection; this method runs only for
+    // connections that survive the fast-close guard, so the active gauge
+    // is never published for a connection that won't be tracked.
     if (!net_active_incremented_) {
         net_active_incremented_ = true;  // set before side effects (mirrors bound_once_ pattern)
         const auto& cat = mgr->catalog();
         net_active_counter_     = cat.reactor_net_connections_active;
-        net_accepted_counter_   = cat.reactor_net_connections_accepted;
         http_active_counter_    = cat.reactor_http_connections_active;
         tls_handshakes_counter_ = cat.reactor_tls_handshakes;
-        // Release-store: publishes the four preceding pointer writes to any
+        // Release-store: publishes the three preceding pointer writes to any
         // socket-worker thread that later acquire-loads obs_attached_. Without
         // this, the cross-thread happens-before edge from NetServer's EnQueue
         // runs the wrong way (EnQueue happens BEFORE AttachTransportObservability
@@ -58,8 +79,7 @@ void ConnectionHandler::AttachTransportObservability(
         // http_active_counter_ races with this write. Plain bool writes / reads
         // would be TSan-flagged even if benign on x86.
         obs_attached_.store(true, std::memory_order_release);
-        if (net_active_counter_   != nullptr) net_active_counter_->Add(1.0, {});
-        if (net_accepted_counter_ != nullptr) net_accepted_counter_->Add(1.0, {});
+        if (net_active_counter_ != nullptr) net_active_counter_->Add(1.0, {});
     }
 
     // Drain any protocol label the worker stashed before obs_attached_
