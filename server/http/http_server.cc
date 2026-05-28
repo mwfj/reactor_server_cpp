@@ -4603,19 +4603,27 @@ void HttpServer::SafeNotifyWsClose(const std::shared_ptr<HttpConnectionHandler>&
 }
 
 void HttpServer::HandleNewConnection(std::shared_ptr<ConnectionHandler> conn) {
+    // Wire transport-level observability counters BEFORE the fast-close
+    // early-exit below. The connection has been accepted by the kernel
+    // (NetServer::HandleNewConnection just returned from accept()), so the
+    // `reactor.net.connections.accepted` Counter must reflect it regardless
+    // of whether the peer races us to close. The previous ordering — early-
+    // exit first, attach second — silently dropped the +1 in the window
+    // where the socket worker dispatcher fired CallCloseCb between
+    // RegisterCallbacks (epoll_ctl_add) and this callback. The matching
+    // `reactor.net.connections.active` -1 still fires from ~ConnectionHandler
+    // gated on `net_active_incremented_`, preserving gauge balance.
+    conn->AttachTransportObservability(observability_manager_.get());
+
     // Guard: if the connection already closed (fast disconnect between
     // RegisterCallbacks enabling epoll and new_conn_callback running here),
-    // skip entirely. Inserting a handler for a closed connection would leave
-    // stale state in http_connections_ (potentially under fd -1 after ReleaseFd).
+    // skip the protocol-detection setup. Inserting a handler for a closed
+    // connection would leave stale state in http_connections_ (potentially
+    // under fd -1 after ReleaseFd).
     if (conn->IsClosing()) {
         logging::Get()->debug("New connection already closing fd={}, skipping", conn->fd());
         return;
     }
-
-    // Wire transport-level observability counters. Idempotent and a no-op
-    // when no manager is installed; the matching -1 against
-    // reactor.net.connections.active fires from ~ConnectionHandler.
-    conn->AttachTransportObservability(observability_manager_.get());
 
     // NOTE: total_accepted_ and active_connections_ are NOT incremented here.
     // They are incremented at map-insertion points (pending_detection_ in this

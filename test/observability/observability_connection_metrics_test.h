@@ -481,16 +481,22 @@ inline void TestNetAcceptedIsMonotonic() {
             "reactor.net.connections.accepted");
 
         constexpr int N = 5;
-        // Send a real HTTP request and drain the response per connection.
-        // A bare connect+close races the accept dispatcher on slow CI
-        // runners — the RST can arrive before the accept callback fires,
-        // losing the +1 on `reactor.net.connections.accepted`. Driving a
-        // full request/response cycle forces the accept to complete
-        // before the close.
+        // Per-iteration polling: drive each connection through a full
+        // request/response cycle, then wait for ITS accept-counter +1 to
+        // land BEFORE opening the next. A batch-style "open all N, then
+        // poll once" loop loses races on heavily contended CI runners —
+        // ConnectTcp returns once the kernel's SYN/ACK handshake is done,
+        // but the userspace accept() that bumps the counter runs on a
+        // dispatcher thread that can be CPU-starved for seconds while
+        // sibling sanitizer jobs hog the runner. Per-iteration polling
+        // serializes accepts, adapts to whatever dispatcher cadence the
+        // runner allows, and pins any failure to the specific iteration
+        // whose accept never landed within its per-iter budget.
         const std::string req =
             "GET /h HTTP/1.1\r\n"
             "Host: localhost\r\n"
             "Connection: close\r\n\r\n";
+        int timed_out_iter = -1;
         for (int i = 0; i < N; ++i) {
             int fd = ConnectTcp(port);
             if (fd < 0) {
@@ -508,18 +514,30 @@ inline void TestNetAcceptedIsMonotonic() {
             }
             (void)DrainSocket(fd, 500);
             ::close(fd);
-        }
-        // Poll for the counter to reach N — the accept-time bump runs on
-        // the dispatcher thread, so even after the response drains there
-        // is a small visibility gap before the Snapshot picks it up.
-        {
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (std::chrono::steady_clock::now() < deadline) {
+
+            // Wait for this connection's +1 before starting the next one.
+            // 10 s per-iteration budget covers worst-case starvation on
+            // heavily contended shared runners (multiple sanitizer jobs +
+            // parallel test shards on a 2-4 core box); normal runs exit
+            // this loop in tens of milliseconds.
+            auto iter_deadline = std::chrono::steady_clock::now()
+                               + std::chrono::seconds(10);
+            bool seen = false;
+            while (std::chrono::steady_clock::now() < iter_deadline) {
                 auto snap_poll = fix.manager->meter_provider()->Snapshot();
                 double delta_poll = SumCounter(snap_poll,
                     "reactor.net.connections.accepted") - accepted_before;
-                if (delta_poll >= static_cast<double>(N)) break;
+                if (delta_poll >= static_cast<double>(i + 1)) {
+                    seen = true;
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (!seen) {
+                // Let the final assertion run so the recorded delta and
+                // the timed-out iteration index both reach the failure log.
+                timed_out_iter = i;
+                break;
             }
         }
 
@@ -533,6 +551,10 @@ inline void TestNetAcceptedIsMonotonic() {
         if (!pass) {
             err = "delta=" + std::to_string(accepted_delta) +
                   " expected>=" + std::to_string(N);
+            if (timed_out_iter >= 0) {
+                err += " (per-iter poll timed out at i="
+                     + std::to_string(timed_out_iter) + ")";
+            }
         }
         TestFramework::RecordTest(TAG, pass, err,
                                    TestFramework::TestCategory::OTHER);
