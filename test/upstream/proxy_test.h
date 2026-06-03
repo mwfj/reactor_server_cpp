@@ -4057,6 +4057,83 @@ void TestIntegrationBackoffDoesNotBlockOtherRequests() {
     }
 }
 
+// End-to-end coverage for an EOF-delimited upstream response (no Content-Length,
+// no Transfer-Encoding — body framed by connection close, as in HTTP/1.0 and
+// Connection: close upstreams). buffering="always" withholds the downstream
+// response until the upstream response completes on EOF, so this exercises the
+// full outbound peer-close -> codec EOF finalization -> buffered relay path.
+// Complements the deterministic issue #48 regression guard
+// (UpstreamPoolTests::TestOutboundCoalescedPeerCloseClosesPromptly): when the
+// upstream's body bytes and FIN coalesce into one read drain (frequent on Linux
+// loopback), the pre-fix outbound half-close mishandling stalls EOF delivery and
+// the buffered body never arrives within the receive budget below.
+void TestIntegrationEofDelimitedResponseRelayed() {
+    std::cout << "\n[TEST] Integration: EOF-delimited (Connection: close) upstream response relayed..." << std::endl;
+    try {
+        const std::string kBody = "eof-delimited-body-issue-48";
+        RawHttpBackendServer backend([kBody](int fd, const std::string&) {
+            // One write: status line + headers + body. No Content-Length and no
+            // Transfer-Encoding => the body is delimited by connection close.
+            // RawHttpBackendServer::Run() shutdown()s + close()s immediately
+            // after this returns, so the body bytes and the FIN frequently land
+            // in a single read drain on the proxy's outbound socket.
+            SendAll(fd,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/plain\r\n"
+                    "Connection: close\r\n"
+                    "\r\n" + kBody);
+        });
+
+        ServerConfig gw_config;
+        gw_config.bind_host = "127.0.0.1";
+        gw_config.bind_port = 0;
+        gw_config.worker_threads = 1;
+        gw_config.http2.enabled = false;
+        UpstreamConfig u = MakeProxyUpstreamConfig(
+            "backend", "127.0.0.1", backend.GetPort(), "/eof48");
+        u.proxy.buffering = "always";
+        gw_config.upstreams.push_back(u);
+
+        HttpServer gateway(gw_config);
+        TestServerRunner<HttpServer> gw_runner(gateway);
+        int gw_port = gw_runner.GetPort();
+
+        int client_fd = TestHttpClient::ConnectRawSocket(gw_port);
+        if (client_fd < 0) throw std::runtime_error("gateway connect failed");
+
+        if (!SendAll(client_fd,
+                     "GET /eof48 HTTP/1.1\r\n"
+                     "Host: localhost\r\n"
+                     "Connection: close\r\n"
+                     "\r\n")) {
+            close(client_fd);
+            throw std::runtime_error("gateway send failed");
+        }
+
+        // The fix finalizes on EOF and the gateway closes promptly; the bug
+        // stalls past this budget so the buffered body never arrives.
+        std::string full = RecvUntilClose(client_fd, 4000);
+        close(client_fd);
+
+        bool pass = true;
+        std::string err;
+        if (!TestHttpClient::HasStatus(full, 200)) {
+            pass = false; err += "status not 200; ";
+        }
+        if (full.find(kBody) == std::string::npos) {
+            pass = false; err += "EOF-delimited body not delivered; ";
+        }
+
+        TestFramework::RecordTest(
+            "Integration: EOF-delimited (Connection: close) upstream response relayed",
+            pass, err);
+    } catch (const std::exception& e) {
+        TestFramework::RecordTest(
+            "Integration: EOF-delimited (Connection: close) upstream response relayed",
+            false, e.what());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RunAllTests
 // ---------------------------------------------------------------------------
@@ -4136,6 +4213,7 @@ void RunAllTests() {
     TestIntegrationParameterizedSseAutoStreams();
     TestIntegrationStreamIdleTimeoutAbortsRelay();
     TestIntegrationDownstreamBackpressureSuspendsIdleTimeout();
+    TestIntegrationEofDelimitedResponseRelayed();
     TestBackpressureDrainThenDownstreamDies();
     TestBackpressureMultiplePauseResumeCyclesWithEof();
     TestBackpressureGatewayShutdownWhilePaused();
