@@ -876,6 +876,8 @@ static void MakeNonBlockingSocketpair(int sv[2]) {
         if (flags < 0 || fcntl(sv[i], F_SETFL, flags | O_NONBLOCK) < 0) {
             ::close(sv[0]);
             ::close(sv[1]);
+            sv[0] = -1;  // prevent the caller's catch from re-closing (fd-reuse race)
+            sv[1] = -1;
             throw std::runtime_error("failed to set non-blocking");
         }
     }
@@ -909,6 +911,7 @@ void TestOutboundCoalescedPeerCloseClosesPromptly() {
 
         auto dispatcher = std::make_shared<Dispatcher>();
         auto sock = std::make_unique<SocketHandler>(sv[0], "127.0.0.1", 9999);
+        sv[0] = -1;  // ownership transferred to SocketHandler/ConnectionHandler
         auto conn = std::shared_ptr<ConnectionHandler>(
             new ConnectionHandler(dispatcher, std::move(sock)));
 
@@ -944,10 +947,15 @@ void TestOutboundCoalescedPeerCloseClosesPromptly() {
         }
 
         ::close(sv[1]);  // sv[0] is owned + closed by the ConnectionHandler
+        sv[1] = -1;      // prevent the catch from re-closing on a later throw
         TestFramework::RecordTest(
             "UpstreamPool: outbound coalesced peer-close closes promptly (issue #48)",
             pass, err);
     } catch (const std::exception& e) {
+        // Close whatever the test still owns. sv[0] is -1 once SocketHandler
+        // adopts it; sv[1] is -1 once closed above — so each fd closes exactly
+        // once across every path (no double-close, no leak).
+        if (sv[0] >= 0) ::close(sv[0]);
         if (sv[1] >= 0) ::close(sv[1]);
         TestFramework::RecordTest(
             "UpstreamPool: outbound coalesced peer-close closes promptly (issue #48)",
@@ -977,6 +985,7 @@ void TestInboundCoalescedHalfCloseDoesNotClosePromptly() {
 
         auto dispatcher = std::make_shared<Dispatcher>();
         auto sock = std::make_unique<SocketHandler>(sv[0], "127.0.0.1", 9999);
+        sv[0] = -1;  // ownership transferred to SocketHandler/ConnectionHandler
         auto conn = std::shared_ptr<ConnectionHandler>(
             new ConnectionHandler(dispatcher, std::move(sock)));
         // connect_state_ stays NONE (inbound): no RegisterOutboundCallbacks /
@@ -1010,10 +1019,15 @@ void TestInboundCoalescedHalfCloseDoesNotClosePromptly() {
         conn->ForceClose();                 // tear down the test connection
         dispatcher->ProcessPendingTasks();
         ::close(sv[1]);
+        sv[1] = -1;      // prevent the catch from re-closing on a later throw
         TestFramework::RecordTest(
             "UpstreamPool: inbound coalesced half-close keeps conn open (issue #48 guard)",
             pass, err);
     } catch (const std::exception& e) {
+        // Close whatever the test still owns. sv[0] is -1 once SocketHandler
+        // adopts it; sv[1] is -1 once closed above — so each fd closes exactly
+        // once across every path (no double-close, no leak).
+        if (sv[0] >= 0) ::close(sv[0]);
         if (sv[1] >= 0) ::close(sv[1]);
         TestFramework::RecordTest(
             "UpstreamPool: inbound coalesced half-close keeps conn open (issue #48 guard)",
