@@ -866,6 +866,175 @@ void TestUpstreamConnectionQueuedResumeHonorsCallbackOwnership() {
     }
 }
 
+// Build a non-blocking AF_UNIX socketpair, throwing on failure. Returns via out.
+static void MakeNonBlockingSocketpair(int sv[2]) {
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+        throw std::runtime_error("socketpair failed");
+    }
+    for (int i = 0; i < 2; ++i) {
+        int flags = fcntl(sv[i], F_GETFL, 0);
+        if (flags < 0 || fcntl(sv[i], F_SETFL, flags | O_NONBLOCK) < 0) {
+            ::close(sv[0]);
+            ::close(sv[1]);
+            sv[0] = -1;  // prevent the caller's catch from re-closing (fd-reuse race)
+            sv[1] = -1;
+            throw std::runtime_error("failed to set non-blocking");
+        }
+    }
+}
+
+// Regression (issue #48): an OUTBOUND (upstream / client-role) connection whose
+// peer delivers its response and then read-closes such that the response bytes
+// and the EOF (read()==0) drain in the SAME OnMessage cycle must close PROMPTLY
+// (ForceClose) so the close path delivers EOF to the borrower immediately — NOT
+// arm the inbound HTTP/1 half-close 5s fallback deadline. Writing-then-shutdown
+// before OnMessage runs leaves BOTH the bytes and the FIN buffered on sv[0], so
+// the read loop deterministically reads the bytes then read()==0 in one cycle
+// (callback_ran && peer_closed). connect_state_==CONNECTED must route to the
+// ForceClose branch; pre-fix it took the deadline-arming branch and never closed.
+void TestOutboundCoalescedPeerCloseClosesPromptly() {
+    std::cout << "\n[TEST] UpstreamPool: outbound coalesced peer-close closes promptly (issue #48)..." << std::endl;
+    int sv[2] = {-1, -1};
+    try {
+        MakeNonBlockingSocketpair(sv);
+
+        // Full EOF-delimited response (no Content-Length, no chunked), then
+        // half-close the write side so bytes + FIN are buffered together.
+        const std::string resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+            "Connection: close\r\n\r\neof-delimited-body";
+        if (::send(sv[1], resp.data(), resp.size(), 0) !=
+            static_cast<ssize_t>(resp.size())) {
+            throw std::runtime_error("send failed");
+        }
+        ::shutdown(sv[1], SHUT_WR);  // FIN -> sv[0]; buffered bytes still readable
+
+        auto dispatcher = std::make_shared<Dispatcher>();
+        auto sock = std::make_unique<SocketHandler>(sv[0], "127.0.0.1", 9999);
+        sv[0] = -1;  // ownership transferred to SocketHandler/ConnectionHandler
+        auto conn = std::shared_ptr<ConnectionHandler>(
+            new ConnectionHandler(dispatcher, std::move(sock)));
+
+        std::string delivered;
+        bool closed = false;
+        conn->SetOnMessageCb(
+            [&delivered](std::shared_ptr<ConnectionHandler>, std::string& message) {
+                if (!message.empty()) delivered = message;
+            });
+        conn->SetCloseCb(
+            [&closed](std::shared_ptr<ConnectionHandler>) { closed = true; });
+
+        // Drive the outbound connect handshake to CONNECTED. On a socketpair
+        // FinishConnect's getsockopt(SO_ERROR) returns 0 (already connected).
+        conn->RegisterOutboundCallbacks();  // connect_state_ = CONNECTING
+        conn->CallWriteCb();                // EPOLLOUT -> FinishConnect -> CONNECTED
+
+        // One read cycle: response bytes + EOF coalesced (both pre-buffered).
+        conn->OnMessage();
+        dispatcher->ProcessPendingTasks();  // drain any enqueued close
+
+        bool pass = true;
+        std::string err;
+        if (delivered != resp) {
+            pass = false;
+            err += "response not delivered to borrower (got " +
+                   std::to_string(delivered.size()) + " bytes); ";
+        }
+        if (!closed) {
+            pass = false;
+            err += "outbound peer-close did not ForceClose promptly "
+                   "(inbound 5s half-close deadline armed for an outbound conn); ";
+        }
+
+        ::close(sv[1]);  // sv[0] is owned + closed by the ConnectionHandler
+        sv[1] = -1;      // prevent the catch from re-closing on a later throw
+        TestFramework::RecordTest(
+            "UpstreamPool: outbound coalesced peer-close closes promptly (issue #48)",
+            pass, err);
+    } catch (const std::exception& e) {
+        // Close whatever the test still owns. sv[0] is -1 once SocketHandler
+        // adopts it; sv[1] is -1 once closed above — so each fd closes exactly
+        // once across every path (no double-close, no leak).
+        if (sv[0] >= 0) ::close(sv[0]);
+        if (sv[1] >= 0) ::close(sv[1]);
+        TestFramework::RecordTest(
+            "UpstreamPool: outbound coalesced peer-close closes promptly (issue #48)",
+            false, e.what());
+    }
+}
+
+// Companion to the outbound test above: the SAME coalesced data+EOF read cycle on
+// an INBOUND connection (connect_state_ == NONE, the default — no outbound connect
+// driven) must NOT close immediately. Inbound peers may half-close the write side
+// while awaiting the response, so the half-close heuristic arms the bounded
+// fallback deadline instead of force-closing the in-flight request. This locks in
+// the inbound contract the issue #48 gate must preserve.
+void TestInboundCoalescedHalfCloseDoesNotClosePromptly() {
+    std::cout << "\n[TEST] UpstreamPool: inbound coalesced half-close keeps conn open (issue #48 guard)..." << std::endl;
+    int sv[2] = {-1, -1};
+    try {
+        MakeNonBlockingSocketpair(sv);
+
+        const std::string req =
+            "GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        if (::send(sv[1], req.data(), req.size(), 0) !=
+            static_cast<ssize_t>(req.size())) {
+            throw std::runtime_error("send failed");
+        }
+        ::shutdown(sv[1], SHUT_WR);  // client half-closes write side
+
+        auto dispatcher = std::make_shared<Dispatcher>();
+        auto sock = std::make_unique<SocketHandler>(sv[0], "127.0.0.1", 9999);
+        sv[0] = -1;  // ownership transferred to SocketHandler/ConnectionHandler
+        auto conn = std::shared_ptr<ConnectionHandler>(
+            new ConnectionHandler(dispatcher, std::move(sock)));
+        // connect_state_ stays NONE (inbound): no RegisterOutboundCallbacks /
+        // CallWriteCb. RegisterCallbacks wires the channel for inbound role.
+        conn->RegisterCallbacks();
+
+        std::string delivered;
+        bool closed = false;
+        conn->SetOnMessageCb(
+            [&delivered](std::shared_ptr<ConnectionHandler>, std::string& message) {
+                if (!message.empty()) delivered = message;
+            });
+        conn->SetCloseCb(
+            [&closed](std::shared_ptr<ConnectionHandler>) { closed = true; });
+
+        conn->OnMessage();                  // request bytes + EOF coalesced
+        dispatcher->ProcessPendingTasks();
+
+        bool pass = true;
+        std::string err;
+        if (delivered != req) {
+            pass = false;
+            err += "inbound request not delivered to handler; ";
+        }
+        if (closed) {
+            pass = false;
+            err += "inbound half-close force-closed the in-flight request "
+                   "instead of arming the fallback deadline; ";
+        }
+
+        conn->ForceClose();                 // tear down the test connection
+        dispatcher->ProcessPendingTasks();
+        ::close(sv[1]);
+        sv[1] = -1;      // prevent the catch from re-closing on a later throw
+        TestFramework::RecordTest(
+            "UpstreamPool: inbound coalesced half-close keeps conn open (issue #48 guard)",
+            pass, err);
+    } catch (const std::exception& e) {
+        // Close whatever the test still owns. sv[0] is -1 once SocketHandler
+        // adopts it; sv[1] is -1 once closed above — so each fd closes exactly
+        // once across every path (no double-close, no leak).
+        if (sv[0] >= 0) ::close(sv[0]);
+        if (sv[1] >= 0) ::close(sv[1]);
+        TestFramework::RecordTest(
+            "UpstreamPool: inbound coalesced half-close keeps conn open (issue #48 guard)",
+            false, e.what());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Section 4: UpstreamLease RAII tests
 //
@@ -2579,6 +2748,8 @@ void RunAllTests() {
     TestUpstreamConnectionRequestCount();
     TestUpstreamConnectionReadPauseResumesBufferedData();
     TestUpstreamConnectionQueuedResumeHonorsCallbackOwnership();
+    TestOutboundCoalescedPeerCloseClosesPromptly();
+    TestInboundCoalescedHalfCloseDoesNotClosePromptly();
 
     // Section 4: UpstreamLease RAII
     TestUpstreamLeaseEmptyDefault();

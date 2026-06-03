@@ -570,9 +570,9 @@ void ConnectionHandler::OnMessage(){
             // Data still being flushed — enable write mode to drain it.
             // CallWriteCb will ForceClose when the buffer empties.
             client_channel_->EnableWriteMode();
-        } else if (callback_ran) {
-            // Callback ran but buffer is empty and connection not
-            // closed. Possible cases:
+        } else if (callback_ran && connect_state_ == ConnectState::NONE) {
+            // INBOUND only (connect_state_ == NONE). Callback ran but buffer
+            // is empty and connection not closed. Possible cases:
             //   - Sync handler sent response, fast-path ForceClose'd
             //     → is_closing_ == true (caught by outer guard).
             //   - Async handler will send response later via
@@ -585,14 +585,26 @@ void ConnectionHandler::OnMessage(){
             // Arm a modest fallback deadline when nothing else has —
             // guarantees the timer callback eventually runs so the
             // connection can be torn down if the handler hangs,
-            // without closing a valid in-flight request up front.
+            // without closing a valid in-flight request up front. This
+            // half-close heuristic is meaningful only for inbound
+            // connections; an outbound peer read-close is a definitive
+            // end-of-stream and falls through to ForceClose below.
             if (!has_deadline_) {
                 SetDeadline(std::chrono::steady_clock::now() +
                             std::chrono::seconds(5));
             }
         } else {
-            // No callback ran (EOF without any input this cycle and
-            // no handler in-flight) — nothing to wait for.
+            // No callback ran (EOF without any input this cycle and no
+            // handler in-flight), OR an OUTBOUND connection whose peer
+            // read-closed after delivering its response (response bytes and
+            // EOF coalesced into one read cycle). A peer close on an outbound
+            // connection is a definitive end-of-stream — close now so the
+            // close path delivers the EOF to the borrower (empty-bytes
+            // on_message_callback → upstream codec EOF finalization)
+            // immediately, instead of waiting out the inbound-only fallback
+            // deadline. This makes the coalesced read path behave identically
+            // to the split read path (which already reaches ForceClose with
+            // callback_ran == false).
             ForceClose();
         }
     }
